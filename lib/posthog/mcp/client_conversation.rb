@@ -24,15 +24,22 @@ module PostHog
         lowered = value.downcase
         lowered if UUID.match?(lowered) && lowered != NIL_UUID
       end
+      printable = ->(value) { value if PRINTABLE_ASCII.match?(value) }
 
       ROWS = [
-        Row.new(key: 'openai/session', id: ->(value) { value if PRINTABLE_ASCII.match?(value) }, handle_free: true,
+        Row.new(key: 'openai/session', id: printable, handle_free: true,
                 user_agent: %r{\Aopenai-mcp/[^\s(]*\s*\(\s*chatgpt\s*[;,)]}i, client_names: []),
+        Row.new(key: 'openai/session', id: printable, handle_free: false,
+                user_agent: %r{\Aopenai-mcp/}i, client_names: []),
         Row.new(key: 'sessionId', id: uuid, handle_free: false,
                 user_agent: %r{\Acodex-mcp-client/}i, client_names: ['codex-mcp-client']),
         Row.new(key: 'vscode.conversationId', id: uuid, handle_free: false,
                 user_agent: %r{\AVisual Studio Code(?: - Insiders)?/}i,
-                client_names: ['Visual Studio Code', 'Visual Studio Code - Insiders'])
+                client_names: ['Visual Studio Code', 'Visual Studio Code - Insiders']),
+        Row.new(key: 'com.anthropic/session', id: printable, handle_free: false,
+                user_agent: %r{\A(?:Claude-User\z|claude-code/)}i, client_names: ['Anthropic/ClaudeAI', 'claude-code']),
+        Row.new(key: 'gen_ai.conversation.id', id: printable, handle_free: false,
+                user_agent: %r{\ACursor/}i, client_names: %w[Cursor cursor-vscode])
       ].freeze
 
       module_function
