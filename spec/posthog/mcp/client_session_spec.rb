@@ -207,7 +207,15 @@ module PostHogMcpClientSessionVectors
     {
       'ChatGPT' => [CHATGPT, { 'openai/session' => 'v1/conv-canary-0001' }],
       'Codex' => [CODEX, { 'sessionId' => '019a4f2e-1c3d-7b8a-9e0f-cafecafecafe' }],
-      'invalid Codex' => [CODEX, { 'sessionId' => 'not-a-uuid-canary' }]
+      'invalid Codex' => [CODEX, { 'sessionId' => 'not-a-uuid-canary' }],
+      'hosted connector' => ['openai-mcp/1.0.0 (Codex)', { 'openai/session' => 'v1/conv-canary-0002' }],
+      'Codex behind a hosted connector' => [
+        'openai-mcp/1.0.0 (Codex)',
+        { 'sessionId' => '019a4f2e-1c3d-7b8a-9e0f-cafe00000005',
+          'io.modelcontextprotocol/clientInfo' => { 'name' => 'codex-mcp-client', 'version' => '1' } }
+      ],
+      'Claude' => ['Claude-User', { 'com.anthropic/session' => 'sess-canary-0003' }],
+      'Cursor' => ['Cursor/1.7.0', { 'gen_ai.conversation.id' => 'conv-canary-0004' }]
     }.each do |name, (user_agent, meta)|
       it "sends no #{name} conversation id in any property" do
         instrument(identify: ->(_request, _extra) { { distinct_id: 'user-1' } })

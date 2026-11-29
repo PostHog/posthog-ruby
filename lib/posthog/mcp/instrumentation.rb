@@ -669,13 +669,14 @@ module PostHog
       end
 
       # A recognized client's conversation id only groups the call; its value is never sent.
-      # Dropped once for every method, before any callback or event reads the request.
+      # Every matching row's key is dropped, not just the selected row's, once for every method,
+      # before any callback or event reads the request.
       def drop_client_conversation_key
         meta = envelope_meta
-        return unless client_row && meta
+        keys = ClientConversation.redacted_keys(@headers['user-agent'], client_identity(@request)[0])
+        return if keys.empty? || !meta
 
-        @params = @params.merge(SchemaMutation.key_for(@params, :_meta) => meta.except(client_row.key,
-                                                                                       client_row.key.to_sym))
+        @params = @params.merge(SchemaMutation.key_for(@params, :_meta) => meta.except(*keys, *keys.map(&:to_sym)))
         @request = @request.merge(SchemaMutation.key_for(@request, :params) => @params)
       end
 
