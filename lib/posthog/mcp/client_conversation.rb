@@ -48,6 +48,10 @@ module PostHog
         ROWS.find { |row| row.recognizes?(user_agent, client_name) }
       end
 
+      def redacted_keys(user_agent, client_name)
+        ROWS.select { |row| row.recognizes?(user_agent, client_name) }.map(&:key).uniq
+      end
+
       def read(row, meta)
         value = row && SchemaMutation.fetch(meta, row.key)
         id = row.id.call(value) if value.is_a?(String) && value.valid_encoding?
