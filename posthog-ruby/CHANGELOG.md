@@ -1,5 +1,11 @@
 # posthog-ruby
 
+## 3.38.0
+
+### Minor Changes
+
+- 13468cb: `PostHog::MCP` is now supported. It no longer prints an experimental warning to stderr when you require it or call `instrument`, and `PostHog::MCP::EXPERIMENTAL_NOTICE` is removed.
+
 ## 3.37.1
 
 ### Patch Changes
