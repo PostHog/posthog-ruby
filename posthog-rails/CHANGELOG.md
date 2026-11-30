@@ -1,5 +1,11 @@
 # posthog-rails
 
+## 3.27.8
+
+### Patch Changes
+
+- 833051f: Allocate fewer objects on requests without PostHog tracing headers, by skipping Rack env keys that can't match a tracing header before normalizing them.
+
 ## 3.27.7
 
 ### Patch Changes
