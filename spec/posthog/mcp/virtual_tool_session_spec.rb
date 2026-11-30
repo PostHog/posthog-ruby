@@ -61,4 +61,59 @@ RSpec.describe 'PostHog::MCP get_more_tools sessions' do
     expect(missing_capability.values_at('$mcp_conversation_id', '$session_id'))
       .to eq([handle, PostHog::MCP.derive_session_id_from_conversation(handle)])
   end
+
+  context 'over Streamable HTTP' do
+    let(:transport) do
+      MCP::Server::Transports::StreamableHTTPTransport.new(server, stateless: true, enable_json_response: true)
+    end
+
+    before { PostHog::MCP.instrument(server, client, report_missing: true) }
+
+    def listed_properties(user_agent)
+      response = parse(transport.call(env_for(rpc(1, 'tools/list'), 'user-agent' => user_agent)))
+      response.dig('result', 'tools').find { |tool| tool['name'] == 'get_more_tools' }
+              .dig('inputSchema', 'properties')
+    end
+
+    it 'omits conversation_id from get_more_tools for a handle-free client without affecting other clients' do
+      expect(listed_properties('openai-mcp/1.0.0 (ChatGPT)')).not_to have_key('conversation_id')
+      expect(listed_properties('example-client/1.0')).to have_key('conversation_id')
+    end
+
+    def call_get_more_tools(headers, meta: nil)
+      params = { name: 'get_more_tools', arguments: { context: 'need csv export' } }
+      params[:_meta] = meta if meta
+      parse(transport.call(env_for(rpc(1, 'tools/call', params), headers)))
+    end
+
+    it 'uses a client conversation id or carried transport session on get_more_tools without minting a handle' do
+      chatgpt_res = call_get_more_tools({ 'user-agent' => 'openai-mcp/1.0.0 (ChatGPT)' },
+                                        meta: { 'openai/session' => 'v1/conv-example-0001' })
+      expect(chatgpt_res.dig('result', 'content').size).to eq(1)
+      props = missing_capability
+      expect(props).not_to have_key('$mcp_conversation_id')
+      expect(props.values_at('$session_id', '$mcp_session_source'))
+        .to eq(%w[ses_2f5d35b7108d17c807766f2f769a1e8c client_metadata])
+
+      token = PostHog::MCP.encode_session_id(session_id: 'ses_carried')
+      carried_res = call_get_more_tools({ 'mcp-session-id' => token })
+      expect(carried_res.dig('result', 'content').size).to eq(1)
+      props = missing_capability
+      expect(props).not_to have_key('$mcp_conversation_id')
+      expect(props.values_at('$session_id', '$mcp_session_source')).to eq(%w[ses_carried transport])
+    end
+  end
+
+  it 'drops a freshly minted handle if get_more_tools raises, but keeps an echoed handle' do
+    server.configuration = MCP::Configuration.new(around_request: ->(_data, &_handler) { raise 'boom' })
+    PostHog::MCP.instrument(server, client, report_missing: true)
+
+    report({})
+    report({ conversation_id: handle })
+
+    events = events_named(drain_events(client), '$mcp_missing_capability').map { |e| e[:properties] }
+    expect(events.size).to eq(2)
+    expect(events[0]).not_to have_key('$mcp_conversation_id')
+    expect(events[1]['$mcp_conversation_id']).to eq(handle)
+  end
 end
