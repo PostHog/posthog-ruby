@@ -1,5 +1,16 @@
 # posthog-ruby
 
+## 3.36.0
+
+### Minor Changes
+
+- 3abe395: `PostHog::MCP` groups Claude, Cursor, and OpenAI hosted connector calls by the conversation id each client sends in `_meta` (`com.anthropic/session`, `gen_ai.conversation.id`, and `openai/session`), so their sessions survive with the injected `conversation_id` turned off. These clients still get a conversation handle when they send no id.
+- fbbe32c: `PostHog::MCP` groups ChatGPT, Codex, and VS Code calls by the conversation id each client sends in `_meta`, and every event now carries `$mcp_session_source`. The id is never sent itself, not even in `$mcp_parameters`, so the request your `identify` and `event_properties` callbacks receive no longer has that `_meta` key. ChatGPT is no longer advertised or minted a `conversation_id`, and neither is a call whose session the transport already carries. On HTTP, a request that carries no session, including every 2026-07-28 request, gets a `$session_id` of its own instead of the server's or the per-request session the `mcp` gem assigns, and is no longer named after another client's handshake. A custom event captured during a tool call carries the session and identity that call records, including a conversation handle the call delivers.
+
+### Patch Changes
+
+- 2e4a46f: On stdio, `PostHog::MCP` rolls the connection's `$session_id` over for the first tool call that arrives 30 minutes or more after the previous tool call ended. Listings no longer keep the session alive, and every event of a call keeps the session the call arrived with, however long it runs. A custom event captured before the first request now carries the connection's session.
+
 ## 3.35.5
 
 ### Patch Changes
