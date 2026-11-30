@@ -1131,6 +1131,7 @@ module PostHog
       else
         property_group_items_match?(properties, group_type) do |prop|
           matches = if cohort_flag_dependency?(prop)
+                      assert_cohort_flag_leaf_parses(prop)
                       false
                     else
                       match_property(prop, property_values, cohort_properties,
@@ -1145,6 +1146,16 @@ module PostHog
     # rejects flag_evaluates_to, which makes the leaf a definitive non-match.
     def self.cohort_flag_dependency?(property)
       extract_value(property, :type) == 'flag' && extract_value(property, :operator) == 'flag_evaluates_to'
+    end
+
+    # The flags service can't parse a flag leaf whose key isn't a string or number, and then fails the
+    # whole cohort. RequiresServerEvaluation isn't an InconclusiveMatchError, so it does the same here.
+    def self.assert_cohort_flag_leaf_parses(property)
+      key = extract_value(property, :key)
+      return if key.is_a?(String) || key.is_a?(Numeric)
+
+      raise RequiresServerEvaluation.new("Can't parse a cohort flag filter with key #{key.inspect}",
+                                         reason: UnresolvedFlagReason::UNSUPPORTED_DEFINITION)
     end
 
     def self.extract_value(hash, key)
@@ -1390,7 +1401,7 @@ module PostHog
         if filter[:type] == 'cohort'
           unsupported_property?(filter, flags_by_key, cohorts, visited_cohort_ids)
         elsif cohort_flag_dependency?(filter)
-          false
+          !(filter[:key].is_a?(String) || filter[:key].is_a?(Numeric))
         else
           # Like evaluation, a cohort group checks any other flag filter as an ordinary property.
           unsupported_filter?(filter)
@@ -1406,7 +1417,8 @@ module PostHog
       true
     end
 
-    private_class_method :extract_value, :cohort_flag_dependency?, :find_cohort_property, :nested_property_group?,
+    private_class_method :extract_value, :cohort_flag_dependency?, :assert_cohort_flag_leaf_parses,
+                         :find_cohort_property, :nested_property_group?,
                          :property_group_items_match?, :assert_property_filter_type_supported,
                          :assert_filter_supported,
                          :unsupported_property?, :unsupported_property_group?, :unsupported_filter?

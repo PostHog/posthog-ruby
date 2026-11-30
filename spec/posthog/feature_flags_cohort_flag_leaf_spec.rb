@@ -51,6 +51,26 @@ RSpec.describe PostHog::FeatureFlagsPoller, 'flag leaves in cohorts' do
     expect(evaluate(leaf)).to be_nil
   end
 
+  # The flags service can't parse a flag leaf whose key isn't a string or number, and fails the whole
+  # cohort even when another filter already decides it.
+  [nil, :absent, ['parent'], { 'a' => 1 }].each do |key|
+    it "falls back to the server for a leaf with key #{key.inspect}" do
+      leaf = dependency_leaf(negation: true)
+      key == :absent ? leaf.delete(:key) : leaf[:key] = key
+      cohorts = { '1' => { type: 'AND', values: [{ type: 'AND', values: [leaf, { key: 'plan', value: 'pro' }] }] } }
+      expect do
+        described_class.match_property({ key: 'id', type: 'cohort', value: 1 }, { 'plan' => 'free' }, cohorts)
+      end.to raise_error(PostHog::RequiresServerEvaluation)
+      expect(evaluate(leaf)).to be_nil
+      expect(described_class.send(:unsupported_property?, { key: 'id', type: 'cohort', value: 1 }, {}, cohorts,
+                                  Set.new)).to be(true)
+    end
+  end
+
+  it 'accepts a numeric key, as the flags service does' do
+    expect(evaluate(dependency_leaf(key: 7, negation: true))).to be(true)
+  end
+
   it 'does not report a flag_evaluates_to leaf as an unsupported definition' do
     cohorts = { '1' => { 'type' => 'OR', 'values' => [{ 'type' => 'AND', 'values' => [dependency_leaf] }] } }
     unsupported = described_class.send(:unsupported_property?, { key: 'id', type: 'cohort', value: 1 }, {}, cohorts,
