@@ -1213,58 +1213,55 @@ module PostHog
         raise InconclusiveMatchError.new(definition_error, reason: UnresolvedFlagReason::UNSUPPORTED_DEFINITION)
       end
 
-      dependency_chain = property[:dependency_chain]
-
-      # Evaluate all dependencies in the chain order
-      dependency_chain.each do |dep_flag_key|
-        unless evaluation_cache.key?(dep_flag_key)
-          # Need to evaluate this dependency first
-          dep_flag = snapshot[:flags_by_key][dep_flag_key]
-          if !dep_flag[:active]
-            # Check if the flag is active (same check as in _compute_flag_locally)
-            evaluation_cache[dep_flag_key] = false
-          elsif dep_flag[:ensure_experience_continuity]
-            evaluation_cache[dep_flag_key] = nil
-            raise InconclusiveMatchError.new(
-              "Cannot evaluate flag dependency '#{dep_flag_key}' - flag has experience continuity enabled",
-              reason: UnresolvedFlagReason::UNRESOLVED_DEPENDENCY
-            )
-          else
-            # Recursively evaluate the dependency using existing instance method
-            begin
-              dep_result = if FeatureFlagsPoller.feature_enrollment?(dep_flag)
-                             FeatureFlagsPoller.feature_enrolled?(dep_flag, person_properties || {})
-                           else
-                             match_feature_flag_properties(
-                               dep_flag,
-                               distinct_id,
-                               properties,
-                               evaluation_cache,
-                               cohort_properties,
-                               person_properties: person_properties,
-                               snapshot: snapshot
-                             )
-                           end
-              evaluation_cache[dep_flag_key] = dep_result
-            rescue RequiresServerEvaluation => e
-              # The dependent flag needs the server too. Nothing is cached, so a later lookup of this
-              # dependency also requires the server instead of reading it as merely inconclusive.
-              raise RequiresServerEvaluation.new("Cannot evaluate flag dependency '#{dep_flag_key}': #{e.message}",
-                                                 reason: UnresolvedFlagReason::UNRESOLVED_DEPENDENCY)
-            rescue InconclusiveMatchError => e
-              # If we can't evaluate a dependency, store nil and propagate the error
-              evaluation_cache[dep_flag_key] = nil
-              raise InconclusiveMatchError.new("Cannot evaluate flag dependency '#{dep_flag_key}': #{e.message}",
+      # Like the flags service, only the referenced flag is evaluated, with full flag evaluation. Its own
+      # conditions evaluate the flags they depend on, so a flag it skips, such as the release conditions of an
+      # enrollment flag, never decides the comparison.
+      dep_flag_key = property[:key]
+      unless evaluation_cache.key?(dep_flag_key)
+        dep_flag = snapshot[:flags_by_key][dep_flag_key]
+        if !dep_flag[:active]
+          # Check if the flag is active (same check as in _compute_flag_locally)
+          evaluation_cache[dep_flag_key] = false
+        elsif dep_flag[:ensure_experience_continuity]
+          evaluation_cache[dep_flag_key] = nil
+          raise InconclusiveMatchError.new(
+            "Cannot evaluate flag dependency '#{dep_flag_key}' - flag has experience continuity enabled",
+            reason: UnresolvedFlagReason::UNRESOLVED_DEPENDENCY
+          )
+        else
+          # Marked inconclusive while it is evaluated, so a malformed chain that leads back to it can't recurse.
+          evaluation_cache[dep_flag_key] = nil
+          begin
+            dep_result = if FeatureFlagsPoller.feature_enrollment?(dep_flag)
+                           FeatureFlagsPoller.feature_enrolled?(dep_flag, person_properties || {})
+                         else
+                           match_feature_flag_properties(
+                             dep_flag,
+                             distinct_id,
+                             properties,
+                             evaluation_cache,
+                             cohort_properties,
+                             person_properties: person_properties,
+                             snapshot: snapshot
+                           )
+                         end
+            evaluation_cache[dep_flag_key] = dep_result
+          rescue RequiresServerEvaluation => e
+            # The dependent flag needs the server too. Nothing is cached, so a later lookup of this
+            # dependency also requires the server instead of reading it as merely inconclusive.
+            evaluation_cache.delete(dep_flag_key)
+            raise RequiresServerEvaluation.new("Cannot evaluate flag dependency '#{dep_flag_key}': #{e.message}",
                                                reason: UnresolvedFlagReason::UNRESOLVED_DEPENDENCY)
-            end
+          rescue InconclusiveMatchError => e
+            # If we can't evaluate a dependency, store nil and propagate the error
+            raise InconclusiveMatchError.new("Cannot evaluate flag dependency '#{dep_flag_key}': #{e.message}",
+                                             reason: UnresolvedFlagReason::UNRESOLVED_DEPENDENCY)
           end
         end
+      end
 
-        # Check the cached result
-        # Previously inconclusive - raise error again. A false flag earlier in the chain doesn't decide the
-        # comparison: like the flags service, only the referenced flag's own value is compared.
-        next unless evaluation_cache[dep_flag_key].nil?
-
+      if evaluation_cache[dep_flag_key].nil?
+        # Previously inconclusive - raise error again
         raise InconclusiveMatchError.new("Flag dependency '#{dep_flag_key}' was previously inconclusive",
                                          reason: UnresolvedFlagReason::UNRESOLVED_DEPENDENCY)
       end

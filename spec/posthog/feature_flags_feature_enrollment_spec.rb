@@ -189,6 +189,80 @@ module PostHog
       end
     end
 
+    describe 'skipped targeting dependencies' do
+      def chained(key, chain, value = true)
+        depends_on(key, value).merge(dependency_chain: chain)
+      end
+
+      def base_flag(**overrides)
+        flag(key: 'base', enrollment: :absent, properties: [region_is_usa]).merge(overrides)
+      end
+
+      def beta_on_base
+        flag(properties: [depends_on('base')])
+      end
+
+      it 'resolves a dependent when the skipped ancestor needs a missing property' do
+        load(base_flag, beta_on_base, flag(key: 'dependent', properties: [chained('beta', %w[base beta])],
+                                           enrollment: :absent))
+
+        expect(compute('dependent', { enrollment_key => true })).to be(true)
+      end
+
+      it 'resolves a dependent when the skipped ancestor has experience continuity' do
+        load(base_flag(ensure_experience_continuity: true), beta_on_base,
+             flag(key: 'dependent', properties: [chained('beta', %w[base beta])], enrollment: :absent))
+
+        expect(compute('dependent', { enrollment_key => true })).to be(true)
+      end
+
+      it 'keeps a fallback condition when the skipped ancestor has a static cohort' do
+        dependent = flag(key: 'dependent', enrollment: :absent)
+        dependent[:filters][:groups] = [
+          { properties: [chained('beta', %w[base beta])], rollout_percentage: 100 },
+          { properties: [], rollout_percentage: 100 }
+        ]
+        load(flag(key: 'base', enrollment: :absent, properties: [static_cohort]), beta_on_base, dependent)
+
+        expect(compute('beta', { enrollment_key => false })).to be(false)
+        expect(compute('dependent', { enrollment_key => false })).to be(true)
+      end
+
+      it 'resolves transitive dependents of an enrollment flag' do
+        load(base_flag, beta_on_base,
+             flag(key: 'child', properties: [chained('beta', %w[base beta])], enrollment: :absent),
+             flag(key: 'grandchild', properties: [chained('child', %w[base beta child])], enrollment: :absent))
+
+        expect(compute('child', { enrollment_key => true })).to be(true)
+        expect(compute('grandchild', { enrollment_key => true })).to be(true)
+      end
+
+      it 'still reports a missing dependency definition anywhere in the chain' do
+        load(beta_on_base, flag(key: 'dependent', properties: [chained('beta', %w[base beta])], enrollment: :absent))
+
+        expect_unresolved(UnresolvedFlagReason::UNSUPPORTED_DEFINITION) do
+          compute('dependent', { enrollment_key => true })
+        end
+      end
+
+      it 'reads person enrollment, not group properties, for a group-aggregated dependent flag' do
+        group_dependent = flag(key: 'group_dependent', properties: [depends_on('beta')], enrollment: :absent)
+        group_dependent[:filters][:aggregation_group_type_index] = 0
+        load(flag(rollout_percentage: 0), group_dependent, group_type_mapping: { '0' => 'company' })
+        groups = { company: 'acme' }
+
+        opted_out = compute('group_dependent', { enrollment_key => false },
+                            groups: groups, group_properties: { company: { enrollment_key => true } })
+        expect(opted_out).to be(false)
+        enrolled = compute('group_dependent', { enrollment_key => true },
+                           groups: groups, group_properties: { company: { enrollment_key => false } })
+        expect(enrolled).to be(true)
+        expect_unresolved(UnresolvedFlagReason::UNRESOLVED_DEPENDENCY) do
+          compute('group_dependent', {}, groups: groups, group_properties: { company: { enrollment_key => true } })
+        end
+      end
+    end
+
     describe '.definition_unresolved_reason' do
       it 'returns no reason for an enrollment flag with an unknown group or static cohort' do
         unknown_group = flag(properties: [static_cohort]).tap { |f| f[:filters][:aggregation_group_type_index] = 9 }
