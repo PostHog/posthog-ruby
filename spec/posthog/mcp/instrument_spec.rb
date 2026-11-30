@@ -122,9 +122,8 @@ RSpec.describe PostHog::MCP do
   end
 
   describe '.instrument' do
-    it 'returns a handle, is idempotent, and warns about being experimental' do
-      expect(PostHog::MCP).to receive(:experimental_notice!).at_least(:once).and_call_original
-      expect(Kernel).to receive(:warn).with(a_string_including('experimental')).once
+    it 'returns a handle, is idempotent, and writes nothing to stderr' do
+      expect(Kernel).not_to receive(:warn)
       handle = described_class.instrument(server, client)
       expect(handle).to be_a(PostHog::MCP::Analytics)
       data = described_class.tracking_data(server)
