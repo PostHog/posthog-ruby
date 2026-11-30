@@ -263,6 +263,19 @@ module PostHog
       end
     end
 
+    describe 'deep dependency chains' do
+      it 'are inconclusive instead of exhausting the stack' do
+        depth = 20_000
+        flags = (0..depth).map do |i|
+          properties = i.zero? ? [] : [depends_on("flag-#{i - 1}")]
+          flag(key: "flag-#{i}", properties: properties, enrollment: :absent)
+        end
+        load(*flags)
+
+        expect_unresolved(UnresolvedFlagReason::UNRESOLVED_DEPENDENCY) { compute("flag-#{depth}") }
+      end
+    end
+
     describe '.definition_unresolved_reason' do
       it 'returns no reason for an enrollment flag with an unknown group or static cohort' do
         unknown_group = flag(properties: [static_cohort]).tap { |f| f[:filters][:aggregation_group_type_index] = 9 }

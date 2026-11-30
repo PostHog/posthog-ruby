@@ -32,6 +32,8 @@ module PostHog
 
     # Operator groups that share one branch in both match_property_value and assert_filter_supported,
     # so the load-time check stays in step with evaluation.
+    # Same bound as the other server SDKs.
+    MAX_FLAG_DEPENDENCY_DEPTH = 100
     REGEX_OPERATORS = %w[regex not_regex].freeze
     NUMERIC_OPERATORS = %w[gt gte lt lte].freeze
     DATE_OPERATORS = %w[is_date_before is_date_after].freeze
@@ -1229,8 +1231,18 @@ module PostHog
             reason: UnresolvedFlagReason::UNRESOLVED_DEPENDENCY
           )
         else
+          depth = Thread.current[:posthog_flag_dependency_depth] || 0
+          # Deeper chains are inconclusive, so a long chain can't exhaust the stack.
+          if depth >= MAX_FLAG_DEPENDENCY_DEPTH
+            raise InconclusiveMatchError.new(
+              "Flag dependency chain for '#{dep_flag_key}' is deeper than #{MAX_FLAG_DEPENDENCY_DEPTH}",
+              reason: UnresolvedFlagReason::UNRESOLVED_DEPENDENCY
+            )
+          end
+
           # Marked inconclusive while it is evaluated, so a malformed chain that leads back to it can't recurse.
           evaluation_cache[dep_flag_key] = nil
+          Thread.current[:posthog_flag_dependency_depth] = depth + 1
           begin
             dep_result = if FeatureFlagsPoller.feature_enrollment?(dep_flag)
                            FeatureFlagsPoller.feature_enrolled?(dep_flag, person_properties || {})
@@ -1256,6 +1268,8 @@ module PostHog
             # If we can't evaluate a dependency, store nil and propagate the error
             raise InconclusiveMatchError.new("Cannot evaluate flag dependency '#{dep_flag_key}': #{e.message}",
                                              reason: UnresolvedFlagReason::UNRESOLVED_DEPENDENCY)
+          ensure
+            Thread.current[:posthog_flag_dependency_depth] = depth
           end
         end
       end
