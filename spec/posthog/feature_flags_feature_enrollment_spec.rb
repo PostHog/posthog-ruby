@@ -1,0 +1,246 @@
+# frozen_string_literal: true
+
+require 'spec_helper'
+
+module PostHog
+  describe FeatureFlagsPoller, 'feature enrollment' do
+    let(:poller) { described_class.new(60, nil, API_KEY, 'https://us.i.posthog.com', 3) }
+    let(:enrollment_key) { :'$feature_enrollment/beta' }
+    let(:region_is_usa) { { key: 'region', value: 'USA', operator: 'exact', type: 'person' } }
+    let(:static_cohort) { { key: 'id', value: 42, type: 'cohort' } }
+
+    after { poller.shutdown_poller }
+
+    def flag(key: 'beta', properties: [], rollout_percentage: 100, enrollment: true, **overrides)
+      filters = { groups: [{ properties: properties, rollout_percentage: rollout_percentage }] }
+      filters[:feature_enrollment] = enrollment unless enrollment == :absent
+      { id: 1, key: key, active: true, filters: filters }.merge(overrides)
+    end
+
+    def depends_on(key, value = true)
+      { key: key, type: 'flag', value: value, operator: 'flag_evaluates_to', dependency_chain: [key] }
+    end
+
+    def load(*flags, group_type_mapping: {}, cohorts: {})
+      poller._apply_flag_definitions({ flags: flags, group_type_mapping: group_type_mapping, cohorts: cohorts })
+      poller._evaluation_snapshot
+    end
+
+    def compute(flag_key, person_properties = {}, groups: {}, group_properties: {})
+      snapshot = poller._evaluation_snapshot
+      poller._compute_flag_locally(snapshot[:flags_by_key][flag_key], 'user-1', groups, person_properties,
+                                   group_properties, snapshot: snapshot)
+    end
+
+    def expect_unresolved(reason, error_class = InconclusiveMatchError, &block)
+      expect(&block).to raise_error(error_class) { |error| expect(error.reason).to eq(reason) }
+    end
+
+    describe 'enrolled values' do
+      [true, 'true'].each do |value|
+        it "resolves to true for #{value.inspect} with no matching condition" do
+          load(flag(properties: [region_is_usa], rollout_percentage: 0))
+
+          expect(compute('beta', { enrollment_key => value, region: 'Canada' })).to be(true)
+        end
+      end
+
+      it 'reads a string property key' do
+        load(flag(rollout_percentage: 0))
+
+        expect(compute('beta', { '$feature_enrollment/beta' => true })).to be(true)
+      end
+    end
+
+    describe 'opted-out values' do
+      [false, 'false', 1, 0, nil, 'True', '', [], {}].each do |value|
+        it "resolves to false for #{value.inspect} even when targeting matches" do
+          load(flag(properties: [region_is_usa]))
+
+          expect(compute('beta', { enrollment_key => value, region: 'USA' })).to be(false)
+        end
+      end
+    end
+
+    describe 'enablement' do
+      [:absent, nil, false, 'true', 1].each do |enrollment|
+        it "keeps ordinary evaluation when feature_enrollment is #{enrollment.inspect}" do
+          load(flag(rollout_percentage: 100, enrollment: enrollment))
+
+          expect(compute('beta', { enrollment_key => false })).to be(true)
+          expect(compute('beta', {})).to be(true)
+        end
+      end
+    end
+
+    describe 'precedence' do
+      it 'beats a 100% holdout' do
+        load(flag.tap { |f| f[:filters][:holdout] = { id: 727, exclusion_percentage: 100 } })
+
+        expect(compute('beta', { enrollment_key => true })).to be(true)
+        expect(compute('beta', { enrollment_key => false })).to be(false)
+      end
+
+      it 'keeps an inactive flag false' do
+        load(flag(active: false))
+
+        expect(compute('beta', { enrollment_key => true })).to be(false)
+        expect(compute('beta', {})).to be(false)
+      end
+
+      it 'keeps targeting when the enrollment marker is not true' do
+        load(flag(properties: [region_is_usa], enrollment: false))
+
+        expect(compute('beta', { enrollment_key => true, region: 'USA' })).to be(true)
+        expect(compute('beta', { enrollment_key => true, region: 'Canada' })).to be(false)
+      end
+
+      it 'lets experience continuity win' do
+        load(flag(ensure_experience_continuity: true))
+
+        [{}, { enrollment_key => true }, { enrollment_key => false }].each do |person_properties|
+          expect_unresolved(UnresolvedFlagReason::EXPERIENCE_CONTINUITY, RequiresServerEvaluation) do
+            compute('beta', person_properties)
+          end
+        end
+      end
+    end
+
+    describe 'missing enrollment' do
+      it 'is missing_context and does not inspect release conditions' do
+        load(flag(properties: [static_cohort]))
+
+        expect_unresolved(UnresolvedFlagReason::MISSING_CONTEXT) { compute('beta', { region: 'USA' }) }
+      end
+
+      it 'bypasses a static-cohort condition when enrollment is known' do
+        load(flag(properties: [static_cohort]))
+
+        expect(compute('beta', { enrollment_key => 'true' })).to be(true)
+        expect(compute('beta', { enrollment_key => false })).to be(false)
+      end
+
+      it 'reports a dependent as unresolved_dependency' do
+        load(flag, flag(key: 'dependent', properties: [depends_on('beta')], enrollment: :absent))
+
+        expect_unresolved(UnresolvedFlagReason::UNRESOLVED_DEPENDENCY) { compute('dependent', {}) }
+      end
+    end
+
+    describe 'bulk and dependency evaluation' do
+      it 'uses the enrollment value for the flag and its dependents' do
+        load(flag(properties: [region_is_usa], rollout_percentage: 0),
+             flag(key: 'dependent', properties: [depends_on('beta')], enrollment: :absent))
+
+        enrolled = poller.get_all_flags('user-1', {}, { enrollment_key => true }, {}, true)
+        expect(enrolled).to eq({ 'beta' => true, 'dependent' => true })
+
+        opted_out = poller.get_all_flags('user-1', {}, { enrollment_key => 'false', region: 'USA' }, {}, true)
+        expect(opted_out).to eq({ 'beta' => false, 'dependent' => false })
+      end
+
+      it 'evaluates an enrollment dependency that is not yet cached' do
+        load(flag(key: 'dependent', properties: [depends_on('beta')], enrollment: :absent),
+             flag(properties: [region_is_usa], rollout_percentage: 0))
+
+        expect(compute('dependent', { enrollment_key => true })).to be(true)
+        expect(compute('dependent', { enrollment_key => nil, region: 'USA' })).to be(false)
+      end
+    end
+
+    describe 'group-aggregated flags' do
+      let(:group_flag) { flag.tap { |f| f[:filters][:aggregation_group_type_index] = 0 } }
+
+      it 'reads the person property without a group key' do
+        load(group_flag, group_type_mapping: { '0' => 'company' })
+
+        expect(compute('beta', { enrollment_key => true })).to be(true)
+        expect(compute('beta', { enrollment_key => false })).to be(false)
+        expect_unresolved(UnresolvedFlagReason::MISSING_CONTEXT) { compute('beta', {}) }
+      end
+
+      it "ignores the group's enrollment property" do
+        load(group_flag, group_type_mapping: { '0' => 'company' })
+
+        result = compute('beta', { enrollment_key => false }, groups: { company: 'acme' },
+                                                              group_properties: { company: { enrollment_key => true } })
+        expect(result).to be(false)
+        expect_unresolved(UnresolvedFlagReason::MISSING_CONTEXT) do
+          compute('beta', {}, groups: { company: 'acme' }, group_properties: { company: { enrollment_key => true } })
+        end
+      end
+
+      it 'is decided by enrollment with an unknown group type index' do
+        load(group_flag.tap { |f| f[:filters][:aggregation_group_type_index] = 9 })
+
+        expect(compute('beta', { enrollment_key => 'true' })).to be(true)
+        expect_unresolved(UnresolvedFlagReason::MISSING_CONTEXT) { compute('beta', {}) }
+      end
+    end
+
+    describe '.definition_unresolved_reason' do
+      it 'returns no reason for an enrollment flag with an unknown group or static cohort' do
+        unknown_group = flag(properties: [static_cohort]).tap { |f| f[:filters][:aggregation_group_type_index] = 9 }
+
+        expect(described_class.definition_unresolved_reason(unknown_group, {}, {}, {})).to be_nil
+        expect(described_class.definition_unresolved_reason(unknown_group.merge(ensure_experience_continuity: true),
+                                                            {}, {}, {}))
+          .to eq(UnresolvedFlagReason::EXPERIENCE_CONTINUITY)
+        expect(described_class.definition_unresolved_reason(flag(properties: [static_cohort], enrollment: false),
+                                                            {}, {}, {}))
+          .to eq(UnresolvedFlagReason::UNSUPPORTED_DEFINITION)
+      end
+    end
+  end
+
+  describe Client, 'feature enrollment' do
+    let(:definitions_endpoint) { 'https://us.i.posthog.com/flags/definitions?token=testsecret&send_cohorts=true' }
+    let(:flags_endpoint) { 'https://us.i.posthog.com/flags/?v=2' }
+    let(:beta) do
+      { id: 1, key: 'beta', active: true,
+        filters: { feature_enrollment: true, groups: [{ properties: [], rollout_percentage: 100 }] } }
+    end
+    let(:dependent) do
+      { id: 2, key: 'dependent', active: true,
+        filters: { groups: [{ properties: [{ key: 'beta', type: 'flag', value: true, operator: 'flag_evaluates_to',
+                                             dependency_chain: ['beta'] }], rollout_percentage: 100 }] } }
+    end
+
+    def local_client
+      stub_request(:get, definitions_endpoint).to_return(status: 200, body: { flags: [beta, dependent] }.to_json)
+      Client.new(api_key: API_KEY, personal_api_key: API_KEY, test_mode: true)
+    end
+
+    it 'leaves missing enrollment unresolved in local-only evaluation without a request' do
+      c = local_client
+
+      snapshot = c.evaluate_flags('user-1', only_evaluate_locally: true)
+
+      expect(snapshot.unresolved_flags).to eq(
+        'beta' => UnresolvedFlagReason::MISSING_CONTEXT,
+        'dependent' => UnresolvedFlagReason::UNRESOLVED_DEPENDENCY
+      )
+      expect(WebMock).not_to have_requested(:post, flags_endpoint)
+    end
+
+    it 'falls back to /flags when enrollment is missing' do
+      c = local_client
+      stub_request(:post, flags_endpoint)
+        .to_return(status: 200, body: { featureFlags: { 'beta' => 'server' } }.to_json)
+
+      expect(c.get_feature_flag('beta', 'user-1')).to eq('server')
+      expect(WebMock).to have_requested(:post, flags_endpoint).once
+    end
+
+    it 'resolves locally from a passed JSON-decoded enrollment value' do
+      c = local_client
+      person_properties = JSON.parse('{"$feature_enrollment/beta": "true"}')
+
+      snapshot = c.evaluate_flags('user-1', person_properties: person_properties, only_evaluate_locally: true)
+
+      expect(snapshot.get_flag('beta')).to be(true)
+      expect(snapshot.get_flag('dependent')).to be(true)
+      expect(WebMock).not_to have_requested(:post, flags_endpoint)
+    end
+  end
+end

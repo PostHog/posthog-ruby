@@ -1196,7 +1196,7 @@ module PostHog
     # @param cohort_properties [Hash] Cohort properties for evaluation
     # @return [Boolean] True if all dependencies in the chain evaluate to true, false otherwise
     def evaluate_flag_dependency(property, evaluation_cache, distinct_id, properties, cohort_properties,
-                                 snapshot: _evaluation_snapshot)
+                                 person_properties: properties, snapshot: _evaluation_snapshot)
       if snapshot[:flags_by_key].nil? || evaluation_cache.nil?
         # Cannot evaluate flag dependencies without required context
         raise InconclusiveMatchError.new(
@@ -1232,14 +1232,19 @@ module PostHog
           else
             # Recursively evaluate the dependency using existing instance method
             begin
-              dep_result = match_feature_flag_properties(
-                dep_flag,
-                distinct_id,
-                properties,
-                evaluation_cache,
-                cohort_properties,
-                snapshot: snapshot
-              )
+              dep_result = if FeatureFlagsPoller.feature_enrollment?(dep_flag)
+                             FeatureFlagsPoller.feature_enrolled?(dep_flag, person_properties || {})
+                           else
+                             match_feature_flag_properties(
+                               dep_flag,
+                               distinct_id,
+                               properties,
+                               evaluation_cache,
+                               cohort_properties,
+                               person_properties: person_properties,
+                               snapshot: snapshot
+                             )
+                           end
               evaluation_cache[dep_flag_key] = dep_result
             rescue RequiresServerEvaluation => e
               # The dependent flag needs the server too. Nothing is cached, so a later lookup of this
@@ -1306,6 +1311,26 @@ module PostHog
       false
     end
 
+    def self.feature_enrollment?(flag)
+      (flag[:filters] || {})[:feature_enrollment] == true
+    end
+
+    # An early-access feature flag resolves to the person's enrollment: only true or "true" means enrolled,
+    # and any other present value, nil included, means opted out. Without the property only /flags knows
+    # the stored enrollment.
+    def self.feature_enrolled?(flag, person_properties)
+      enrollment_key = "$feature_enrollment/#{flag[:key]}"
+      enrollment = person_properties.fetch(enrollment_key.to_sym) do
+        person_properties.fetch(enrollment_key) do
+          raise InconclusiveMatchError.new(
+            "Flag has feature enrollment and '#{enrollment_key}' was not passed",
+            reason: UnresolvedFlagReason::MISSING_CONTEXT
+          )
+        end
+      end
+      [true, 'true'].include?(enrollment)
+    end
+
     # The unresolved reason that comes from the flag's definition alone, so it is known when
     # definitions load. Matches the reason local evaluation reports for the same cause.
     def self.definition_unresolved_reason(flag, flags_by_key, cohorts, group_type_mapping)
@@ -1313,6 +1338,9 @@ module PostHog
       return UnresolvedFlagReason::EXPERIENCE_CONTINUITY if flag[:ensure_experience_continuity]
 
       flag_filters = flag[:filters] || {}
+      # Enrollment decides the flag before its group aggregation and release conditions are read.
+      return nil if feature_enrollment?(flag)
+
       aggregation = flag_filters[:aggregation_group_type_index]
       if !aggregation.nil? && group_type_mapping[aggregation.to_s.to_sym].nil?
         return UnresolvedFlagReason::UNSUPPORTED_DEFINITION
@@ -1415,6 +1443,10 @@ module PostHog
                                            reason: UnresolvedFlagReason::EXPERIENCE_CONTINUITY)
       end
 
+      person_properties ||= {}
+      # Enrollment is a person property, so group-aggregated flags read it from the person too.
+      return self.class.feature_enrolled?(flag, person_properties) if self.class.feature_enrollment?(flag)
+
       # Create evaluation cache for flag dependencies
       evaluation_cache = {}
 
@@ -1422,13 +1454,14 @@ module PostHog
 
       aggregation_group_type_index = flag_filters[:aggregation_group_type_index]
       if aggregation_group_type_index.nil?
-        local_person_properties = person_properties || {}
+        local_person_properties = person_properties
         unless local_person_properties.key?(:distinct_id) || local_person_properties.key?('distinct_id')
           local_person_properties = local_person_properties.merge(distinct_id: distinct_id)
         end
 
         return match_feature_flag_properties(flag, distinct_id, local_person_properties, evaluation_cache,
                                              snapshot[:cohorts], groups: groups, group_properties: group_properties,
+                                                                 person_properties: person_properties,
                                                                  snapshot: snapshot)
       end
 
@@ -1455,7 +1488,7 @@ module PostHog
       focused_group_properties = group_properties[group_name_symbol]
       match_feature_flag_properties(flag, groups[group_name_symbol], focused_group_properties, evaluation_cache,
                                     snapshot[:cohorts], groups: groups, group_properties: group_properties,
-                                                        snapshot: snapshot)
+                                                        person_properties: person_properties, snapshot: snapshot)
     end
 
     def _compute_flag_payload_locally(key, match_value, snapshot: _evaluation_snapshot)
@@ -1471,8 +1504,11 @@ module PostHog
       response
     end
 
+    # person_properties defaults to properties, which hold the person's properties unless the flag is
+    # group-aggregated. Flag dependencies read feature enrollment from them.
     def match_feature_flag_properties(flag, distinct_id, properties, evaluation_cache, cohort_properties = {},
-                                      groups: {}, group_properties: {}, snapshot: _evaluation_snapshot)
+                                      groups: {}, group_properties: {}, person_properties: properties,
+                                      snapshot: _evaluation_snapshot)
       flag_filters = flag[:filters] || {}
 
       # Holdouts precede release conditions: a held-out identifier is excluded from
@@ -1524,7 +1560,7 @@ module PostHog
         end
 
         case condition_match_outcome(flag, effective_bucketing, condition, effective_properties, evaluation_cache,
-                                     cohort_properties, snapshot: snapshot)
+                                     cohort_properties, person_properties: person_properties, snapshot: snapshot)
         when :match
           variant_override = condition[:variant]
           flag_multivariate = flag_filters[:multivariate] || {}
@@ -1585,7 +1621,7 @@ module PostHog
     # Distinguishing :no_match from :out_of_rollout_bound lets the caller implement the
     # early_exit behavior (mirrors the server-side Rust evaluation engine).
     def condition_match_outcome(flag, distinct_id, condition, properties, evaluation_cache, cohort_properties = {},
-                                snapshot: _evaluation_snapshot)
+                                person_properties: properties, snapshot: _evaluation_snapshot)
       rollout_percentage = condition[:rollout_percentage]
 
       unless (condition[:properties] || []).empty?
@@ -1597,7 +1633,7 @@ module PostHog
           matches =
             if prop[:type] == 'flag'
               evaluate_flag_dependency(prop, evaluation_cache, distinct_id, properties, cohort_properties,
-                                       snapshot: snapshot)
+                                       person_properties: person_properties, snapshot: snapshot)
             else
               FeatureFlagsPoller.match_property(prop, properties, cohort_properties,
                                                 property_matching_version: snapshot[:property_matching_version])
