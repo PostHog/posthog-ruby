@@ -18,7 +18,6 @@ RSpec.describe 'PostHog::MCP person identity' do
   let(:server) { MCP::Server.new(name: 'docs-server', version: '1.0.0', tools: [PostHogMcpPersonTool]) }
 
   before do
-    allow(Kernel).to receive(:warn)
     PostHog::MCP.instrument(server, client, identify: lambda { |_request, _extra|
       { distinct_id: 'user-123', properties: { plan: 'pro' } }
     })

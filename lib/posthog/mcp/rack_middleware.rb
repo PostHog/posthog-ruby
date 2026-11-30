@@ -22,9 +22,6 @@ module PostHog
     # The decoded token (replayed or freshly minted) is exposed to the app as
     # `env['posthog_mcp.session']` ({SessionTokenPayload}).
     #
-    # @note Experimental. `PostHog::MCP` is not officially supported; see the
-    #   docs at https://posthog.com/docs/mcp-analytics.
-    #
     # @example An instrumented server behind a custom Rack stack
     #   use PostHog::MCP::RackMiddleware
     #
