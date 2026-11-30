@@ -779,7 +779,9 @@ module PostHog
     end
 
     def self.match_property_value(property, property_values, property_matching_version)
-      key = (property[:key] || property['key']).to_sym
+      key = property[:key] || property['key']
+      key = key.to_s if key.is_a?(Numeric)
+      key = key.to_sym
       value = property.key?(:value) ? property[:value] : property['value']
       operator = property[:operator] || property['operator'] || 'exact'
       override_value = property_values.fetch(key) do
@@ -1111,6 +1113,7 @@ module PostHog
         )
       end
 
+      assert_cohort_flag_leaves_parse(property_group, cohort_properties, Set.new)
       match_property_group(property_group, property_values, cohort_properties,
                            property_matching_version: property_matching_version)
     end
@@ -1131,7 +1134,6 @@ module PostHog
       else
         property_group_items_match?(properties, group_type) do |prop|
           matches = if cohort_flag_dependency?(prop)
-                      assert_cohort_flag_leaf_parses(prop)
                       false
                     else
                       match_property(prop, property_values, cohort_properties,
@@ -1148,14 +1150,38 @@ module PostHog
       extract_value(property, :type) == 'flag' && extract_value(property, :operator) == 'flag_evaluates_to'
     end
 
-    # The flags service can't parse a flag leaf whose key isn't a string or number, and then fails the
-    # whole cohort. RequiresServerEvaluation isn't an InconclusiveMatchError, so it does the same here.
-    def self.assert_cohort_flag_leaf_parses(property)
-      key = extract_value(property, :key)
-      return if key.is_a?(String) || key.is_a?(Numeric)
+    def self.unparsable_cohort_flag_leaf?(property)
+      return false unless extract_value(property, :type) == 'flag'
 
-      raise RequiresServerEvaluation.new("Can't parse a cohort flag filter with key #{key.inspect}",
-                                         reason: UnresolvedFlagReason::UNSUPPORTED_DEFINITION)
+      key = extract_value(property, :key)
+      !(key.is_a?(String) || key.is_a?(Numeric))
+    end
+
+    # The flags service parses every leaf of a cohort and of the cohorts it references before it
+    # evaluates any of them, so a flag leaf without a string or numeric key fails the cohort even when
+    # another leaf would decide it. It skips groups of a type it can't evaluate.
+    # RequiresServerEvaluation isn't an InconclusiveMatchError, so no group swallows it.
+    def self.assert_cohort_flag_leaves_parse(property_group, cohort_properties, visited_cohort_ids)
+      return unless %w[AND OR].include?(extract_value(property_group, :type))
+
+      (extract_value(property_group, :values) || []).each do |item|
+        next unless item.is_a?(Hash)
+
+        if item.key?(:values) || item.key?('values')
+          assert_cohort_flag_leaves_parse(item, cohort_properties, visited_cohort_ids)
+        elsif extract_value(item, :type) == 'cohort'
+          cohort_id = extract_value(item, :value).to_s
+          referenced = find_cohort_property(cohort_properties, cohort_id)
+          next if referenced.nil? || !visited_cohort_ids.add?(cohort_id)
+
+          assert_cohort_flag_leaves_parse(referenced, cohort_properties, visited_cohort_ids)
+        elsif unparsable_cohort_flag_leaf?(item)
+          raise RequiresServerEvaluation.new(
+            "Can't parse a cohort flag filter with key #{extract_value(item, :key).inspect}",
+            reason: UnresolvedFlagReason::UNSUPPORTED_DEFINITION
+          )
+        end
+      end
     end
 
     def self.extract_value(hash, key)
@@ -1400,8 +1426,10 @@ module PostHog
         filter = PostHog::Utils.symbolize_keys(property)
         if filter[:type] == 'cohort'
           unsupported_property?(filter, flags_by_key, cohorts, visited_cohort_ids)
+        elsif unparsable_cohort_flag_leaf?(filter)
+          true
         elsif cohort_flag_dependency?(filter)
-          !(filter[:key].is_a?(String) || filter[:key].is_a?(Numeric))
+          false
         else
           # Like evaluation, a cohort group checks any other flag filter as an ordinary property.
           unsupported_filter?(filter)
@@ -1417,7 +1445,8 @@ module PostHog
       true
     end
 
-    private_class_method :extract_value, :cohort_flag_dependency?, :assert_cohort_flag_leaf_parses,
+    private_class_method :extract_value, :cohort_flag_dependency?, :unparsable_cohort_flag_leaf?,
+                         :assert_cohort_flag_leaves_parse,
                          :find_cohort_property, :nested_property_group?,
                          :property_group_items_match?, :assert_property_filter_type_supported,
                          :assert_filter_supported,

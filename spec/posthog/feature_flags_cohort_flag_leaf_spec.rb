@@ -67,8 +67,39 @@ RSpec.describe PostHog::FeatureFlagsPoller, 'flag leaves in cohorts' do
     end
   end
 
+  [
+    ['AND', { key: 'plan', value: 'pro' }],
+    ['OR', { key: 'plan', value: 'free' }]
+  ].each do |group_type, deciding_leaf|
+    [
+      { key: nil, type: 'flag', operator: 'flag_evaluates_to', value: true, negation: true },
+      { type: 'flag', operator: 'exact', value: true },
+      { key: ['parent'], type: 'flag', operator: 'exact', value: true }
+    ].each do |bad_leaf|
+      it "falls back when #{bad_leaf.inspect} follows a leaf that decides the #{group_type} group" do
+        cohorts = { '1' => { type: group_type, values: [deciding_leaf, bad_leaf] } }
+        expect do
+          described_class.match_property({ key: 'id', type: 'cohort', value: 1 }, { 'plan' => 'free' }, cohorts)
+        end.to raise_error(PostHog::RequiresServerEvaluation)
+        expect(described_class.send(:unsupported_property?, { key: 'id', type: 'cohort', value: 1 }, {}, cohorts,
+                                    Set.new)).to be(true)
+      end
+    end
+  end
+
+  it 'falls back when a referenced cohort has a flag leaf without a usable key' do
+    cohorts = {
+      '1' => { type: 'OR', values: [{ key: 'plan', value: 'free' }, { key: 'id', type: 'cohort', value: 2 }] },
+      '2' => { type: 'AND', values: [{ type: 'flag', operator: 'exact', value: true }] }
+    }
+    expect do
+      described_class.match_property({ key: 'id', type: 'cohort', value: 1 }, { 'plan' => 'free' }, cohorts)
+    end.to raise_error(PostHog::RequiresServerEvaluation)
+  end
+
   it 'accepts a numeric key, as the flags service does' do
     expect(evaluate(dependency_leaf(key: 7, negation: true))).to be(true)
+    expect(evaluate({ key: 7, type: 'flag', operator: 'exact', value: 'x' }, { '7' => 'x' })).to be(true)
   end
 
   it 'does not report a flag_evaluates_to leaf as an unsupported definition' do
