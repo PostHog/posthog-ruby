@@ -1261,15 +1261,12 @@ module PostHog
         end
 
         # Check the cached result
-        cached_result = evaluation_cache[dep_flag_key]
-        if cached_result.nil?
-          # Previously inconclusive - raise error again
-          raise InconclusiveMatchError.new("Flag dependency '#{dep_flag_key}' was previously inconclusive",
-                                           reason: UnresolvedFlagReason::UNRESOLVED_DEPENDENCY)
-        elsif !cached_result
-          # Definitive False result - dependency failed
-          return false
-        end
+        # Previously inconclusive - raise error again. A false flag earlier in the chain doesn't decide the
+        # comparison: like the flags service, only the referenced flag's own value is compared.
+        next unless evaluation_cache[dep_flag_key].nil?
+
+        raise InconclusiveMatchError.new("Flag dependency '#{dep_flag_key}' was previously inconclusive",
+                                         reason: UnresolvedFlagReason::UNRESOLVED_DEPENDENCY)
       end
 
       # Get the expected value of the immediate dependency and the actual value

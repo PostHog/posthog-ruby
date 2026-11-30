@@ -146,6 +146,17 @@ module PostHog
         expect(compute('dependent', { enrollment_key => true })).to be(true)
         expect(compute('dependent', { enrollment_key => nil, region: 'USA' })).to be(false)
       end
+
+      it 'compares only the referenced flag when an earlier flag in the chain is false' do
+        base = flag(key: 'base', enrollment: :absent).merge(active: false)
+        beta = flag(properties: [depends_on('base')])
+        dependent_on_beta = depends_on('beta').merge(dependency_chain: %w[base beta])
+        load(base, beta, flag(key: 'dependent', properties: [dependent_on_beta], enrollment: :absent))
+
+        expect(compute('beta', { enrollment_key => true })).to be(true)
+        expect(compute('dependent', { enrollment_key => true })).to be(true)
+        expect(compute('dependent', { enrollment_key => false })).to be(false)
+      end
     end
 
     describe 'group-aggregated flags' do
