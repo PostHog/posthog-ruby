@@ -676,7 +676,8 @@ module PostHog
     #   the caller knows are absent for this evaluation. A listed key is absent even when +person_properties+
     #   has a value for it, so local evaluation resolves it definitively: +is_not_set+ and the negated operators
     #   (+is_not+, +not_icontains+, +not_starts_with+, +not_ends_with+, +not_regex+) match, and every other
-    #   operator doesn't. Keys starting with +__posthog_person_metadata__+ are ignored. Sent to +/flags+ on remote
+    #   operator the SDK evaluates locally doesn't. An operator it can't evaluate locally, or a filter without a
+    #   condition value, still falls back to +/flags+. Keys starting with +__posthog_person_metadata__+ are ignored. Sent to +/flags+ on remote
     #   evaluation. At most 1000 keys, counting duplicates; a longer list raises +ArgumentError+ and is never
     #   truncated.
     # @param [Hash{String, Symbol => Array<String, Symbol>, Set<String, Symbol>}, nil] group_property_keys_known_absent
