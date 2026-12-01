@@ -687,6 +687,46 @@ module PostHog
       expect(snapshot.get_flag('dependent')).to be(true)
     end
 
+    describe 'feature enrollment' do
+      let(:enrollment_key) { '$feature_enrollment/beta-feature' }
+
+      def enrollment_flag(*properties)
+        flag('beta-feature', *properties).tap { |f| f[:filters][:feature_enrollment] = true }
+      end
+
+      it 'resolves from the release conditions when the enrollment key is listed' do
+        c = local_client(enrollment_flag)
+
+        expect(c.get_feature_flag('beta-feature', 'user-1', person_property_keys_known_absent: [enrollment_key]))
+          .to be(true)
+        expect(WebMock).not_to have_requested(:post, flags_endpoint)
+      end
+
+      it 'lets the listing override a supplied enrollment value' do
+        c = local_client(enrollment_flag(person('plan', 'exact', 'pro')))
+
+        snapshot = c.evaluate_flags('user-1', flag_keys: ['beta-feature'], only_evaluate_locally: true,
+                                              person_properties: { enrollment_key => true },
+                                              person_property_keys_known_absent: [enrollment_key, 'plan'])
+
+        expect(snapshot.get_flag('beta-feature')).to be(false)
+        expect(snapshot.unresolved_flags).to be_empty
+      end
+
+      it 'resolves a dependency on the enrollment flag when the enrollment key is listed' do
+        dependency = { key: 'beta-feature', type: 'flag', value: true, operator: 'flag_evaluates_to',
+                       dependency_chain: ['beta-feature'] }
+        c = local_client(enrollment_flag, flag('dependent', dependency))
+
+        unlisted = c.evaluate_flags('user-1', flag_keys: ['dependent'], only_evaluate_locally: true)
+        listed = c.evaluate_flags('user-1', flag_keys: ['dependent'], only_evaluate_locally: true,
+                                            person_property_keys_known_absent: [enrollment_key])
+
+        expect(unlisted.unresolved_flags).to eq('dependent' => UnresolvedFlagReason::UNRESOLVED_DEPENDENCY)
+        expect(listed.get_flag('dependent')).to be(true)
+      end
+    end
+
     describe 'the /flags request body' do
       let(:inconclusive_flag) { flag('needs-region', person('region', 'exact', 'eu')) }
 
