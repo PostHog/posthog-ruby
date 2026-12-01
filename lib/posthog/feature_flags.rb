@@ -1320,18 +1320,21 @@ module PostHog
     # Per-evaluation bookkeeping for flag dependencies, kept apart from the result cache. A cycle depends on the
     # path to a flag, so the flags on it are not cached. A result computed while the depth limit or budget cut
     # something off below it is kept as a depth-limited result instead of cached, with the depth and resolution
-    # version it was computed at. A failure holds at that depth or deeper, but a value holds only at exactly that
-    # depth: deeper, more branches are cut off. Both hold only until a key that was cut off or has a depth-limited
-    # result is resolved, which bumps the resolution version.
+    # version it was computed at. Reusing a failure at the same or deeper depth is a conservative approximation that
+    # keeps the work linear: a deeper cut-off could hide what failed, so it stays inconclusive and defers to the
+    # server. A value is reused only at exactly the same depth, where re-evaluation would give the same result, so
+    # values are kept per depth and a failure keeps the shallowest depth it was seen at. Both hold only until a key
+    # that was cut off or has a depth-limited result is resolved, which bumps the resolution version.
     class DependencyEvaluation
-      attr_reader :in_progress, :depth_limited_results, :resolution_version
+      attr_reader :in_progress, :resolution_version
       attr_accessor :evaluations, :cycles, :depth_limits
 
       def initialize(flag_key = nil)
         @path = flag_key.nil? ? [] : [flag_key]
         @in_progress = Set.new(@path)
         @cycle_edges = Set.new
-        @depth_limited_results = {}
+        @depth_limited_values = {}
+        @depth_limited_failures = {}
         @depth_limited_keys = Set.new
         @resolution_version = 0
         @evaluations = 0
@@ -1339,9 +1342,27 @@ module PostHog
         @depth_limits = 0
       end
 
-      def store_depth_limited_result(flag_key, result)
-        @depth_limited_results[flag_key] = result
+      def store_depth_limited_value(flag_key, depth, value, resolution_version)
+        @depth_limited_values[[flag_key, depth]] = { value: value, resolution_version: resolution_version }
         @depth_limited_keys.add(flag_key)
+      end
+
+      def store_depth_limited_failure(flag_key, depth, error, resolution_version)
+        stored = @depth_limited_failures[flag_key]
+        unless !stored.nil? && stored[:resolution_version] == resolution_version && stored[:depth] <= depth
+          @depth_limited_failures[flag_key] = { error: error, depth: depth, resolution_version: resolution_version }
+        end
+        @depth_limited_keys.add(flag_key)
+      end
+
+      # The stored value from exactly this depth, or else the stored failure from this depth or shallower, while
+      # the resolution version is unchanged.
+      def depth_limited_result(flag_key, depth)
+        value = @depth_limited_values[[flag_key, depth]]
+        return value if !value.nil? && value[:resolution_version] == @resolution_version
+
+        failure = @depth_limited_failures[flag_key]
+        failure if !failure.nil? && failure[:resolution_version] == @resolution_version && failure[:depth] <= depth
       end
 
       # Called when a flag's result is cached. Results that a cut-off of this flag limited may now differ.
@@ -1398,9 +1419,8 @@ module PostHog
           dep_flag_key, "Flag dependency chain for '#{dep_flag_key}' is deeper than #{MAX_FLAG_DEPENDENCY_DEPTH}"
         )
       end
-      stored = dependency_evaluation.depth_limited_results[dep_flag_key]
-      if !stored.nil? && stored[:resolution_version] == dependency_evaluation.resolution_version &&
-         (stored.key?(:error) ? entry_depth >= stored[:depth] : entry_depth == stored[:depth])
+      stored = dependency_evaluation.depth_limited_result(dep_flag_key, entry_depth)
+      unless stored.nil?
         # The reused result is depth-limited, so the flags that depend on it are too.
         dependency_evaluation.depth_limits += 1
         raise stored[:error] if stored.key?(:error)
@@ -1424,9 +1444,13 @@ module PostHog
           next true
         end
 
-        dependency_evaluation.store_depth_limited_result(
-          dep_flag_key, outcome.merge(depth: entry_depth, resolution_version: resolution_version)
-        )
+        if outcome.key?(:error)
+          dependency_evaluation.store_depth_limited_failure(dep_flag_key, entry_depth, outcome[:error],
+                                                            resolution_version)
+        else
+          dependency_evaluation.store_depth_limited_value(dep_flag_key, entry_depth, outcome[:value],
+                                                          resolution_version)
+        end
         false
       end
       dependency_evaluation.enter(dep_flag_key)

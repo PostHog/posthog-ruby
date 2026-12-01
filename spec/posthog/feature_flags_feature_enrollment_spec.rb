@@ -304,9 +304,9 @@ module PostHog
         end
         load(*flags)
         calls = 0
-        allow(poller).to receive(:evaluate_uncached_flag_dependency).and_wrap_original do |original, *args|
+        allow(poller).to receive(:evaluate_uncached_flag_dependency).and_wrap_original do |original, *args, **kwargs|
           calls += 1
-          original.call(*args)
+          original.call(*args, **kwargs)
         end
 
         expect(compute("flag-#{count - 1}")).to be(true)
@@ -451,6 +451,61 @@ module PostHog
         # p1 is true at first because x ran out of depth for s and fell back to 'b'. Once s requires the server,
         # so do x and p1.
         expect_unresolved(UnresolvedFlagReason::UNRESOLVED_DEPENDENCY, RequiresServerEvaluation) { compute('root') }
+      end
+
+      it 'keeps the work linear when a too-deep fallback chain is reached alternately from two depths' do
+        length = described_class::MAX_FLAG_DEPENDENCY_DEPTH + 2
+        chain = (1..length).map do |i|
+          link = flag(key: "x-#{i}", enrollment: :absent)
+          link[:filters][:groups] = [
+            { properties: [depends_on(i == 1 ? 'leaf' : "x-#{i - 1}")], rollout_percentage: 100 },
+            { properties: [], rollout_percentage: 100 }
+          ]
+          link
+        end
+        top_of_chain = chain.last[:key]
+        wrappers = (1..60).map do |i|
+          flag(key: "pad-#{i}", properties: [depends_on(top_of_chain)], enrollment: :absent)
+        end
+        root = flag(key: 'root', enrollment: :absent)
+        # Each pair reaches the top of the chain directly at depth 1, then through a wrapper at depth 2.
+        root[:filters][:groups] = wrappers.flat_map do |wrapper|
+          [{ properties: [depends_on(top_of_chain, false)], rollout_percentage: 100 },
+           { properties: [depends_on(wrapper[:key], false)], rollout_percentage: 100 }]
+        end
+        root[:filters][:groups] << { properties: [depends_on('healthy')], rollout_percentage: 100 }
+        load(root, *wrappers, flag(key: 'healthy', properties: [depends_on('leaf')], enrollment: :absent),
+             *chain.reverse, flag(key: 'leaf', enrollment: :absent))
+        calls = 0
+        allow(poller).to receive(:evaluate_uncached_flag_dependency).and_wrap_original do |original, *args, **kwargs|
+          calls += 1
+          original.call(*args, **kwargs)
+        end
+
+        expect(compute('root')).to be(true)
+        # The chain is walked once from each depth, not once per reference.
+        expect(calls).to be <= 1_000
+      end
+
+      it 'reuses a server-requiring failure deeper when a deeper cut-off would hide it' do
+        stub_const("#{described_class}::MAX_FLAG_DEPENDENCY_DEPTH", 2)
+        s = flag(key: 's', enrollment: :absent)
+        s[:filters][:groups] = [{ properties: [depends_on('t')], rollout_percentage: 100 },
+                                { properties: [static_cohort], rollout_percentage: 100 }]
+        root = flag(key: 'root', enrollment: :absent)
+        root[:filters][:groups] = [
+          { properties: [region_is_usa, depends_on('x')], rollout_percentage: 100 },
+          { properties: [depends_on('unrelated', false)], rollout_percentage: 100 },
+          { properties: [depends_on('q')], rollout_percentage: 100 }
+        ]
+        load(flag(key: 'z', enrollment: :absent, active: false),
+             flag(key: 't', properties: [depends_on('z')], enrollment: :absent), s,
+             fallback_variant_flag('x', [depends_on('s')]),
+             flag(key: 'q', properties: [depends_on('x', 'b')], enrollment: :absent),
+             flag(key: 'unrelated', enrollment: :absent), root)
+
+        # t is false, so s needs the static cohort. Reached deeper, s is cut off and x falls back to 'b', hiding that.
+        expect { compute('root') }.to raise_error(RequiresServerEvaluation)
       end
 
       it 'stops evaluating dependencies after the evaluation budget' do
