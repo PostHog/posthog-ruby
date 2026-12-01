@@ -1418,6 +1418,7 @@ module PostHog
       # the flag was evaluated, so a key its own conditions resolved still invalidates it.
       cacheable = lambda do |outcome|
         next false unless dependency_evaluation.cycles == cycles
+
         if dependency_evaluation.depth_limits == depth_limits
           dependency_evaluation.resolved!(dep_flag_key)
           next true
