@@ -1378,7 +1378,11 @@ module PostHog
       end
       return "Circular dependency detected for flag '#{key}'" if dependency_chain.empty?
 
-      missing_dependency = dependency_chain.find { |dep_flag_key| flags_by_key[dep_flag_key].nil? }
+      missing_dependency = if flags_by_key[property[:key]].nil?
+                             key
+                           else
+                             dependency_chain.find { |dep_flag_key| flags_by_key[dep_flag_key].nil? }
+                           end
       return nil if missing_dependency.nil?
 
       "Cannot evaluate flag dependency '#{missing_dependency}' - flag not found in local flags"

@@ -2353,6 +2353,17 @@ module PostHog
       expect(evaluation_cache).to eq({})
     end
 
+    it 'reports a referenced flag missing from the definitions as unsupported_definition' do
+      dependency = depends_on('missing').merge(dependency_chain: %w[base])
+
+      expect_unresolved(InconclusiveMatchError, UnresolvedFlagReason::UNSUPPORTED_DEFINITION) do
+        evaluate(flag('checkout', [dependency]), {}, flags: [flag('base', [])])
+      end
+      expect(FeatureFlagsPoller.definition_unresolved_reason(flag('checkout', [dependency]),
+                                                             { 'base' => flag('base', []) }, {}, {}))
+        .to eq(UnresolvedFlagReason::UNSUPPORTED_DEFINITION)
+    end
+
     [['a circular chain', []], ['a chain that is not a list', nil]].each do |description, dependency_chain|
       it "reports #{description} as unsupported_definition" do
         dependency = depends_on('base').merge(dependency_chain: dependency_chain)
