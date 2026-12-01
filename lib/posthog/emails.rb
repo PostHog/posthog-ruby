@@ -44,6 +44,16 @@ module PostHog
   #     html: rendered_html,
   #     distinct_id: 'user_123'
   #   )
+  #
+  # @example Email headers and event tags on a code send
+  #   posthog.emails.send(
+  #     to: 'user@example.com',
+  #     template_key: 'order-shipped',
+  #     subject: 'Your order has shipped',
+  #     html: rendered_html,
+  #     headers: { 'X-Entity-Ref-ID' => 'order-1234' },
+  #     tags: { 'plan' => 'pro', 'flow' => 'order-shipped' }
+  #   )
   class Emails
     include PostHog::Logging
     include PostHog::Utils
@@ -97,7 +107,9 @@ module PostHog
                         "project's engagement setting."
     CODE_FORM_WHY = 'A send with template_key takes its content from your code.'
     TEMPLATE_FIELDS = %i[template_data].freeze
-    CODE_FIELDS = %i[subject html text from reply_to cc bcc attachments sensitive tracking capture_engagement].freeze
+    CODE_FIELDS = %i[
+      subject html text from reply_to cc bcc attachments sensitive tracking capture_engagement headers tags
+    ].freeze
     NETWORK_ERRORS = [
       Timeout::Error, SocketError, SystemCallError, IOError, EOFError, OpenSSL::SSL::SSLError,
       Net::HTTPBadResponse, Net::HTTPHeaderSyntaxError, Net::ProtocolError, Zlib::Error
@@ -173,6 +185,23 @@ module PostHog
     # @param capture_engagement [Boolean] Deprecated: use +tracking: { engagement: false }+ instead. Code form:
     #   whether PostHog captures the email's engagement events. It still works, but a send can't set both. Sent
     #   only when you set it.
+    # @param headers [Hash{String => String}] Code form: email headers that PostHog puts on the email itself, not on
+    #   the HTTP request, such as +{ 'X-Entity-Ref-ID' => 'order-1234' }+. At most 8. PostHog takes `In-Reply-To`,
+    #   `References`, `List-Unsubscribe`, `List-Unsubscribe-Post`, `List-Id` and any `X-` header, but not `X-PostHog-`
+    #   or `X-SES-` headers. A value is at most 870 ASCII characters without line breaks. Only an `X-` header takes
+    #   non-ASCII text, up to 200 UTF-8 bytes. A header PostHog sets itself, such as `List-Unsubscribe` on marketing
+    #   email, keeps PostHog's value. The client checks only that it is a Hash and sends it as given: PostHog refuses
+    #   other names and values with {EmailError#code} `invalid_header`. An empty Hash sends nothing. A template send
+    #   can't take it, and PostHog refuses it from the PostHog test sender with `sandbox_fields_unsupported`, and with
+    #   `field_not_accepted` where PostHog doesn't take it yet. Added in posthog-ruby 3.40.0.
+    # @param tags [Hash{String => String}] Code form: names and values PostHog adds to the email's events, such as
+    #   +{ 'plan' => 'pro' }+. They come back as `$email_tags` on the `$workflows_email_sent`, delivered, opened,
+    #   clicked and bounced events, so you can break those down by a property such as `$email_tags.plan`. At most 10.
+    #   A name is 1 to 64 letters, digits, `_` and `-`, and starts with a letter or digit. A value is 1 to 256 of the
+    #   same characters. The client checks only that it is a Hash and sends it as given: PostHog refuses other names
+    #   and values with {EmailError#code} `invalid_tag`. An empty Hash sends nothing. A template send can't take it,
+    #   and PostHog refuses it from the PostHog test sender with `sandbox_fields_unsupported`, and with
+    #   `field_not_accepted` where PostHog doesn't take it yet. Added in posthog-ruby 3.40.0.
     # @param distinct_id [String] The recipient's distinct ID in your product. The email's events go to this
     #   person. Without it, they go to a person whose distinct ID is the email address.
     # @param idempotency_key [String] 1 to 255 visible ASCII characters. A send with a key PostHog has already
@@ -193,12 +222,12 @@ module PostHog
     def send(
       to:, template_id: nil, template_data: nil, template_key: nil, subject: nil, html: nil, text: nil, from: nil,
       reply_to: nil, cc: nil, bcc: nil, attachments: nil, sensitive: nil, tracking: nil, capture_engagement: nil,
-      distinct_id: nil, idempotency_key: nil, max_retries: nil
+      headers: nil, tags: nil, distinct_id: nil, idempotency_key: nil, max_retries: nil
     )
       fields = {
         template_data: template_data, subject: subject, html: html, text: text, from: from, reply_to: reply_to,
         cc: cc, bcc: bcc, attachments: attachments, sensitive: sensitive, tracking: tracking,
-        capture_engagement: capture_engagement
+        capture_engagement: capture_engagement, headers: headers, tags: tags
       }.compact
       check_recipient(to, distinct_id, idempotency_key, max_retries)
       payload = content(template_id, template_key, fields).merge(to: to)
@@ -206,13 +235,14 @@ module PostHog
       payload[:attachments] = files.references unless files.empty?
       payload[:distinct_id] = distinct_id unless distinct_id.nil?
       body = JSON.generate(payload)
-      headers = { 'Content-Type' => 'application/json', 'Idempotency-Key' => idempotency_key || SecureRandom.uuid }
+      request_headers = { 'Content-Type' => 'application/json',
+                          'Idempotency-Key' => idempotency_key || SecureRandom.uuid }
 
       result = call('no email was sent', SEND_KEY_NEEDED) do |secret_key|
         upload(files, secret_key, max_retries || @max_retries) unless files.empty?
         uri = URI(@app_host + SEND_PATH)
         with_retries(max_retries || @max_retries) do
-          parse_send_reply(request(Net::HTTP::Post.new(uri), uri, secret_key, headers, body))
+          parse_send_reply(request(Net::HTTP::Post.new(uri), uri, secret_key, request_headers, body))
         end
       end
       result.warnings.each { |warning| logger.warn("PostHog email warning #{warning.code}: #{warning.message}") }
@@ -355,6 +385,9 @@ module PostHog
       %i[capture_engagement sensitive].each do |name|
         raise ArgumentError, "#{name} must be true or false." unless [nil, true, false].include?(fields[name])
       end
+      %i[headers tags].each do |name|
+        raise ArgumentError, "#{name} must be a Hash." if fields.key?(name) && !fields[name].is_a?(Hash)
+      end
 
       code = fields.slice(:subject, :html, :text, :from).merge(template_key: template_key)
       code[:reply_to] = addresses(:reply_to, fields[:reply_to]) if fields.key?(:reply_to)
@@ -365,6 +398,7 @@ module PostHog
       code[:capture_engagement] = fields[:capture_engagement] if fields.key?(:capture_engagement)
       code[:sensitive] = fields[:sensitive] if fields.key?(:sensitive)
       code[:tracking] = tracking(fields[:tracking]) if fields.key?(:tracking)
+      %i[headers tags].each { |name| code[name] = fields[name] unless fields.fetch(name, {}).empty? }
       code
     end
 
