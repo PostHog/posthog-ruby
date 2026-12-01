@@ -524,10 +524,18 @@ module PostHog
 
     # Class methods
 
-    # A usable group key is a non-empty string or a number. Any other key counts as no key, matching
-    # the server: conditions aggregated on that group type are skipped.
+    # A usable group key is a non-empty string or a finite number, as it is sent to the server as JSON. A
+    # Symbol is sent as its string. Any other key counts as no key, matching the server: conditions
+    # aggregated on that group type are skipped.
     def self.usable_group_key?(group_key)
-      (group_key.is_a?(String) && !group_key.empty?) || group_key.is_a?(Numeric)
+      case group_key
+      when String, Symbol
+        !group_key.empty?
+      when Numeric
+        group_key.finite?
+      else
+        false
+      end
     end
 
     def self.pick_unresolved_reason(current, reason)

@@ -16,7 +16,9 @@ module PostHog
 
     unusable_group_keys = { 'an empty string' => '', 'nil' => nil, 'true' => true, 'false' => false,
                             'an array' => [], 'a hash' => {}, 'a non-empty array' => ['acme'],
-                            'a non-empty hash' => { id: 'acme' } }
+                            'a non-empty hash' => { id: 'acme' }, 'an empty symbol' => :'',
+                            'NaN' => Float::NAN, 'infinity' => Float::INFINITY,
+                            'negative infinity' => -Float::INFINITY }
 
     def local_client(*flags)
       stub_request(:get, definitions_endpoint).to_return(
@@ -268,7 +270,8 @@ module PostHog
         end
       end
 
-      { 'a string' => %w[acme acme], 'an integer' => [42, '42'], 'a float' => [4.5, '4.5'] }
+      { 'a string' => %w[acme acme], 'a symbol' => [:acme, 'acme'], 'an integer' => [42, '42'],
+        'a float' => [4.5, '4.5'] }
         .each do |description, (group_key, rendered_key)|
           it "evaluates and buckets #{description} as its rendered string" do
             c = local_client(variant_flag)
