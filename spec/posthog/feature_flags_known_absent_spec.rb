@@ -818,6 +818,44 @@ module PostHog
       end
     end
 
+    describe 'public flag getters' do
+      {
+        'get_feature_flag' => ->(c, key, **kw) { c.get_feature_flag(key, 'user-1', **kw) },
+        'is_feature_enabled' => ->(c, key, **kw) { c.is_feature_enabled(key, 'user-1', **kw) },
+        'get_feature_flag_result' => ->(c, key, **kw) { c.get_feature_flag_result(key, 'user-1', **kw)&.value },
+        'get_feature_flag_payload' => ->(c, key, **kw) { c.get_feature_flag_payload(key, 'user-1', **kw) },
+        'get_all_flags' => ->(c, key, **kw) { c.get_all_flags('user-1', **kw)[key] },
+        'get_all_flags_and_payloads' => lambda { |c, key, **kw|
+          c.get_all_flags_and_payloads('user-1', **kw)[:featureFlagPayloads][key]
+        },
+        'evaluate_flags' => ->(c, key, **kw) { c.evaluate_flags('user-1', flag_keys: [key], **kw).get_flag(key) }
+      }.each do |method, call|
+        context method do
+          it 'resolves a listed key locally without a remote request' do
+            definition = flag('incomplete', person('plan', 'is_not_set'))
+            definition[:filters][:payloads] = { 'true' => 'listed' }
+            c = local_client(definition)
+
+            result = call.call(c, 'incomplete', person_property_keys_known_absent: ['plan'])
+
+            expect(result).to(satisfy { |value| [true, 'listed'].include?(value) })
+            expect(WebMock).not_to have_requested(:post, flags_endpoint)
+          end
+
+          it 'sends the listed keys on fallback' do
+            c = local_client(flag('needs-region', person('region', 'exact', 'eu')))
+
+            call.call(c, 'needs-region', person_property_keys_known_absent: ['plan'],
+                                         group_property_keys_known_absent: { organization: ['tier'] })
+
+            body = flags_request_body
+            expect(body['person_property_keys_known_absent']).to eq(['plan'])
+            expect(body['group_property_keys_known_absent']).to eq('organization' => ['tier'])
+          end
+        end
+      end
+    end
+
     describe 'capture(send_feature_flags:)' do
       def group_filter(key, operator, value = nil)
         filter = { key: key, operator: operator, type: 'group', group_type_index: 1 }
