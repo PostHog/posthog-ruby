@@ -1956,6 +1956,8 @@ module PostHog
     # no usable holdout or the identifier falls outside it, leaving ordinary evaluation
     # unchanged.
     def holdout_variant_for(holdout, bucketing_value)
+      return nil if holdout.nil?
+
       percentage = holdout_exclusion_percentage(holdout)
       return nil if percentage.nil?
       # The server treats 100 as everyone without hashing, so a full holdout can't miss on a hash boundary.
