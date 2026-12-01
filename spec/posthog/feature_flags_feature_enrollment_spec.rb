@@ -274,6 +274,76 @@ module PostHog
 
         expect_unresolved(UnresolvedFlagReason::UNRESOLVED_DEPENDENCY) { compute("flag-#{depth}") }
       end
+
+      it 'lets a shallower reference resolve a flag a too-deep chain also reaches' do
+        chain = (1..99).map do |i|
+          flag(key: "c#{i}", properties: [depends_on(i == 1 ? 'shared' : "c#{i - 1}")], enrollment: :absent)
+        end
+        top = flag(key: 'top', enrollment: :absent)
+        top[:filters][:groups] = [
+          { properties: [depends_on('c99')], rollout_percentage: 100 },
+          { properties: [depends_on('shared')], rollout_percentage: 100 }
+        ]
+        load(flag(key: 'leaf', enrollment: :absent),
+             flag(key: 'shared', properties: [depends_on('leaf')], enrollment: :absent), *chain, top)
+
+        expect(compute('top')).to be(true)
+      end
+
+      it 'stops evaluating dependencies after the evaluation budget' do
+        stub_const("#{described_class}::MAX_FLAG_DEPENDENCY_EVALUATIONS", 2)
+        chain = (1..3).map do |i|
+          flag(key: "f#{i}", properties: [depends_on(i == 1 ? 'leaf' : "f#{i - 1}")], enrollment: :absent)
+        end
+        load(flag(key: 'leaf', enrollment: :absent), *chain)
+
+        expect(compute('f2')).to be(true)
+        expect_unresolved(UnresolvedFlagReason::UNRESOLVED_DEPENDENCY) { compute('f3') }
+      end
+    end
+
+    describe 'diamond dependency graphs' do
+      it 'evaluates a shared static-cohort dependency once instead of exponentially' do
+        depth = 15
+        flags = [flag(key: 'f0', properties: [static_cohort], enrollment: :absent)]
+        chain = ['f0']
+        (1..depth).each do |level|
+          if level == 1
+            %w[a b].each { |s| flags << flag(key: "f1_#{s}", properties: [depends_on('f0')], enrollment: :absent) }
+          else
+            pa = "f#{level - 1}_a"
+            pb = "f#{level - 1}_b"
+            %w[a b].each do |s|
+              flags << flag(
+                key: "f#{level}_#{s}",
+                properties: [
+                  depends_on(pa).merge(dependency_chain: chain - [pb]),
+                  depends_on(pb).merge(dependency_chain: chain - [pa])
+                ],
+                enrollment: :absent
+              )
+            end
+          end
+          chain += ["f#{level}_a", "f#{level}_b"]
+        end
+        flags << flag(
+          key: 'top',
+          properties: [
+            depends_on("f#{depth}_a").merge(dependency_chain: chain - ["f#{depth}_b"]),
+            depends_on("f#{depth}_b").merge(dependency_chain: chain - ["f#{depth}_a"])
+          ],
+          enrollment: :absent
+        )
+        load(*flags)
+        calls = 0
+        allow(poller).to receive(:evaluate_flag_dependency).and_wrap_original do |original, *args, **kwargs|
+          calls += 1
+          original.call(*args, **kwargs)
+        end
+
+        expect_unresolved(UnresolvedFlagReason::UNRESOLVED_DEPENDENCY, RequiresServerEvaluation) { compute('top') }
+        expect(calls).to be <= flags.size * 4
+      end
     end
 
     describe '.definition_unresolved_reason' do

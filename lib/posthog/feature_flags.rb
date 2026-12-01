@@ -34,6 +34,11 @@ module PostHog
     # so the load-time check stays in step with evaluation.
     # Same bound as the other server SDKs.
     MAX_FLAG_DEPENDENCY_DEPTH = 100
+    # Path-dependent failures are not cached, so a cycle or an over-deep chain could repeat work. Past this many
+    # dependency evaluations in one flag evaluation, the remaining dependencies are inconclusive.
+    MAX_FLAG_DEPENDENCY_EVALUATIONS = 10_000
+    # Cached for a dependency that requires the server, so a later lookup requires it too without re-evaluating.
+    DEPENDENCY_REQUIRES_SERVER = Object.new.freeze
     REGEX_OPERATORS = %w[regex not_regex].freeze
     NUMERIC_OPERATORS = %w[gt gte lt lte].freeze
     DATE_OPERATORS = %w[is_date_before is_date_after].freeze
@@ -1198,7 +1203,9 @@ module PostHog
     # @param cohort_properties [Hash] Cohort properties for evaluation
     # @return [Boolean] True if all dependencies in the chain evaluate to true, false otherwise
     def evaluate_flag_dependency(property, evaluation_cache, distinct_id, properties, cohort_properties,
-                                 person_properties: properties, snapshot: _evaluation_snapshot)
+                                 person_properties: properties, snapshot: _evaluation_snapshot,
+                                 dependency_evaluation: nil)
+      dependency_evaluation ||= DependencyEvaluation.new
       if snapshot[:flags_by_key].nil? || evaluation_cache.nil?
         # Cannot evaluate flag dependencies without required context
         raise InconclusiveMatchError.new(
@@ -1231,47 +1238,14 @@ module PostHog
             reason: UnresolvedFlagReason::UNRESOLVED_DEPENDENCY
           )
         else
-          depth = Thread.current[:posthog_flag_dependency_depth] || 0
-          # Deeper chains are inconclusive, so a long chain can't exhaust the stack.
-          if depth >= MAX_FLAG_DEPENDENCY_DEPTH
-            raise InconclusiveMatchError.new(
-              "Flag dependency chain for '#{dep_flag_key}' is deeper than #{MAX_FLAG_DEPENDENCY_DEPTH}",
-              reason: UnresolvedFlagReason::UNRESOLVED_DEPENDENCY
-            )
-          end
-
-          # Marked inconclusive while it is evaluated, so a malformed chain that leads back to it can't recurse.
-          evaluation_cache[dep_flag_key] = nil
-          Thread.current[:posthog_flag_dependency_depth] = depth + 1
-          begin
-            dep_result = if FeatureFlagsPoller.feature_enrollment?(dep_flag)
-                           FeatureFlagsPoller.feature_enrolled?(dep_flag, person_properties || {})
-                         else
-                           match_feature_flag_properties(
-                             dep_flag,
-                             distinct_id,
-                             properties,
-                             evaluation_cache,
-                             cohort_properties,
-                             person_properties: person_properties,
-                             snapshot: snapshot
-                           )
-                         end
-            evaluation_cache[dep_flag_key] = dep_result
-          rescue RequiresServerEvaluation => e
-            # The dependent flag needs the server too. Nothing is cached, so a later lookup of this
-            # dependency also requires the server instead of reading it as merely inconclusive.
-            evaluation_cache.delete(dep_flag_key)
-            raise RequiresServerEvaluation.new("Cannot evaluate flag dependency '#{dep_flag_key}': #{e.message}",
-                                               reason: UnresolvedFlagReason::UNRESOLVED_DEPENDENCY)
-          rescue InconclusiveMatchError => e
-            # If we can't evaluate a dependency, store nil and propagate the error
-            raise InconclusiveMatchError.new("Cannot evaluate flag dependency '#{dep_flag_key}': #{e.message}",
-                                             reason: UnresolvedFlagReason::UNRESOLVED_DEPENDENCY)
-          ensure
-            Thread.current[:posthog_flag_dependency_depth] = depth
-          end
+          evaluate_uncached_flag_dependency(dep_flag_key, dep_flag, evaluation_cache, distinct_id, properties,
+                                            cohort_properties, person_properties, snapshot, dependency_evaluation)
         end
+      end
+
+      if evaluation_cache[dep_flag_key].equal?(DEPENDENCY_REQUIRES_SERVER)
+        raise RequiresServerEvaluation.new("Flag dependency '#{dep_flag_key}' requires server evaluation",
+                                           reason: UnresolvedFlagReason::UNRESOLVED_DEPENDENCY)
       end
 
       if evaluation_cache[dep_flag_key].nil?
@@ -1286,6 +1260,70 @@ module PostHog
       actual_value = evaluation_cache[property[:key]]
 
       self.class.matches_dependency_value(expected_value, actual_value)
+    end
+
+    # Per-evaluation bookkeeping for flag dependencies, kept apart from the result cache. A failure that depends
+    # on the path to a flag (a cycle, the depth limit or the budget) counts in path_failures, so the flags on
+    # that path are not cached and a shallower reference can still resolve them.
+    class DependencyEvaluation
+      attr_reader :in_progress
+      attr_accessor :evaluations, :path_failures
+
+      def initialize(flag_key = nil)
+        @in_progress = flag_key.nil? ? Set.new : Set[flag_key]
+        @evaluations = 0
+        @path_failures = 0
+      end
+
+      def path_failure!(message)
+        @path_failures += 1
+        raise InconclusiveMatchError.new(message, reason: UnresolvedFlagReason::UNRESOLVED_DEPENDENCY)
+      end
+    end
+
+    def evaluate_uncached_flag_dependency(dep_flag_key, dep_flag, evaluation_cache, distinct_id, properties,
+                                          cohort_properties, person_properties, snapshot, dependency_evaluation)
+      if dependency_evaluation.in_progress.include?(dep_flag_key)
+        dependency_evaluation.path_failure!("Circular dependency detected for flag '#{dep_flag_key}'")
+      end
+      if dependency_evaluation.evaluations >= MAX_FLAG_DEPENDENCY_EVALUATIONS
+        dependency_evaluation.path_failure!("Evaluated more than #{MAX_FLAG_DEPENDENCY_EVALUATIONS} flag dependencies")
+      end
+      # Deeper chains are inconclusive, so a long chain can't exhaust the stack. The top-level flag is in
+      # progress too, so the depth is one less than the number of flags in progress.
+      if dependency_evaluation.in_progress.size > MAX_FLAG_DEPENDENCY_DEPTH
+        dependency_evaluation.path_failure!(
+          "Flag dependency chain for '#{dep_flag_key}' is deeper than #{MAX_FLAG_DEPENDENCY_DEPTH}"
+        )
+      end
+
+      dependency_evaluation.evaluations += 1
+      path_failures = dependency_evaluation.path_failures
+      dependency_evaluation.in_progress.add(dep_flag_key)
+      begin
+        dep_result = if FeatureFlagsPoller.feature_enrollment?(dep_flag)
+                       FeatureFlagsPoller.feature_enrolled?(dep_flag, person_properties || {})
+                     else
+                       match_feature_flag_properties(
+                         dep_flag, distinct_id, properties, evaluation_cache, cohort_properties,
+                         person_properties: person_properties, snapshot: snapshot,
+                         dependency_evaluation: dependency_evaluation
+                       )
+                     end
+        evaluation_cache[dep_flag_key] = dep_result if dependency_evaluation.path_failures == path_failures
+      rescue RequiresServerEvaluation => e
+        if dependency_evaluation.path_failures == path_failures
+          evaluation_cache[dep_flag_key] = DEPENDENCY_REQUIRES_SERVER
+        end
+        raise RequiresServerEvaluation.new("Cannot evaluate flag dependency '#{dep_flag_key}': #{e.message}",
+                                           reason: UnresolvedFlagReason::UNRESOLVED_DEPENDENCY)
+      rescue InconclusiveMatchError => e
+        evaluation_cache[dep_flag_key] = nil if dependency_evaluation.path_failures == path_failures
+        raise InconclusiveMatchError.new("Cannot evaluate flag dependency '#{dep_flag_key}': #{e.message}",
+                                         reason: UnresolvedFlagReason::UNRESOLVED_DEPENDENCY)
+      ensure
+        dependency_evaluation.in_progress.delete(dep_flag_key)
+      end
     end
 
     def self.matches_dependency_value(expected_value, actual_value)
@@ -1520,7 +1558,8 @@ module PostHog
     # group-aggregated. Flag dependencies read feature enrollment from them.
     def match_feature_flag_properties(flag, distinct_id, properties, evaluation_cache, cohort_properties = {},
                                       groups: {}, group_properties: {}, person_properties: properties,
-                                      snapshot: _evaluation_snapshot)
+                                      snapshot: _evaluation_snapshot, dependency_evaluation: nil)
+      dependency_evaluation ||= DependencyEvaluation.new(flag[:key])
       flag_filters = flag[:filters] || {}
 
       # Holdouts precede release conditions: a held-out identifier is excluded from
@@ -1572,7 +1611,9 @@ module PostHog
         end
 
         case condition_match_outcome(flag, effective_bucketing, condition, effective_properties, evaluation_cache,
-                                     cohort_properties, person_properties: person_properties, snapshot: snapshot)
+                                     cohort_properties, person_properties: person_properties,
+                                                        snapshot: snapshot,
+                                                        dependency_evaluation: dependency_evaluation)
         when :match
           variant_override = condition[:variant]
           flag_multivariate = flag_filters[:multivariate] || {}
@@ -1633,7 +1674,8 @@ module PostHog
     # Distinguishing :no_match from :out_of_rollout_bound lets the caller implement the
     # early_exit behavior (mirrors the server-side Rust evaluation engine).
     def condition_match_outcome(flag, distinct_id, condition, properties, evaluation_cache, cohort_properties = {},
-                                person_properties: properties, snapshot: _evaluation_snapshot)
+                                person_properties: properties, snapshot: _evaluation_snapshot,
+                                dependency_evaluation: nil)
       rollout_percentage = condition[:rollout_percentage]
 
       unless (condition[:properties] || []).empty?
@@ -1645,7 +1687,8 @@ module PostHog
           matches =
             if prop[:type] == 'flag'
               evaluate_flag_dependency(prop, evaluation_cache, distinct_id, properties, cohort_properties,
-                                       person_properties: person_properties, snapshot: snapshot)
+                                       person_properties: person_properties, snapshot: snapshot,
+                                       dependency_evaluation: dependency_evaluation)
             else
               FeatureFlagsPoller.match_property(prop, properties, cohort_properties,
                                                 property_matching_version: snapshot[:property_matching_version])
