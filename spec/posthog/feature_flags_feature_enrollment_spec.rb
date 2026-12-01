@@ -314,6 +314,46 @@ module PostHog
         expect(calls).to be <= 5_000
       end
 
+      it "doesn't reuse a fallback value a dependency took because of the depth limit on a deeper path" do
+        stub_const("#{described_class}::MAX_FLAG_DEPENDENCY_DEPTH", 2)
+        x = flag(key: 'x', enrollment: :absent)
+        x[:filters][:multivariate] = { variants: [{ key: 'a', rollout_percentage: 50 },
+                                                  { key: 'b', rollout_percentage: 50 }] }
+        x[:filters][:groups] = [
+          { properties: [depends_on('d')], rollout_percentage: 100, variant: 'a' },
+          { properties: [], rollout_percentage: 100, variant: 'b' }
+        ]
+        t = flag(key: 't', enrollment: :absent)
+        t[:filters][:groups] = [
+          { properties: [depends_on('p1')], rollout_percentage: 100 },
+          { properties: [depends_on('x', 'a')], rollout_percentage: 100 }
+        ]
+        load(flag(key: 'd', enrollment: :absent),
+             flag(key: 'p1', properties: [depends_on('x', 'a')], enrollment: :absent), x, t)
+
+        expect(compute('x')).to eq('a')
+        # From t, x reached through p1 is too deep to evaluate d, so it falls back to 'b'. Its second condition
+        # reaches x at a shallower depth, where x is 'a'.
+        expect(compute('t')).to be(true)
+      end
+
+      it 'evaluates a too-deep chain again once another condition has resolved its tail' do
+        stub_const("#{described_class}::MAX_FLAG_DEPENDENCY_DEPTH", 2)
+        root = flag(key: 'root', enrollment: :absent)
+        root[:filters][:groups] = [
+          { properties: [depends_on('c1')], rollout_percentage: 100 },
+          { properties: [depends_on('c2', false)], rollout_percentage: 100 },
+          { properties: [depends_on('c1')], rollout_percentage: 100 }
+        ]
+        load(flag(key: 'leaf', enrollment: :absent),
+             flag(key: 'c2', properties: [depends_on('leaf')], enrollment: :absent),
+             flag(key: 'c1', properties: [depends_on('c2')], enrollment: :absent), root)
+
+        # The first condition runs out of depth at leaf. The second resolves and caches c2 from a shallower path,
+        # so the third reaches c1 at the same depth as the first and now resolves.
+        expect(compute('root')).to be(true)
+      end
+
       it 'stops evaluating dependencies after the evaluation budget' do
         stub_const("#{described_class}::MAX_FLAG_DEPENDENCY_EVALUATIONS", 2)
         chain = (1..3).map do |i|
@@ -323,6 +363,41 @@ module PostHog
 
         expect(compute('f2')).to be(true)
         expect_unresolved(UnresolvedFlagReason::UNRESOLVED_DEPENDENCY) { compute('f3') }
+      end
+    end
+
+    describe 'circular dependencies' do
+      def cyclic_flags
+        [flag(key: 'self-cycle', properties: [depends_on('self-cycle')], enrollment: :absent),
+         flag(key: 'b', properties: [depends_on('c').merge(dependency_chain: %w[b c])], enrollment: :absent),
+         flag(key: 'c', properties: [depends_on('b').merge(dependency_chain: %w[c b])], enrollment: :absent),
+         flag(key: 'on-cycle', properties: [depends_on('b').merge(dependency_chain: %w[c b])], enrollment: :absent)]
+      end
+
+      it 'reports flags on a cycle as unsupported_definition' do
+        load(*cyclic_flags)
+
+        %w[self-cycle b c].each do |key|
+          expect_unresolved(UnresolvedFlagReason::UNSUPPORTED_DEFINITION) { compute(key) }
+        end
+      end
+
+      it 'reports a flag that depends on a cycle as unresolved_dependency' do
+        load(*cyclic_flags)
+
+        expect_unresolved(UnresolvedFlagReason::UNRESOLVED_DEPENDENCY) { compute('on-cycle') }
+      end
+
+      it 'uses a fallback condition of a flag on a cycle' do
+        b = flag(key: 'b', enrollment: :absent)
+        b[:filters][:groups] = [
+          { properties: [depends_on('c').merge(dependency_chain: %w[b c])], rollout_percentage: 100 },
+          { properties: [], rollout_percentage: 100 }
+        ]
+        load(b, flag(key: 'c', properties: [depends_on('b').merge(dependency_chain: %w[c b])], enrollment: :absent))
+
+        expect(compute('b')).to be(true)
+        expect(compute('c')).to be(true)
       end
     end
 
