@@ -525,7 +525,10 @@ module PostHog
 
     # Only the exact value "device_id" buckets person conditions on the device id.
     def self.device_bucketed?(flag, flag_filters = flag[:filters] || {})
-      (flag[:bucketing_identifier] || flag_filters[:bucketing_identifier]) == 'device_id'
+      identifier = flag[:bucketing_identifier]
+      # A malformed flag fails when it is evaluated, not while the definitions load.
+      identifier ||= flag_filters[:bucketing_identifier] if flag_filters.is_a?(Hash)
+      identifier == 'device_id'
     end
 
     def self.pick_unresolved_reason(current, reason)
