@@ -1318,22 +1318,35 @@ module PostHog
     end
 
     # Per-evaluation bookkeeping for flag dependencies, kept apart from the result cache. A cycle depends on the
-    # path to a flag, so the flags on it are not cached. A result computed while the depth limit or budget was hit
-    # below it holds only on paths at least as deep, so it is depth-tagged instead of cached: it is reused only at
-    # the same depth or deeper while the cache has not grown, so each flag is evaluated at most once per depth and
-    # cache size.
+    # path to a flag, so the flags on it are not cached. A result computed while the depth limit or budget cut
+    # something off below it is kept as a depth-limited result instead of cached, with the depth and resolution
+    # version it was computed at. A failure holds at that depth or deeper, but a value holds only at exactly that
+    # depth: deeper, more branches are cut off. Both hold only until a key that was cut off or has a depth-limited
+    # result is resolved, which bumps the resolution version.
     class DependencyEvaluation
-      attr_reader :in_progress, :depth_tagged
+      attr_reader :in_progress, :depth_limited_results, :resolution_version
       attr_accessor :evaluations, :cycles, :depth_limits
 
       def initialize(flag_key = nil)
         @path = flag_key.nil? ? [] : [flag_key]
         @in_progress = Set.new(@path)
         @cycle_edges = Set.new
-        @depth_tagged = {}
+        @depth_limited_results = {}
+        @depth_limited_keys = Set.new
+        @resolution_version = 0
         @evaluations = 0
         @cycles = 0
         @depth_limits = 0
+      end
+
+      def store_depth_limited_result(flag_key, result)
+        @depth_limited_results[flag_key] = result
+        @depth_limited_keys.add(flag_key)
+      end
+
+      # Called when a flag's result is cached. Results that a cut-off of this flag limited may now differ.
+      def resolved!(flag_key)
+        @resolution_version += 1 if @depth_limited_keys.delete?(flag_key)
       end
 
       # The flag whose conditions are being evaluated, or nil before the first one is entered.
@@ -1363,8 +1376,9 @@ module PostHog
         @cycle_edges.include?([parent_key, flag_key])
       end
 
-      def depth_limit!(message)
+      def depth_limit!(flag_key, message)
         @depth_limits += 1
+        @depth_limited_keys.add(flag_key)
         raise InconclusiveMatchError.new(message, reason: UnresolvedFlagReason::UNRESOLVED_DEPENDENCY)
       end
     end
@@ -1372,38 +1386,46 @@ module PostHog
     def evaluate_uncached_flag_dependency(dep_flag_key, dep_flag, evaluation_cache, distinct_id, properties,
                                           cohort_properties, person_properties, snapshot, dependency_evaluation)
       dependency_evaluation.cycle!(dep_flag_key) if dependency_evaluation.in_progress.include?(dep_flag_key)
+      if dependency_evaluation.evaluations >= MAX_FLAG_DEPENDENCY_EVALUATIONS
+        dependency_evaluation.depth_limit!(dep_flag_key,
+                                           "Evaluated more than #{MAX_FLAG_DEPENDENCY_EVALUATIONS} flag dependencies")
+      end
       # The top-level flag is in progress too, so the depth is one less than the number of flags in progress.
       entry_depth = dependency_evaluation.in_progress.size
-      tagged = dependency_evaluation.depth_tagged[dep_flag_key]
-      if !tagged.nil? && entry_depth >= tagged[:depth] && evaluation_cache.size == tagged[:cache_size]
-        # The reused result is depth-tagged, so the flags that depend on it are too.
-        dependency_evaluation.depth_limits += 1
-        raise tagged[:error] if tagged.key?(:error)
-
-        return tagged[:value]
-      end
-      if dependency_evaluation.evaluations >= MAX_FLAG_DEPENDENCY_EVALUATIONS
-        dependency_evaluation.depth_limit!("Evaluated more than #{MAX_FLAG_DEPENDENCY_EVALUATIONS} flag dependencies")
-      end
       # Deeper chains are inconclusive, so a long chain can't exhaust the stack.
       if entry_depth > MAX_FLAG_DEPENDENCY_DEPTH
         dependency_evaluation.depth_limit!(
-          "Flag dependency chain for '#{dep_flag_key}' is deeper than #{MAX_FLAG_DEPENDENCY_DEPTH}"
+          dep_flag_key, "Flag dependency chain for '#{dep_flag_key}' is deeper than #{MAX_FLAG_DEPENDENCY_DEPTH}"
         )
+      end
+      stored = dependency_evaluation.depth_limited_results[dep_flag_key]
+      if !stored.nil? && stored[:resolution_version] == dependency_evaluation.resolution_version &&
+         (stored.key?(:error) ? entry_depth >= stored[:depth] : entry_depth == stored[:depth])
+        # The reused result is depth-limited, so the flags that depend on it are too.
+        dependency_evaluation.depth_limits += 1
+        raise stored[:error] if stored.key?(:error)
+
+        return stored[:value]
       end
 
       dependency_evaluation.evaluations += 1
       cycles = dependency_evaluation.cycles
       depth_limits = dependency_evaluation.depth_limits
+      resolution_version = dependency_evaluation.resolution_version
       parent_key = dependency_evaluation.current_flag
       # Whether a result can be cached: not when a cycle or the depth limit or budget was hit below it. A cycle's
-      # result is dropped; a depth-limited one is depth-tagged with the depth and cache size it was computed at.
+      # result is dropped; a depth-limited one is stored with the depth and the resolution version from before
+      # the flag was evaluated, so a key its own conditions resolved still invalidates it.
       cacheable = lambda do |outcome|
         next false unless dependency_evaluation.cycles == cycles
-        next true if dependency_evaluation.depth_limits == depth_limits
+        if dependency_evaluation.depth_limits == depth_limits
+          dependency_evaluation.resolved!(dep_flag_key)
+          next true
+        end
 
-        dependency_evaluation.depth_tagged[dep_flag_key] = outcome.merge(depth: entry_depth,
-                                                                         cache_size: evaluation_cache.size)
+        dependency_evaluation.store_depth_limited_result(
+          dep_flag_key, outcome.merge(depth: entry_depth, resolution_version: resolution_version)
+        )
         false
       end
       dependency_evaluation.enter(dep_flag_key)

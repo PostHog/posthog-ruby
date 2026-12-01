@@ -354,6 +354,105 @@ module PostHog
         expect(compute('root')).to be(true)
       end
 
+      def fallback_variant_flag(key, first_condition_properties, *other_conditions)
+        variant_flag = flag(key: key, enrollment: :absent)
+        variant_flag[:filters][:multivariate] = { variants: [{ key: 'a', rollout_percentage: 50 },
+                                                             { key: 'b', rollout_percentage: 50 }] }
+        variant_flag[:filters][:groups] = [
+          { properties: first_condition_properties, rollout_percentage: 100, variant: 'a' },
+          *other_conditions,
+          { properties: [], rollout_percentage: 100, variant: 'b' }
+        ]
+        variant_flag
+      end
+
+      it "doesn't reuse a value a dependency took because of the depth limit at a deeper depth" do
+        stub_const("#{described_class}::MAX_FLAG_DEPENDENCY_DEPTH", 2)
+        root = flag(key: 'root', enrollment: :absent)
+        root[:filters][:groups] = [
+          { properties: [depends_on('m')], rollout_percentage: 100 },
+          { properties: [depends_on('q')], rollout_percentage: 100 }
+        ]
+        load(flag(key: 'y', enrollment: :absent),
+             fallback_variant_flag('x', [depends_on('y')]),
+             flag(key: 'm', properties: [depends_on('x', 'a')], enrollment: :absent),
+             flag(key: 'q', properties: [depends_on('m', false)], enrollment: :absent), root)
+
+        # At depth 1, m is false because x ran out of depth for y and fell back to 'b'. Through q, m is at depth
+        # 2, where x itself is too deep, so m and q are inconclusive.
+        expect_unresolved(UnresolvedFlagReason::UNRESOLVED_DEPENDENCY) { compute('root') }
+      end
+
+      it "doesn't reuse a value a dependency took because of the depth limit past the limit" do
+        stub_const("#{described_class}::MAX_FLAG_DEPENDENCY_DEPTH", 2)
+        root = flag(key: 'root', enrollment: :absent)
+        root[:filters][:groups] = [
+          { properties: [depends_on('a')], rollout_percentage: 100 },
+          { properties: [depends_on('c')], rollout_percentage: 100 }
+        ]
+        load(flag(key: 'y', enrollment: :absent),
+             fallback_variant_flag('x', [depends_on('y')]),
+             flag(key: 'a', properties: [depends_on('x', 'a')], enrollment: :absent),
+             flag(key: 'd', properties: [depends_on('x', 'b')], enrollment: :absent),
+             flag(key: 'c', properties: [depends_on('d')], enrollment: :absent), root)
+
+        # x falls back to 'b' at depth 2, the limit. Through c and d, x is at depth 3, past the limit.
+        expect_unresolved(UnresolvedFlagReason::UNRESOLVED_DEPENDENCY) { compute('root') }
+      end
+
+      it 'evaluates a fallback value again once its own later condition has resolved the tail it ran out of' do
+        stub_const("#{described_class}::MAX_FLAG_DEPENDENCY_DEPTH", 2)
+        root = flag(key: 'root', enrollment: :absent)
+        root[:filters][:groups] = [
+          { properties: [depends_on('x', 'a')], rollout_percentage: 100 },
+          { properties: [depends_on('x', 'a')], rollout_percentage: 100 }
+        ]
+        x = fallback_variant_flag('x', [depends_on('middle')],
+                                  { properties: [depends_on('tail', false)], rollout_percentage: 100 })
+        load(flag(key: 'tail', enrollment: :absent),
+             flag(key: 'middle', properties: [depends_on('tail')], enrollment: :absent), x, root)
+
+        # x's first condition runs out of depth at tail, its second caches tail, and it falls back to 'b'. Reached
+        # again at the same depth, middle resolves through the cached tail, so x is 'a'.
+        expect(compute('root')).to be(true)
+      end
+
+      it 'keeps resolving other dependencies when unrelated flags are cached between references to a too-deep chain' do
+        chain = (1..(described_class::MAX_FLAG_DEPENDENCY_DEPTH + 2)).map do |i|
+          flag(key: "c#{i}", properties: [depends_on(i == 1 ? 'leaf' : "c#{i - 1}")], enrollment: :absent)
+        end
+        top_of_chain = chain.last[:key]
+        unrelated = (1..120).map { |i| flag(key: "u#{i}", enrollment: :absent) }
+        root = flag(key: 'root', enrollment: :absent)
+        root[:filters][:groups] = unrelated.flat_map do |u|
+          [{ properties: [depends_on(top_of_chain)], rollout_percentage: 100 },
+           { properties: [depends_on(u[:key], false)], rollout_percentage: 100 }]
+        end
+        root[:filters][:groups] << { properties: [depends_on('healthy')], rollout_percentage: 100 }
+        load(root, *unrelated.reverse, flag(key: 'healthy', properties: [depends_on('leaf')], enrollment: :absent),
+             *chain.reverse, flag(key: 'leaf', enrollment: :absent))
+
+        expect(compute('root')).to be(true)
+      end
+
+      it 'evaluates a fallback value again once a key it ran out of depth for requires the server' do
+        stub_const("#{described_class}::MAX_FLAG_DEPENDENCY_DEPTH", 2)
+        root = flag(key: 'root', enrollment: :absent)
+        root[:filters][:groups] = [
+          { properties: [depends_on('p1', false)], rollout_percentage: 100 },
+          # region is missing, so this condition is inconclusive and evaluation continues after s requires the server.
+          { properties: [region_is_usa, depends_on('s')], rollout_percentage: 100 },
+          { properties: [depends_on('p1')], rollout_percentage: 100 }
+        ]
+        load(flag(key: 's', properties: [static_cohort], enrollment: :absent),
+             fallback_variant_flag('x', [depends_on('s')]),
+             flag(key: 'p1', properties: [depends_on('x', 'b')], enrollment: :absent), root)
+
+        # p1 is true at first because x ran out of depth for s and fell back to 'b'. Once s requires the server,
+        # so do x and p1.
+        expect_unresolved(UnresolvedFlagReason::UNRESOLVED_DEPENDENCY, RequiresServerEvaluation) { compute('root') }
+      end
+
       it 'stops evaluating dependencies after the evaluation budget' do
         stub_const("#{described_class}::MAX_FLAG_DEPENDENCY_EVALUATIONS", 2)
         chain = (1..3).map do |i|
