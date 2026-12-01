@@ -4,8 +4,6 @@ module PostHog
   module MCP
     # Handle returned by {PostHog::MCP.instrument}. Emits custom events onto the
     # same pipeline as the auto-captured `$mcp_*` events.
-    #
-    # @note Experimental.
     class Analytics
       FLUSH_TIMEOUT_SECONDS = 10
       private_constant :FLUSH_TIMEOUT_SECONDS

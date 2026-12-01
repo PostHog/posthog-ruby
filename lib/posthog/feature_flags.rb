@@ -29,6 +29,13 @@ module PostHog
       UnresolvedFlagReason::UNRESOLVED_DEPENDENCY,
       UnresolvedFlagReason::MISSING_CONTEXT
     ].freeze
+    # Same bound as the other server SDKs.
+    MAX_FLAG_DEPENDENCY_DEPTH = 100
+    # Path-dependent results are not cached, so a cycle or an over-deep chain could repeat work. Past this many
+    # dependency evaluations in one flag evaluation, the remaining dependencies are inconclusive.
+    MAX_FLAG_DEPENDENCY_EVALUATIONS = 10_000
+    # Cached for a dependency that requires the server, so a later lookup requires it too without re-evaluating.
+    DEPENDENCY_REQUIRES_SERVER = Object.new.freeze
 
     # Operator groups that share one branch in both match_property_value and assert_filter_supported,
     # so the load-time check stays in step with evaluation.
@@ -801,7 +808,9 @@ module PostHog
     end
 
     def self.match_property_value(property, property_values, property_matching_version)
-      key = (property[:key] || property['key']).to_sym
+      key = property[:key] || property['key']
+      key = key.to_s if key.is_a?(Numeric)
+      key = key.to_sym
       value = property.key?(:value) ? property[:value] : property['value']
       operator = property[:operator] || property['operator'] || 'exact'
       override_value = property_values.fetch(key) do
@@ -1133,6 +1142,7 @@ module PostHog
         )
       end
 
+      assert_cohort_flag_leaves_parse(property_group, cohort_properties, Set.new)
       match_property_group(property_group, property_values, cohort_properties,
                            property_matching_version: property_matching_version)
     end
@@ -1152,9 +1162,53 @@ module PostHog
         end
       else
         property_group_items_match?(properties, group_type) do |prop|
-          matches = match_property(prop, property_values, cohort_properties,
-                                   property_matching_version: property_matching_version)
+          matches = if cohort_flag_dependency?(prop)
+                      false
+                    else
+                      match_property(prop, property_values, cohort_properties,
+                                     property_matching_version: property_matching_version)
+                    end
           extract_value(prop, :negation) ? !matches : matches
+        end
+      end
+    end
+
+    # The flags service doesn't resolve a flag dependency inside a cohort. Its property matcher
+    # rejects flag_evaluates_to, which makes the leaf a definitive non-match.
+    def self.cohort_flag_dependency?(property)
+      extract_value(property, :type) == 'flag' && extract_value(property, :operator) == 'flag_evaluates_to'
+    end
+
+    def self.unparsable_cohort_flag_leaf?(property)
+      return false unless extract_value(property, :type) == 'flag'
+
+      key = extract_value(property, :key)
+      !(key.is_a?(String) || key.is_a?(Numeric))
+    end
+
+    # The flags service parses every leaf of a cohort and of the cohorts it references before it
+    # evaluates any of them, so a flag leaf without a string or numeric key fails the cohort even when
+    # another leaf would decide it. It skips groups of a type it can't evaluate.
+    # RequiresServerEvaluation isn't an InconclusiveMatchError, so no group swallows it.
+    def self.assert_cohort_flag_leaves_parse(property_group, cohort_properties, visited_cohort_ids)
+      return unless %w[AND OR].include?(extract_value(property_group, :type))
+
+      (extract_value(property_group, :values) || []).each do |item|
+        next unless item.is_a?(Hash)
+
+        if item.key?(:values) || item.key?('values')
+          assert_cohort_flag_leaves_parse(item, cohort_properties, visited_cohort_ids)
+        elsif extract_value(item, :type) == 'cohort'
+          cohort_id = extract_value(item, :value).to_s
+          referenced = find_cohort_property(cohort_properties, cohort_id)
+          next if referenced.nil? || !visited_cohort_ids.add?(cohort_id)
+
+          assert_cohort_flag_leaves_parse(referenced, cohort_properties, visited_cohort_ids)
+        elsif unparsable_cohort_flag_leaf?(item)
+          raise RequiresServerEvaluation.new(
+            "Can't parse a cohort flag filter with key #{extract_value(item, :key).inspect}",
+            reason: UnresolvedFlagReason::UNSUPPORTED_DEFINITION
+          )
         end
       end
     end
@@ -1209,16 +1263,19 @@ module PostHog
       group_type == 'AND'
     end
 
-    # Evaluates a flag dependency property according to the dependency chain algorithm.
+    # Evaluates a flag dependency property. The dependency_chain is only checked for missing definitions, not
+    # walked: only the flag named by property[:key] is evaluated, and its value is compared with property[:value].
     #
     # @param property [Hash] Flag property with type="flag" and dependency_chain
     # @param evaluation_cache [Hash] Cache for storing evaluation results
     # @param distinct_id [String] The distinct ID being evaluated
     # @param properties [Hash] Person properties for evaluation
     # @param cohort_properties [Hash] Cohort properties for evaluation
-    # @return [Boolean] True if all dependencies in the chain evaluate to true, false otherwise
+    # @return [Boolean] True if the referenced flag's value matches property[:value], false otherwise
     def evaluate_flag_dependency(property, evaluation_cache, distinct_id, properties, cohort_properties,
-                                 snapshot: _evaluation_snapshot, device_id: nil)
+                                 person_properties: properties, snapshot: _evaluation_snapshot,
+                                 device_id: nil, dependency_evaluation: nil)
+      dependency_evaluation ||= DependencyEvaluation.new
       if snapshot[:flags_by_key].nil? || evaluation_cache.nil?
         # Cannot evaluate flag dependencies without required context
         raise InconclusiveMatchError.new(
@@ -1235,67 +1292,175 @@ module PostHog
         raise InconclusiveMatchError.new(definition_error, reason: UnresolvedFlagReason::UNSUPPORTED_DEFINITION)
       end
 
-      dependency_chain = property[:dependency_chain]
+      # Like the flags service, only the referenced flag is evaluated, with full flag evaluation. Its own
+      # conditions evaluate the flags they depend on, so a flag it skips, such as the release conditions of an
+      # enrollment flag, never decides the comparison.
+      dep_flag_key = property[:key]
+      actual_value = if evaluation_cache.key?(dep_flag_key)
+                       cached_flag_dependency_value(dep_flag_key, evaluation_cache)
+                     else
+                       evaluate_flag_dependency_value(dep_flag_key, evaluation_cache, distinct_id, properties,
+                                                      cohort_properties, person_properties, snapshot,
+                                                      dependency_evaluation, device_id: device_id)
+                     end
 
-      # Evaluate all dependencies in the chain order
-      dependency_chain.each do |dep_flag_key|
-        unless evaluation_cache.key?(dep_flag_key)
-          # Need to evaluate this dependency first
-          dep_flag = snapshot[:flags_by_key][dep_flag_key]
-          if !dep_flag[:active]
-            # Check if the flag is active (same check as in _compute_flag_locally)
-            evaluation_cache[dep_flag_key] = false
-          elsif dep_flag[:ensure_experience_continuity]
-            evaluation_cache[dep_flag_key] = nil
-            raise InconclusiveMatchError.new(
-              "Cannot evaluate flag dependency '#{dep_flag_key}' - flag has experience continuity enabled",
-              reason: UnresolvedFlagReason::UNRESOLVED_DEPENDENCY
-            )
-          else
-            # Recursively evaluate the dependency using existing instance method
-            begin
-              dep_result = match_feature_flag_properties(
-                dep_flag,
-                distinct_id,
-                properties,
-                evaluation_cache,
-                cohort_properties,
-                snapshot: snapshot,
-                device_id: device_id
-              )
-              evaluation_cache[dep_flag_key] = dep_result
-            rescue RequiresServerEvaluation => e
-              # The dependent flag needs the server too. Nothing is cached, so a later lookup of this
-              # dependency also requires the server instead of reading it as merely inconclusive.
-              raise RequiresServerEvaluation.new("Cannot evaluate flag dependency '#{dep_flag_key}': #{e.message}",
-                                                 reason: UnresolvedFlagReason::UNRESOLVED_DEPENDENCY)
-            rescue InconclusiveMatchError => e
-              # If we can't evaluate a dependency, store nil and propagate the error
-              evaluation_cache[dep_flag_key] = nil
-              raise InconclusiveMatchError.new("Cannot evaluate flag dependency '#{dep_flag_key}': #{e.message}",
-                                               reason: UnresolvedFlagReason::UNRESOLVED_DEPENDENCY)
-            end
-          end
-        end
+      self.class.matches_dependency_value(property[:value], actual_value)
+    end
 
-        # Check the cached result
-        cached_result = evaluation_cache[dep_flag_key]
-        if cached_result.nil?
-          # Previously inconclusive - raise error again
-          raise InconclusiveMatchError.new("Flag dependency '#{dep_flag_key}' was previously inconclusive",
+    def cached_flag_dependency_value(dep_flag_key, evaluation_cache)
+      value = evaluation_cache[dep_flag_key]
+      if value.equal?(DEPENDENCY_REQUIRES_SERVER)
+        raise RequiresServerEvaluation.new("Flag dependency '#{dep_flag_key}' requires server evaluation",
                                            reason: UnresolvedFlagReason::UNRESOLVED_DEPENDENCY)
-        elsif !cached_result
-          # Definitive False result - dependency failed
-          return false
-        end
+      end
+      if value.nil?
+        raise InconclusiveMatchError.new("Flag dependency '#{dep_flag_key}' was previously inconclusive",
+                                         reason: UnresolvedFlagReason::UNRESOLVED_DEPENDENCY)
       end
 
-      # Get the expected value of the immediate dependency and the actual value
-      expected_value = property[:value]
-      # The flag we want to evaluate is defined by :key which should ALSO be the last key in the dependency chain
-      actual_value = evaluation_cache[property[:key]]
+      value
+    end
 
-      self.class.matches_dependency_value(expected_value, actual_value)
+    def evaluate_flag_dependency_value(dep_flag_key, evaluation_cache, distinct_id, properties, cohort_properties,
+                                       person_properties, snapshot, dependency_evaluation, device_id: nil)
+      dep_flag = snapshot[:flags_by_key][dep_flag_key]
+      # Same check as in _compute_flag_locally.
+      return evaluation_cache[dep_flag_key] = false unless dep_flag[:active]
+
+      if dep_flag[:ensure_experience_continuity]
+        evaluation_cache[dep_flag_key] = nil
+        raise InconclusiveMatchError.new(
+          "Cannot evaluate flag dependency '#{dep_flag_key}' - flag has experience continuity enabled",
+          reason: UnresolvedFlagReason::UNRESOLVED_DEPENDENCY
+        )
+      end
+
+      evaluate_uncached_flag_dependency(dep_flag_key, dep_flag, evaluation_cache, distinct_id, properties,
+                                        cohort_properties, person_properties, snapshot, dependency_evaluation,
+                                        device_id: device_id)
+    end
+
+    # Per-evaluation bookkeeping for flag dependencies, kept apart from the result cache. A cycle depends on the
+    # path to a flag, so the flags on it are not cached. A result computed while the depth limit or budget was hit
+    # below it holds only on paths at least as deep, so it is depth-tagged instead of cached: it is reused only at
+    # the same depth or deeper while the cache has not grown, so each flag is evaluated at most once per depth and
+    # cache size.
+    class DependencyEvaluation
+      attr_reader :in_progress, :depth_tagged
+      attr_accessor :evaluations, :cycles, :depth_limits
+
+      def initialize(flag_key = nil)
+        @path = flag_key.nil? ? [] : [flag_key]
+        @in_progress = Set.new(@path)
+        @cycle_edges = Set.new
+        @depth_tagged = {}
+        @evaluations = 0
+        @cycles = 0
+        @depth_limits = 0
+      end
+
+      # The flag whose conditions are being evaluated, or nil before the first one is entered.
+      def current_flag
+        @path.last
+      end
+
+      def enter(flag_key)
+        @path.push(flag_key)
+        @in_progress.add(flag_key)
+      end
+
+      def exit_flag
+        @in_progress.delete(@path.pop)
+      end
+
+      # Every flag on a cycle has a circular definition, so the flag that closes it reports unsupported_definition.
+      def cycle!(flag_key)
+        @cycles += 1
+        cycle_path = @path.drop(@path.index(flag_key))
+        cycle_path.each_cons(2) { |edge| @cycle_edges.add(edge) }
+        raise InconclusiveMatchError.new("Circular dependency detected for flag '#{flag_key}'",
+                                         reason: UnresolvedFlagReason::UNSUPPORTED_DEFINITION)
+      end
+
+      def cycle_edge?(parent_key, flag_key)
+        @cycle_edges.include?([parent_key, flag_key])
+      end
+
+      def depth_limit!(message)
+        @depth_limits += 1
+        raise InconclusiveMatchError.new(message, reason: UnresolvedFlagReason::UNRESOLVED_DEPENDENCY)
+      end
+    end
+
+    def evaluate_uncached_flag_dependency(dep_flag_key, dep_flag, evaluation_cache, distinct_id, properties,
+                                          cohort_properties, person_properties, snapshot, dependency_evaluation,
+                                          device_id: nil)
+      dependency_evaluation.cycle!(dep_flag_key) if dependency_evaluation.in_progress.include?(dep_flag_key)
+      # The top-level flag is in progress too, so the depth is one less than the number of flags in progress.
+      entry_depth = dependency_evaluation.in_progress.size
+      tagged = dependency_evaluation.depth_tagged[dep_flag_key]
+      if !tagged.nil? && entry_depth >= tagged[:depth] && evaluation_cache.size == tagged[:cache_size]
+        # The reused result is depth-tagged, so the flags that depend on it are too.
+        dependency_evaluation.depth_limits += 1
+        raise tagged[:error] if tagged.key?(:error)
+
+        return tagged[:value]
+      end
+      if dependency_evaluation.evaluations >= MAX_FLAG_DEPENDENCY_EVALUATIONS
+        dependency_evaluation.depth_limit!("Evaluated more than #{MAX_FLAG_DEPENDENCY_EVALUATIONS} flag dependencies")
+      end
+      # Deeper chains are inconclusive, so a long chain can't exhaust the stack.
+      if entry_depth > MAX_FLAG_DEPENDENCY_DEPTH
+        dependency_evaluation.depth_limit!(
+          "Flag dependency chain for '#{dep_flag_key}' is deeper than #{MAX_FLAG_DEPENDENCY_DEPTH}"
+        )
+      end
+
+      dependency_evaluation.evaluations += 1
+      cycles = dependency_evaluation.cycles
+      depth_limits = dependency_evaluation.depth_limits
+      parent_key = dependency_evaluation.current_flag
+      # Whether a result can be cached: not when a cycle or the depth limit or budget was hit below it. A cycle's
+      # result is dropped; a depth-limited one is depth-tagged with the depth and cache size it was computed at.
+      cacheable = lambda do |outcome|
+        next false unless dependency_evaluation.cycles == cycles
+        next true if dependency_evaluation.depth_limits == depth_limits
+
+        dependency_evaluation.depth_tagged[dep_flag_key] = outcome.merge(depth: entry_depth,
+                                                                         cache_size: evaluation_cache.size)
+        false
+      end
+      dependency_evaluation.enter(dep_flag_key)
+      begin
+        dep_result = if FeatureFlagsPoller.feature_enrollment?(dep_flag)
+                       FeatureFlagsPoller.feature_enrolled?(dep_flag, person_properties || {})
+                     else
+                       match_feature_flag_properties(
+                         dep_flag, distinct_id, properties, evaluation_cache, cohort_properties,
+                         person_properties: person_properties, snapshot: snapshot, device_id: device_id,
+                         dependency_evaluation: dependency_evaluation
+                       )
+                     end
+      rescue RequiresServerEvaluation => e
+        error = RequiresServerEvaluation.new("Cannot evaluate flag dependency '#{dep_flag_key}': #{e.message}",
+                                             reason: UnresolvedFlagReason::UNRESOLVED_DEPENDENCY)
+        evaluation_cache[dep_flag_key] = DEPENDENCY_REQUIRES_SERVER if cacheable.call(error: error)
+        raise error
+      rescue InconclusiveMatchError => e
+        # A flag whose dependency leads back to it is on the cycle, so it has a circular definition itself.
+        on_cycle = dependency_evaluation.cycles != cycles &&
+                   dependency_evaluation.cycle_edge?(parent_key, dep_flag_key)
+        reason = on_cycle ? UnresolvedFlagReason::UNSUPPORTED_DEFINITION : UnresolvedFlagReason::UNRESOLVED_DEPENDENCY
+        error = InconclusiveMatchError.new("Cannot evaluate flag dependency '#{dep_flag_key}': #{e.message}",
+                                           reason: reason)
+        evaluation_cache[dep_flag_key] = nil if cacheable.call(error: error)
+        raise error
+      ensure
+        dependency_evaluation.exit_flag
+      end
+
+      evaluation_cache[dep_flag_key] = dep_result if cacheable.call(value: dep_result)
+      dep_result
     end
 
     def self.matches_dependency_value(expected_value, actual_value)
@@ -1329,6 +1494,26 @@ module PostHog
       false
     end
 
+    def self.feature_enrollment?(flag)
+      (flag[:filters] || {})[:feature_enrollment] == true
+    end
+
+    # An early-access feature flag resolves to the person's enrollment: only true or "true" means enrolled,
+    # and any other present value, nil included, means opted out. Without the property only /flags knows
+    # the stored enrollment.
+    def self.feature_enrolled?(flag, person_properties)
+      enrollment_key = "$feature_enrollment/#{flag[:key]}"
+      enrollment = person_properties.fetch(enrollment_key.to_sym) do
+        person_properties.fetch(enrollment_key) do
+          raise InconclusiveMatchError.new(
+            "Flag has feature enrollment and '#{enrollment_key}' was not passed",
+            reason: UnresolvedFlagReason::MISSING_CONTEXT
+          )
+        end
+      end
+      [true, 'true'].include?(enrollment)
+    end
+
     # The unresolved reason that comes from the flag's definition alone, so it is known when
     # definitions load. Matches the reason local evaluation reports for the same cause.
     def self.definition_unresolved_reason(flag, flags_by_key, cohorts, group_type_mapping)
@@ -1336,6 +1521,9 @@ module PostHog
       return UnresolvedFlagReason::EXPERIENCE_CONTINUITY if flag[:ensure_experience_continuity]
 
       flag_filters = flag[:filters] || {}
+      # Enrollment decides the flag before its group aggregation and release conditions are read.
+      return nil if feature_enrollment?(flag)
+
       aggregation = flag_filters[:aggregation_group_type_index]
       if !aggregation.nil? && group_type_mapping[aggregation.to_s.to_sym].nil?
         return UnresolvedFlagReason::UNSUPPORTED_DEFINITION
@@ -1365,7 +1553,11 @@ module PostHog
       end
       return "Circular dependency detected for flag '#{key}'" if dependency_chain.empty?
 
-      missing_dependency = dependency_chain.find { |dep_flag_key| flags_by_key[dep_flag_key].nil? }
+      missing_dependency = if flags_by_key[property[:key]].nil?
+                             key
+                           else
+                             dependency_chain.find { |dep_flag_key| flags_by_key[dep_flag_key].nil? }
+                           end
       return nil if missing_dependency.nil?
 
       "Cannot evaluate flag dependency '#{missing_dependency}' - flag not found in local flags"
@@ -1402,8 +1594,12 @@ module PostHog
         filter = PostHog::Utils.symbolize_keys(property)
         if filter[:type] == 'cohort'
           unsupported_property?(filter, flags_by_key, cohorts, visited_cohort_ids)
+        elsif unparsable_cohort_flag_leaf?(filter)
+          true
+        elsif cohort_flag_dependency?(filter)
+          false
         else
-          # Like evaluation, a cohort group checks a flag filter as an ordinary property.
+          # Like evaluation, a cohort group checks any other flag filter as an ordinary property.
           unsupported_filter?(filter)
         end
       end
@@ -1417,7 +1613,9 @@ module PostHog
       true
     end
 
-    private_class_method :extract_value, :find_cohort_property, :nested_property_group?,
+    private_class_method :extract_value, :cohort_flag_dependency?, :unparsable_cohort_flag_leaf?,
+                         :assert_cohort_flag_leaves_parse,
+                         :find_cohort_property, :nested_property_group?,
                          :property_group_items_match?, :assert_property_filter_type_supported,
                          :assert_filter_supported,
                          :unsupported_property?, :unsupported_property_group?, :unsupported_filter?
@@ -1438,6 +1636,10 @@ module PostHog
                                            reason: UnresolvedFlagReason::EXPERIENCE_CONTINUITY)
       end
 
+      person_properties ||= {}
+      # Enrollment is a person property, so group-aggregated flags read it from the person too.
+      return self.class.feature_enrolled?(flag, person_properties) if self.class.feature_enrollment?(flag)
+
       # Create evaluation cache for flag dependencies
       evaluation_cache = {}
 
@@ -1455,13 +1657,14 @@ module PostHog
 
       aggregation_group_type_index = flag_filters[:aggregation_group_type_index]
       if aggregation_group_type_index.nil?
-        local_person_properties = person_properties || {}
+        local_person_properties = person_properties
         unless local_person_properties.key?(:distinct_id) || local_person_properties.key?('distinct_id')
           local_person_properties = local_person_properties.merge(distinct_id: distinct_id)
         end
 
         return match_feature_flag_properties(flag, distinct_id, local_person_properties, evaluation_cache,
                                              snapshot[:cohorts], groups: groups, group_properties: group_properties,
+                                                                 person_properties: person_properties,
                                                                  snapshot: snapshot, device_id: device_id)
       end
 
@@ -1488,7 +1691,8 @@ module PostHog
       focused_group_properties = group_properties[group_name_symbol]
       match_feature_flag_properties(flag, groups[group_name_symbol], focused_group_properties, evaluation_cache,
                                     snapshot[:cohorts], groups: groups, group_properties: group_properties,
-                                                        snapshot: snapshot, device_id: device_id)
+                                                        person_properties: person_properties, snapshot: snapshot,
+                                                        device_id: device_id)
     end
 
     def _compute_flag_payload_locally(key, match_value, snapshot: _evaluation_snapshot)
@@ -1504,10 +1708,13 @@ module PostHog
       response
     end
 
-    # `device_id` is the resolved device id, or nil when none is usable.
+    # person_properties defaults to properties, which hold the person's properties unless the flag is
+    # group-aggregated. Flag dependencies read feature enrollment from them. `device_id` is the resolved device
+    # id, or nil when none is usable.
     def match_feature_flag_properties(flag, distinct_id, properties, evaluation_cache, cohort_properties = {},
-                                      groups: {}, group_properties: {}, snapshot: _evaluation_snapshot,
-                                      device_id: nil)
+                                      groups: {}, group_properties: {}, person_properties: properties,
+                                      snapshot: _evaluation_snapshot, device_id: nil, dependency_evaluation: nil)
+      dependency_evaluation ||= DependencyEvaluation.new(flag[:key])
       flag_filters = flag[:filters] || {}
       flag_aggregation = flag_filters[:aggregation_group_type_index]
       device_bucketed = FeatureFlagsPoller.device_bucketed?(flag, flag_filters)
@@ -1591,14 +1798,16 @@ module PostHog
         outcome =
           if device_bucketed || !device_id.nil?
             condition_match_outcome(flag, condition_distinct_id, condition, effective_properties, evaluation_cache,
-                                    cohort_properties, snapshot: snapshot, device_id: device_id,
-                                                       bucketing_value: effective_bucketing,
-                                                       missing_device_id: missing_device_id)
+                                    cohort_properties, person_properties: person_properties, snapshot: snapshot,
+                                                       device_id: device_id, bucketing_value: effective_bucketing,
+                                                       missing_device_id: missing_device_id,
+                                                       dependency_evaluation: dependency_evaluation)
           else
             # Without device bucketing the condition hashes its distinct id; skipping the extra keywords
             # keeps the common path as cheap as before.
             condition_match_outcome(flag, condition_distinct_id, condition, effective_properties, evaluation_cache,
-                                    cohort_properties, snapshot: snapshot)
+                                    cohort_properties, person_properties: person_properties, snapshot: snapshot,
+                                                       dependency_evaluation: dependency_evaluation)
           end
         case outcome
         when :match
@@ -1664,8 +1873,8 @@ module PostHog
     # `bucketing_value` is hashed for the rollout. `missing_device_id` marks a person condition of a
     # device-bucketed flag without a device id, so it is inconclusive once its filters match.
     def condition_match_outcome(flag, distinct_id, condition, properties, evaluation_cache, cohort_properties = {},
-                                snapshot: _evaluation_snapshot, device_id: nil, bucketing_value: distinct_id,
-                                missing_device_id: false)
+                                person_properties: properties, snapshot: _evaluation_snapshot, device_id: nil,
+                                bucketing_value: distinct_id, missing_device_id: false, dependency_evaluation: nil)
       rollout_percentage = condition[:rollout_percentage]
 
       unless (condition[:properties] || []).empty?
@@ -1677,7 +1886,8 @@ module PostHog
           matches =
             if prop[:type] == 'flag'
               evaluate_flag_dependency(prop, evaluation_cache, distinct_id, properties, cohort_properties,
-                                       snapshot: snapshot, device_id: device_id)
+                                       person_properties: person_properties, snapshot: snapshot,
+                                       device_id: device_id, dependency_evaluation: dependency_evaluation)
             else
               FeatureFlagsPoller.match_property(prop, properties, cohort_properties,
                                                 property_matching_version: snapshot[:property_matching_version])

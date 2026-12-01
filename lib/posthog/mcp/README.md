@@ -1,11 +1,5 @@
 # PostHog MCP analytics for Ruby
 
-> **Experimental and unsupported.** `PostHog::MCP` is not an officially supported PostHog SDK: no
-> support is provided for it, and its API, options, and the captured `$mcp_*` event schema may change
-> in a minor release. A one-line warning is logged when you require it. Bug reports and patches are
-> welcome at https://github.com/PostHog/posthog-ruby/issues, but don't build production reporting on
-> it yet.
-
 Product analytics for [Model Context Protocol](https://modelcontextprotocol.io) servers built on the
 official Ruby [`mcp`](https://rubygems.org/gems/mcp) gem. Wrap an `MCP::Server` so every tool call,
 agent intent, handshake, listing, prompt, resource read, and failure is captured to PostHog.
@@ -32,9 +26,9 @@ These are the few things that differ from what the docs describe for the other S
 * **Composed schemas are left alone.** A tool whose `input_schema` is `oneOf`/`allOf`/`anyOf` or a
   `$ref` has nothing injected into it and nothing stripped from its calls.
 * **stdio servers own `$stdout`.** The integration's own messages go only to the `logger:` you pass
-  (default: nowhere). The experimental notice goes to stderr, and outside Rails so do misconfiguration
-  warnings and the core SDK's default logger. Under Rails, warnings and SDK errors go to `Rails.logger`,
-  so keep it (and any custom `PostHog::Logging.logger`) off stdout.
+  (default: nowhere). Outside Rails, misconfiguration warnings and the core SDK's default logger go
+  to stderr. Under Rails, warnings and SDK errors go to `Rails.logger`, so keep it (and any custom
+  `PostHog::Logging.logger`) off stdout.
 
 ## Layout
 

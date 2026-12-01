@@ -2,6 +2,6 @@
 
 module PostHog
   module Rails
-    VERSION = '3.27.6'
+    VERSION = '3.27.10'
   end
 end

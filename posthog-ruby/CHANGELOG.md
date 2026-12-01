@@ -1,5 +1,23 @@
 # posthog-ruby
 
+## 3.38.0
+
+### Minor Changes
+
+- 13468cb: `PostHog::MCP` is now supported. It no longer prints an experimental warning to stderr when you require it or call `instrument`, and `PostHog::MCP::EXPERIMENTAL_NOTICE` is removed.
+
+## 3.37.1
+
+### Patch Changes
+
+- 8d096fb: Local flag evaluation now treats a `flag_evaluates_to` leaf inside a cohort as a non-match, as the flags service does, instead of falling back to the server. A negated leaf matches. A cohort flag leaf whose key isn't a string or number makes the cohort fall back to the server, wherever the leaf sits in the cohort, and a numeric key matches person properties.
+
+## 3.37.0
+
+### Minor Changes
+
+- 4b319f5: `PostHog::MCP` no longer sends a standalone `$identify` event. Every event already carries the identity your `identify` option resolves, as its `distinct_id`, `$set`, and `$groups`, and `$exception` now carries `$set` too.
+
 ## 3.36.0
 
 ### Minor Changes

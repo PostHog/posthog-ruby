@@ -1,5 +1,32 @@
 # posthog-rails
 
+## 3.27.10
+
+### Patch Changes
+
+- Updated dependencies [13468cb]
+  - posthog-ruby@3.38.0
+
+## 3.27.9
+
+### Patch Changes
+
+- Updated dependencies [8d096fb]
+  - posthog-ruby@3.37.1
+
+## 3.27.8
+
+### Patch Changes
+
+- 833051f: Allocate fewer objects on requests without PostHog tracing headers, by skipping Rack env keys that can't match a tracing header before normalizing them.
+
+## 3.27.7
+
+### Patch Changes
+
+- Updated dependencies [4b319f5]
+  - posthog-ruby@3.37.0
+
 ## 3.27.6
 
 ### Patch Changes
