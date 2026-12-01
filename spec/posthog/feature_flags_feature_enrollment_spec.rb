@@ -290,6 +290,30 @@ module PostHog
         expect(compute('top')).to be(true)
       end
 
+      it 'keeps the work linear when a too-deep chain reaches the same flags again from shorter paths' do
+        count = 160
+        flags = [flag(key: 'flag-0', enrollment: :absent),
+                 flag(key: 'flag-1', properties: [depends_on('flag-0')], enrollment: :absent)]
+        (2...count).each do |i|
+          two_way = flag(key: "flag-#{i}", enrollment: :absent)
+          two_way[:filters][:groups] = [
+            { properties: [depends_on("flag-#{i - 1}")], rollout_percentage: 100 },
+            { properties: [depends_on("flag-#{i - 2}")], rollout_percentage: 100 }
+          ]
+          flags << two_way
+        end
+        load(*flags)
+        calls = 0
+        allow(poller).to receive(:evaluate_uncached_flag_dependency).and_wrap_original do |original, *args|
+          calls += 1
+          original.call(*args)
+        end
+
+        expect(compute("flag-#{count - 1}")).to be(true)
+        # A flag that ran out of depth is evaluated again only from a shallower path, not once per path.
+        expect(calls).to be <= 5_000
+      end
+
       it 'stops evaluating dependencies after the evaluation budget' do
         stub_const("#{described_class}::MAX_FLAG_DEPENDENCY_EVALUATIONS", 2)
         chain = (1..3).map do |i|

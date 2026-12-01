@@ -1262,21 +1262,29 @@ module PostHog
       self.class.matches_dependency_value(expected_value, actual_value)
     end
 
-    # Per-evaluation bookkeeping for flag dependencies, kept apart from the result cache. A failure that depends
-    # on the path to a flag (a cycle, the depth limit or the budget) counts in path_failures, so the flags on
-    # that path are not cached and a shallower reference can still resolve them.
+    # Per-evaluation bookkeeping for flag dependencies, kept apart from the result cache. A cycle depends on the
+    # path to a flag, so the flags on it are not cached. A flag that ran out of depth or budget below it is
+    # remembered with the depth it was reached at, so only a shallower path evaluates it again and the work stays
+    # linear.
     class DependencyEvaluation
-      attr_reader :in_progress
-      attr_accessor :evaluations, :path_failures
+      attr_reader :in_progress, :depth_failures
+      attr_accessor :evaluations, :cycles, :depth_limits
 
       def initialize(flag_key = nil)
         @in_progress = flag_key.nil? ? Set.new : Set[flag_key]
+        @depth_failures = {}
         @evaluations = 0
-        @path_failures = 0
+        @cycles = 0
+        @depth_limits = 0
       end
 
-      def path_failure!(message)
-        @path_failures += 1
+      def cycle!(message)
+        @cycles += 1
+        raise InconclusiveMatchError.new(message, reason: UnresolvedFlagReason::UNRESOLVED_DEPENDENCY)
+      end
+
+      def depth_limit!(message)
+        @depth_limits += 1
         raise InconclusiveMatchError.new(message, reason: UnresolvedFlagReason::UNRESOLVED_DEPENDENCY)
       end
     end
@@ -1284,21 +1292,39 @@ module PostHog
     def evaluate_uncached_flag_dependency(dep_flag_key, dep_flag, evaluation_cache, distinct_id, properties,
                                           cohort_properties, person_properties, snapshot, dependency_evaluation)
       if dependency_evaluation.in_progress.include?(dep_flag_key)
-        dependency_evaluation.path_failure!("Circular dependency detected for flag '#{dep_flag_key}'")
+        dependency_evaluation.cycle!("Circular dependency detected for flag '#{dep_flag_key}'")
+      end
+      # The top-level flag is in progress too, so the depth is one less than the number of flags in progress.
+      entry_depth = dependency_evaluation.in_progress.size
+      failed_depth = dependency_evaluation.depth_failures[dep_flag_key]
+      if !failed_depth.nil? && entry_depth >= failed_depth
+        dependency_evaluation.depth_limit!(
+          "Flag dependency chain for '#{dep_flag_key}' is deeper than #{MAX_FLAG_DEPENDENCY_DEPTH}"
+        )
       end
       if dependency_evaluation.evaluations >= MAX_FLAG_DEPENDENCY_EVALUATIONS
-        dependency_evaluation.path_failure!("Evaluated more than #{MAX_FLAG_DEPENDENCY_EVALUATIONS} flag dependencies")
+        dependency_evaluation.depth_limit!("Evaluated more than #{MAX_FLAG_DEPENDENCY_EVALUATIONS} flag dependencies")
       end
-      # Deeper chains are inconclusive, so a long chain can't exhaust the stack. The top-level flag is in
-      # progress too, so the depth is one less than the number of flags in progress.
-      if dependency_evaluation.in_progress.size > MAX_FLAG_DEPENDENCY_DEPTH
-        dependency_evaluation.path_failure!(
+      # Deeper chains are inconclusive, so a long chain can't exhaust the stack.
+      if entry_depth > MAX_FLAG_DEPENDENCY_DEPTH
+        dependency_evaluation.depth_limit!(
           "Flag dependency chain for '#{dep_flag_key}' is deeper than #{MAX_FLAG_DEPENDENCY_DEPTH}"
         )
       end
 
       dependency_evaluation.evaluations += 1
-      path_failures = dependency_evaluation.path_failures
+      cycles = dependency_evaluation.cycles
+      depth_limits = dependency_evaluation.depth_limits
+      # A failure is cached unless a cycle or the depth limit caused it. A depth failure is remembered with its
+      # depth instead, so a shallower path can still resolve the flag.
+      failure_cacheable = lambda do
+        next false unless dependency_evaluation.cycles == cycles
+        next true if dependency_evaluation.depth_limits == depth_limits
+
+        known = dependency_evaluation.depth_failures[dep_flag_key]
+        dependency_evaluation.depth_failures[dep_flag_key] = entry_depth if known.nil? || entry_depth < known
+        false
+      end
       dependency_evaluation.in_progress.add(dep_flag_key)
       begin
         dep_result = if FeatureFlagsPoller.feature_enrollment?(dep_flag)
@@ -1310,15 +1336,15 @@ module PostHog
                          dependency_evaluation: dependency_evaluation
                        )
                      end
-        evaluation_cache[dep_flag_key] = dep_result if dependency_evaluation.path_failures == path_failures
+        # A resolved flag is cached even when a deeper path below it ran out of depth, so the same flags reached
+        # again from other paths aren't evaluated again.
+        evaluation_cache[dep_flag_key] = dep_result if dependency_evaluation.cycles == cycles
       rescue RequiresServerEvaluation => e
-        if dependency_evaluation.path_failures == path_failures
-          evaluation_cache[dep_flag_key] = DEPENDENCY_REQUIRES_SERVER
-        end
+        evaluation_cache[dep_flag_key] = DEPENDENCY_REQUIRES_SERVER if failure_cacheable.call
         raise RequiresServerEvaluation.new("Cannot evaluate flag dependency '#{dep_flag_key}': #{e.message}",
                                            reason: UnresolvedFlagReason::UNRESOLVED_DEPENDENCY)
       rescue InconclusiveMatchError => e
-        evaluation_cache[dep_flag_key] = nil if dependency_evaluation.path_failures == path_failures
+        evaluation_cache[dep_flag_key] = nil if failure_cacheable.call
         raise InconclusiveMatchError.new("Cannot evaluate flag dependency '#{dep_flag_key}': #{e.message}",
                                          reason: UnresolvedFlagReason::UNRESOLVED_DEPENDENCY)
       ensure
