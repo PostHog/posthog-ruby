@@ -97,6 +97,8 @@ module PostHog
     # Listed keys for one evaluation scope: person properties, or the properties of one group type.
     # Any other filter type, such as `person_metadata`, never resolves from a listing.
     class Scope
+      PERSON_FILTER_TYPES = [nil, '', 'person'].freeze
+
       # @return [Integer, String, nil] The group type index, or nil for the person scope.
       attr_reader :group_type_index
 
@@ -116,7 +118,8 @@ module PostHog
         return false unless @keys&.include?((property[:key] || property['key']).to_s)
 
         type = property[:type] || property['type']
-        return type == 'person' if @group_type_index.nil?
+        # Older definitions omit the type of a person filter, or set it to nil or an empty string.
+        return PERSON_FILTER_TYPES.include?(type) if @group_type_index.nil?
 
         filter_group_type_index = property[:group_type_index] || property['group_type_index']
         # Like the flags service, a group filter without its own index reads the scope it is evaluated in.

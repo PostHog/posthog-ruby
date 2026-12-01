@@ -115,6 +115,23 @@ module PostHog
       expect(snapshot.unresolved_flags).to eq('incomplete' => UnresolvedFlagReason::MISSING_CONTEXT)
     end
 
+    { 'an omitted' => :omitted, 'a nil' => nil, 'an empty' => '' }.each do |description, type|
+      it "applies the person listing to a filter with #{description} type" do
+        filter = { key: 'plan', operator: 'is_not_set' }
+        filter[:type] = type unless type == :omitted
+        c = local_client(flag('incomplete', filter))
+
+        supplied = c.evaluate_flags('user-1', flag_keys: ['incomplete'], only_evaluate_locally: true,
+                                              person_properties: { plan: 'pro' },
+                                              person_property_keys_known_absent: ['plan'])
+        omitted = c.evaluate_flags('user-1', flag_keys: ['incomplete'], only_evaluate_locally: true,
+                                             person_property_keys_known_absent: ['plan'])
+
+        expect(supplied.get_flag('incomplete')).to be(true)
+        expect(omitted.get_flag('incomplete')).to be(true)
+      end
+    end
+
     it 'ignores person keys with the person-metadata prefix' do
       key = '__posthog_person_metadata__created_at'
       c = local_client(flag('old-account', person(key, 'is_date_before', '2025-01-01T00:00:00Z')))
