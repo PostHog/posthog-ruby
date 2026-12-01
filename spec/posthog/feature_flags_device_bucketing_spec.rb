@@ -107,44 +107,70 @@ RSpec.describe PostHog::FeatureFlagsPoller, 'device id bucketing' do
   end
 
   describe 'missing device id' do
-    it 'resolves a 100% rollout condition without variants locally' do
-      expect(compute(device_flag('device-flag', [person_condition(100)]), 'user-1')).to be(true)
+    # Every person condition of a device-bucketed flag needs the device id once its filters match,
+    # whatever its rollout or variants: it is never bucketed on the distinct id.
+    {
+      'a 100% rollout condition without variants' => [{ properties: [], rollout_percentage: 100 }, nil],
+      'a condition without a rollout percentage' => [{ properties: [] }, nil],
+      'a 100% rollout condition with hash-dependent variants' =>
+        [{ properties: [], rollout_percentage: 100 },
+         [{ key: 'control', rollout_percentage: 50 }, { key: 'test', rollout_percentage: 50 }]],
+      'a 100% rollout condition that pins a valid variant' =>
+        [{ properties: [], rollout_percentage: 100, variant: 'test' },
+         [{ key: 'control', rollout_percentage: 50 }, { key: 'test', rollout_percentage: 50 }]],
+      'a condition that pins a variant the flag does not define' =>
+        [{ properties: [], rollout_percentage: 100, variant: 'unknown' },
+         [{ key: 'control', rollout_percentage: 50 }, { key: 'test', rollout_percentage: 50 }]],
+      'a 100% rollout condition whose first live variant takes everyone' =>
+        [{ properties: [], rollout_percentage: 100 },
+         [{ key: 'control', rollout_percentage: 0 }, { key: 'test', rollout_percentage: 100 }]]
+    }.each do |description, (condition, variants)|
+      it "is inconclusive for #{description}" do
+        flag = device_flag('device-variant', [condition], variants: variants)
+
+        expect_missing_context { compute(flag, 'user-1') }
+      end
     end
 
-    it 'resolves a condition without a rollout percentage locally' do
-      expect(compute(device_flag('device-flag', [{ properties: [] }]), 'user-1')).to be(true)
+    it 'is inconclusive for an explicit person condition inside a group flag' do
+      flag = device_flag('mixed-flag', [person_condition(100).merge(aggregation_group_type_index: nil)],
+                         aggregation_group_type_index: 0)
+
+      expect_missing_context do
+        compute(flag, 'user-4', groups: { company: 'company-1' }, group_properties: { company: {} })
+      end
     end
 
-    it 'is inconclusive for a 100% rollout condition with hash-dependent variants' do
-      flag = device_flag('device-variant', [person_condition(100)],
-                         variants: [{ key: 'control', rollout_percentage: 50 },
-                                    { key: 'test', rollout_percentage: 50 }])
+    it 'returns false locally when a property filter fails to match even without a device id' do
+      flag = device_flag(
+        'device-flag',
+        [{ properties: [{ key: 'plan', value: 'pro', operator: 'exact', type: 'person' }], rollout_percentage: 100 }]
+      )
 
-      expect_missing_context { compute(flag, 'user-1') }
+      expect(compute(flag, 'user-1', person_properties: { plan: 'free' })).to be(false)
     end
 
-    it 'resolves a 100% rollout condition that pins a valid variant' do
-      flag = device_flag('device-variant', [person_condition(100, variant: 'test')],
-                         variants: [{ key: 'control', rollout_percentage: 50 },
-                                    { key: 'test', rollout_percentage: 50 }])
+    it 'is inconclusive when properties match, rollout_percentage is omitted, and variants are hash-dependent' do
+      flag = device_flag(
+        'device-variant',
+        [{ properties: [{ key: 'plan', value: 'pro', operator: 'exact', type: 'person' }] }],
+        variants: [{ key: 'control', rollout_percentage: 50 }, { key: 'test', rollout_percentage: 50 }]
+      )
 
-      expect(compute(flag, 'user-1')).to eq('test')
+      expect_missing_context { compute(flag, 'user-1', person_properties: { plan: 'pro' }) }
     end
 
-    it 'is inconclusive when the condition pins a variant the flag does not define' do
-      flag = device_flag('device-variant', [person_condition(100, variant: 'unknown')],
-                         variants: [{ key: 'control', rollout_percentage: 50 },
-                                    { key: 'test', rollout_percentage: 50 }])
+    it 'reports unsupported_definition over missing_context for an unsupported filter' do
+      flag = device_flag(
+        'device-flag',
+        [{ properties: [{ key: 'plan', value: 'pro', operator: 'unknown_op', type: 'person' }],
+           rollout_percentage: 100 }]
+      )
 
-      expect_missing_context { compute(flag, 'user-1') }
-    end
-
-    it 'resolves a 100% rollout condition whose first live variant takes everyone' do
-      flag = device_flag('device-variant', [person_condition(100)],
-                         variants: [{ key: 'control', rollout_percentage: 0 },
-                                    { key: 'test', rollout_percentage: 100 }])
-
-      expect(compute(flag, 'user-1')).to eq('test')
+      expect { compute(flag, 'user-1', person_properties: { plan: 'pro' }) }
+        .to raise_error(PostHog::InconclusiveMatchError) do |error|
+          expect(error.reason).to eq(PostHog::UnresolvedFlagReason::UNSUPPORTED_DEFINITION)
+        end
     end
 
     it 'lets a later group condition decide the flag' do
@@ -196,6 +222,22 @@ RSpec.describe PostHog::FeatureFlagsPoller, 'device id bucketing' do
       expect(compute(child, 'user-3', device_id: 'device-6')).to be(true)
     end
 
+    it 'preserves distinct_id for a distinct-id-bucketed dependency of a device-bucketed flag' do
+      distinct_parent = device_flag('parent-flag', [person_condition(50)], bucketing_identifier: nil)
+      device_child = device_flag('child-flag', [{
+                                   properties: [{ key: 'parent-flag', type: 'flag', value: true,
+                                                  operator: 'flag_evaluates_to', dependency_chain: ['parent-flag'] }],
+                                   rollout_percentage: 100
+                                 }], bucketing_identifier: 'device_id')
+      load(distinct_parent, device_child)
+
+      expect(compute(device_child, 'user-3', device_id: 'device-6')).to be(false)
+    end
+
+    it 'evaluates the dependency with the $device_id person property' do
+      expect(compute(child, 'user-3', person_properties: { '$device_id': 'device-6' })).to be(true)
+    end
+
     it 'is inconclusive when the dependency needs a missing device id' do
       expect { compute(child, 'user-3') }.to raise_error(PostHog::InconclusiveMatchError) do |error|
         expect(error.reason).to eq(PostHog::UnresolvedFlagReason::UNRESOLVED_DEPENDENCY)
@@ -219,12 +261,34 @@ RSpec.describe PostHog::FeatureFlagsPoller, 'device id bucketing' do
       expect_missing_context { compute(holdout_flag(20), 'user-1') }
     end
 
-    it 'needs no device id for a 0% holdout' do
-      expect(compute(holdout_flag(0), 'user-1')).to eq('control')
+    [20, 100].each do |exclusion_percentage|
+      it "reports unsupported_definition over missing_context for a #{exclusion_percentage}% holdout flag " \
+         'with an unsupported filter' do
+        flag = device_flag(
+          'checkout',
+          [{ properties: [{ key: 'plan', value: 'pro', operator: 'unknown_op', type: 'person' }],
+             rollout_percentage: 100 }],
+          holdout: { id: 727, exclusion_percentage: exclusion_percentage }
+        )
+
+        expect { compute(flag, 'user-1') }.to raise_error(PostHog::InconclusiveMatchError) do |error|
+          expect(error.reason).to eq(PostHog::UnresolvedFlagReason::UNSUPPORTED_DEFINITION)
+        end
+      end
     end
 
-    it 'holds everyone out at 100% without a device id' do
-      expect(compute(holdout_flag(100), 'user-5')).to eq('holdout-727')
+    it 'needs no device id for a 0% holdout' do
+      flag = device_flag('mixed-flag', [company_condition(100)], holdout: { id: 727, exclusion_percentage: 0 })
+
+      expect(compute(flag, 'user-1', groups: { company: 'company-1' }, group_properties: { company: {} })).to be(true)
+    end
+
+    it 'is inconclusive for a 100% holdout without a device id' do
+      expect_missing_context { compute(holdout_flag(100), 'user-5') }
+    end
+
+    it 'holds everyone out at 100% with a device id' do
+      expect(compute(holdout_flag(100), 'user-5', device_id: 'device-2')).to eq('holdout-727')
     end
 
     it 'uses the group key for a flag-level group holdout' do
@@ -272,6 +336,25 @@ RSpec.describe PostHog::Client, 'device id bucketing' do
     expect(WebMock).not_to have_requested(:post, flags_endpoint)
   end
 
+  context 'with a 100% rollout' do
+    let(:device_flag) do
+      { key: 'device-flag', active: true, bucketing_identifier: 'device_id',
+        filters: { groups: [{ properties: [], rollout_percentage: 100 }] } }
+    end
+
+    it 'leaves the flag unresolved with missing_context in local-only evaluation without a device id' do
+      snapshot = client.evaluate_flags('user-2', only_evaluate_locally: true)
+
+      expect(snapshot.keys).not_to include('device-flag')
+      expect(snapshot.unresolved_flags).to eq('device-flag' => PostHog::UnresolvedFlagReason::MISSING_CONTEXT)
+      expect(WebMock).not_to have_requested(:post, flags_endpoint)
+    end
+
+    it 'falls back to /flags without a device id' do
+      expect(client.get_feature_flag('device-flag', 'user-2')).to eq('remote')
+    end
+  end
+
   it 'falls back to /flags without a device id and does not send one' do
     expect(client.get_feature_flag('device-flag', 'user-2')).to eq('remote')
     expect(flags_request_body).not_to have_key('device_id')
@@ -302,6 +385,13 @@ RSpec.describe PostHog::Client, 'device id bucketing' do
     it 'sends the explicit device id to /flags from get_feature_flag_payload' do
       client.get_feature_flag_payload('device-flag', 'user-2', device_id: 'device-2')
       expect(flags_request_body['device_id']).to eq('device-2')
+    end
+
+    ['', 123].each do |invalid_device_id|
+      it "omits #{invalid_device_id.inspect} explicit device_id from /flags requests" do
+        client.evaluate_flags('user-2', device_id: invalid_device_id)
+        expect(flags_request_body).not_to have_key('device_id')
+      end
     end
 
     it 'does not send a device id taken from the $device_id person property' do

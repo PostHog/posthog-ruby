@@ -517,23 +517,8 @@ module PostHog
     end
 
     # Only the exact value "device_id" buckets person conditions on the device id.
-    def self.device_bucketed?(flag)
-      identifier = flag[:bucketing_identifier]
-      identifier = (flag[:filters] || {})[:bucketing_identifier] if identifier.nil?
-      identifier == 'device_id'
-    end
-
-    # Whether the bucketing hash can change this condition's outcome, as the flags service
-    # decides it: a partial rollout, or a first live variant below 100% without a valid pin.
-    def self.condition_needs_bucketing_hash?(flag, condition)
-      rollout_percentage = condition[:rollout_percentage]
-      return true if !rollout_percentage.nil? && rollout_percentage.to_f < 100
-
-      variants = ((flag[:filters] || {})[:multivariate] || {})[:variants] || []
-      first_live_variant = variants.find { |variant| variant[:rollout_percentage].to_f.positive? }
-      return false if first_live_variant.nil? || first_live_variant[:rollout_percentage].to_f >= 100
-
-      variants.none? { |variant| variant[:key] == condition[:variant] }
+    def self.device_bucketed?(flag, flag_filters = flag[:filters] || {})
+      (flag[:bucketing_identifier] || flag_filters[:bucketing_identifier]) == 'device_id'
     end
 
     def self.pick_unresolved_reason(current, reason)
@@ -1458,10 +1443,15 @@ module PostHog
 
       flag_filters = flag[:filters] || {}
       # An explicit device id wins; otherwise use the `$device_id` person property, as /flags does.
-      device_id = FeatureFlagsPoller.usable_device_id(device_id) ||
-                  FeatureFlagsPoller.usable_device_id(
-                    person_properties&.fetch(:$device_id, nil) || person_properties&.fetch('$device_id', nil)
-                  )
+      # Without a device-bucketed flag in the definitions (dependencies included), no flag reads it.
+      device_id = if snapshot[:has_device_bucketed_flags] == false
+                    nil
+                  else
+                    FeatureFlagsPoller.usable_device_id(device_id) ||
+                      FeatureFlagsPoller.usable_device_id(
+                        person_properties&.fetch(:$device_id, nil) || person_properties&.fetch('$device_id', nil)
+                      )
+                  end
 
       aggregation_group_type_index = flag_filters[:aggregation_group_type_index]
       if aggregation_group_type_index.nil?
@@ -1520,25 +1510,28 @@ module PostHog
                                       device_id: nil)
       flag_filters = flag[:filters] || {}
       flag_aggregation = flag_filters[:aggregation_group_type_index]
-      device_bucketed = FeatureFlagsPoller.device_bucketed?(flag)
+      device_bucketed = FeatureFlagsPoller.device_bucketed?(flag, flag_filters)
 
       # Holdouts precede release conditions: a held-out identifier is excluded from
       # the flag's targeting entirely rather than bucketed into one of its variants.
       # The per-condition aggregation handled below never changes holdout membership,
       # so this uses the flag-level bucketing identity the caller resolved.
-      person_device_bucketed = flag_aggregation.nil? && device_bucketed
-      begin
-        holdout_variant = holdout_variant_for(flag_filters[:holdout], person_device_bucketed ? device_id : distinct_id,
-                                              missing_device_id: person_device_bucketed && device_id.nil?)
-      rescue InconclusiveMatchError => e
-        # No condition can be checked without the holdout, so a cause in the definition outranks it.
-        definition_reason = _definition_unresolved_reason(flag, snapshot)
-        raise e if definition_reason.nil?
+      if (holdout = flag_filters[:holdout])
+        person_device_bucketed = flag_aggregation.nil? && device_bucketed
+        begin
+          holdout_variant = holdout_variant_for(holdout, person_device_bucketed ? device_id : distinct_id,
+                                                missing_device_id: person_device_bucketed && device_id.nil?)
+        rescue InconclusiveMatchError => e
+          # No condition can be checked without the holdout, so a cause in the definition outranks it.
+          definition_reason = _definition_unresolved_reason(flag, snapshot)
+          raise e if definition_reason.nil?
 
-        raise InconclusiveMatchError.new(e.message,
-                                         reason: FeatureFlagsPoller.pick_unresolved_reason(e.reason, definition_reason))
+          raise InconclusiveMatchError.new(
+            e.message, reason: FeatureFlagsPoller.pick_unresolved_reason(e.reason, definition_reason)
+          )
+        end
+        return holdout_variant unless holdout_variant.nil?
       end
-      return holdout_variant unless holdout_variant.nil?
 
       flag_conditions = flag_filters[:groups] || []
       early_exit = flag_filters[:early_exit] == true
@@ -1558,11 +1551,12 @@ module PostHog
 
         missing_device_id = false
 
-        # A person condition of a device-bucketed flag hashes the device id. Without one, a
-        # condition the hash can decide is inconclusive rather than bucketed on the distinct id.
+        # A person condition of a device-bucketed flag hashes the device id. Without one, it is
+        # inconclusive once its filters match, whatever its rollout or variants, rather than
+        # bucketed on the distinct id.
         if condition_aggregation.nil? && device_bucketed
           if device_id.nil?
-            missing_device_id = FeatureFlagsPoller.condition_needs_bucketing_hash?(flag, condition)
+            missing_device_id = true
           else
             effective_bucketing = device_id
           end
@@ -1594,10 +1588,19 @@ module PostHog
           end
         end
 
-        case condition_match_outcome(flag, condition_distinct_id, condition, effective_properties, evaluation_cache,
-                                     cohort_properties, snapshot: snapshot, device_id: device_id,
-                                                        bucketing_value: effective_bucketing,
-                                                        missing_device_id: missing_device_id)
+        outcome =
+          if device_bucketed || !device_id.nil?
+            condition_match_outcome(flag, condition_distinct_id, condition, effective_properties, evaluation_cache,
+                                    cohort_properties, snapshot: snapshot, device_id: device_id,
+                                                       bucketing_value: effective_bucketing,
+                                                       missing_device_id: missing_device_id)
+          else
+            # Without device bucketing the condition hashes its distinct id; skipping the extra keywords
+            # keeps the common path as cheap as before.
+            condition_match_outcome(flag, condition_distinct_id, condition, effective_properties, evaluation_cache,
+                                    cohort_properties, snapshot: snapshot)
+          end
+        case outcome
         when :match
           variant_override = condition[:variant]
           flag_multivariate = flag_filters[:multivariate] || {}
@@ -1658,8 +1661,8 @@ module PostHog
     # Distinguishing :no_match from :out_of_rollout_bound lets the caller implement the
     # early_exit behavior (mirrors the server-side Rust evaluation engine).
     #
-    # `bucketing_value` is hashed for the rollout. `missing_device_id` marks a condition the hash
-    # decides that has no device id to hash, so it is inconclusive once its filters match.
+    # `bucketing_value` is hashed for the rollout. `missing_device_id` marks a person condition of a
+    # device-bucketed flag without a device id, so it is inconclusive once its filters match.
     def condition_match_outcome(flag, distinct_id, condition, properties, evaluation_cache, cohort_properties = {},
                                 snapshot: _evaluation_snapshot, device_id: nil, bucketing_value: distinct_id,
                                 missing_device_id: false)
@@ -1744,9 +1747,9 @@ module PostHog
       # 100 as everyone without hashing, so a full holdout can't miss on a hash boundary.
       # Fractional percentages are kept as-is.
       percentage = exclusion_percentage.to_f.clamp(0, 100)
-      if missing_device_id && percentage < 100
+      if missing_device_id
         # A device-bucketed person flag without a device id: hashing another identity would
-        # hold out the wrong population.
+        # hold out the wrong population. Even 100% is inconclusive, as for a missing group key.
         return nil if percentage.zero?
 
         raise InconclusiveMatchError.new("Can't evaluate a device-bucketed holdout without a device id",
@@ -1916,6 +1919,7 @@ module PostHog
       new_group_type_mapping = Concurrent::Hash[deep_symbolize_keys(group_type_mapping)]
       new_cohorts = Concurrent::Hash[deep_symbolize_keys(cohorts)]
       unresolvable_flags = _unresolvable_flags(new_flags, new_by_key, new_cohorts, new_group_type_mapping)
+      has_device_bucketed_flags = new_flags.any? { |flag| FeatureFlagsPoller.device_bucketed?(flag) }
       unwarned_flags = nil
 
       # A read of the new definitions must not record its event before the tracker reset.
@@ -1924,7 +1928,8 @@ module PostHog
           flags: new_flags, flags_by_key: new_by_key,
           group_type_mapping: new_group_type_mapping, cohorts: new_cohorts,
           minimal_flag_called_events: minimal_flag_called_events == true,
-          property_matching_version: property_matching_version
+          property_matching_version: property_matching_version,
+          has_device_bucketed_flags: has_device_bucketed_flags
         }.freeze
         @feature_flags = new_flags
         @feature_flags_by_key = new_by_key
