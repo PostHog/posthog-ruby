@@ -2308,16 +2308,17 @@ module PostHog
       end
     end
 
-    it 'caches nothing for a dependency that requires the server' do
+    it 'requires the server again on a later lookup without re-evaluating the dependency' do
       poller._apply_flag_definitions(flags: [flag('base', [static_cohort])], cohorts: {})
       evaluation_cache = {}
+      allow(poller).to receive(:match_feature_flag_properties).and_call_original
 
       2.times do
         expect_unresolved(RequiresServerEvaluation, UnresolvedFlagReason::UNRESOLVED_DEPENDENCY) do
           poller.evaluate_flag_dependency(depends_on('base'), evaluation_cache, 'user-123', {}, {})
         end
       end
-      expect(evaluation_cache).to eq({})
+      expect(poller).to have_received(:match_feature_flag_properties).once
     end
 
     it 'reports a dependency with experience continuity as unresolved_dependency' do
@@ -2351,6 +2352,17 @@ module PostHog
         end
       end
       expect(evaluation_cache).to eq({})
+    end
+
+    it 'reports a referenced flag missing from the definitions as unsupported_definition' do
+      dependency = depends_on('missing').merge(dependency_chain: %w[base])
+
+      expect_unresolved(InconclusiveMatchError, UnresolvedFlagReason::UNSUPPORTED_DEFINITION) do
+        evaluate(flag('checkout', [dependency]), {}, flags: [flag('base', [])])
+      end
+      expect(FeatureFlagsPoller.definition_unresolved_reason(flag('checkout', [dependency]),
+                                                             { 'base' => flag('base', []) }, {}, {}))
+        .to eq(UnresolvedFlagReason::UNSUPPORTED_DEFINITION)
     end
 
     [['a circular chain', []], ['a chain that is not a list', nil]].each do |description, dependency_chain|
