@@ -1,5 +1,105 @@
 # posthog-rails
 
+## 3.27.12
+
+### Patch Changes
+
+- Updated dependencies [bdeb5a9]
+- Updated dependencies [4afdc89]
+  - posthog-ruby@3.40.0
+
+## 3.27.11
+
+### Patch Changes
+
+- Updated dependencies [81dccb6]
+  - posthog-ruby@3.39.0
+
+## 3.27.10
+
+### Patch Changes
+
+- Updated dependencies [13468cb]
+  - posthog-ruby@3.38.0
+
+## 3.27.9
+
+### Patch Changes
+
+- Updated dependencies [8d096fb]
+  - posthog-ruby@3.37.1
+
+## 3.27.8
+
+### Patch Changes
+
+- 833051f: Allocate fewer objects on requests without PostHog tracing headers, by skipping Rack env keys that can't match a tracing header before normalizing them.
+
+## 3.27.7
+
+### Patch Changes
+
+- Updated dependencies [4b319f5]
+  - posthog-ruby@3.37.0
+
+## 3.27.6
+
+### Patch Changes
+
+- Updated dependencies [3abe395]
+- Updated dependencies [fbbe32c]
+- Updated dependencies [2e4a46f]
+  - posthog-ruby@3.36.0
+
+## 3.27.5
+
+### Patch Changes
+
+- Updated dependencies [9532ddc]
+  - posthog-ruby@3.35.5
+
+## 3.27.4
+
+### Patch Changes
+
+- Updated dependencies [7351215]
+- Updated dependencies [867628c]
+  - posthog-ruby@3.35.4
+
+## 3.27.3
+
+### Patch Changes
+
+- Updated dependencies [cc4ca9d]
+  - posthog-ruby@3.35.3
+
+## 3.27.2
+
+### Patch Changes
+
+- Updated dependencies [0586335]
+  - posthog-ruby@3.35.2
+
+## 3.27.1
+
+### Patch Changes
+
+- b0a7eab: `PostHog.evaluate_flags` is now defined on the Rails facade next to the other flag methods, instead of reaching the client only through `method_missing`. Use it in place of the deprecated `PostHog.is_feature_enabled` and `PostHog.get_feature_flag`.
+- Updated dependencies [b0a7eab]
+- Updated dependencies [b1135df]
+  - posthog-ruby@3.35.1
+
+## 3.27.0
+
+### Minor Changes
+
+- fa5f566: Require Ruby 3.2 or later. Ruby 3.0 and 3.1 are end-of-life and CI hasn't tested them. The changelog for 3.0.0 already listed Ruby 3.2 as the minimum, but the gemspec still allowed 3.0. Apps on Ruby 3.0 or 3.1 will keep resolving to the last posthog-rails release that allowed them.
+
+### Patch Changes
+
+- Updated dependencies [fa5f566]
+  - posthog-ruby@3.35.0
+
 ## 3.26.7
 
 ### Patch Changes

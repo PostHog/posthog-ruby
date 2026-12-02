@@ -262,8 +262,8 @@ module PostHog
     # @return [PostHog::Emails]
     attr_reader :emails
 
-    # When sync_mode is enabled, blocks until in-flight requests are complete
-    # and returns true. Timeout parameter has no effect.
+    # When sync_mode is enabled, waits until any in-flight request completes or
+    # timeout is hit.
     #
     # Otherwise, waits until the worker has cleared the queue or timeout is hit.
     # Note: The asynchronous wait polls and can be starved if another thread is
@@ -274,18 +274,13 @@ module PostHog
     # @return [Boolean] +true+ if all pending events were sent, +false+ if the
     #   timeout elapsed first.
     def flush(timeout: nil)
-      if @sync_mode
-        # Wait for any in-flight sync send to complete
-        @sync_lock.synchronize {} # rubocop:disable Lint/EmptyBlock
-        return true
-      end
+      deadline = timeout && (monotonic_time + timeout)
+      return synchronized_within?(deadline) {} if @sync_mode # rubocop:disable Lint/EmptyBlock
 
       if @worker.is_a?(NoopWorker)
         clear
         return true
       end
-
-      deadline = timeout && (monotonic_time + timeout)
 
       while !@queue.empty? || @worker.is_requesting?
         ensure_worker_running
@@ -536,6 +531,8 @@ module PostHog
     # @param group_properties [Hash] Properties to use when evaluating groups locally or remotely.
     # @param only_evaluate_locally [Boolean] Skip the remote /flags call.
     # @param send_feature_flag_events [Boolean] Whether to capture `$feature_flag_called` for this access.
+    # @param device_id [String, nil] Device id for flags that bucket on device id. Defaults to the `$device_id`
+    #   person property. An explicit device id is sent to /flags.
     # @return [Boolean, nil] Whether the flag is enabled, or nil when the flag could not be evaluated.
     # TODO: In future version, rename to `feature_flag_enabled?`
     def is_feature_enabled( # rubocop:disable Naming/PredicatePrefix
@@ -545,7 +542,8 @@ module PostHog
       person_properties: {},
       group_properties: {},
       only_evaluate_locally: false,
-      send_feature_flag_events: true
+      send_feature_flag_events: true,
+      device_id: nil
     )
       _emit_deprecation(
         :is_feature_enabled,
@@ -558,7 +556,8 @@ module PostHog
       result = _get_feature_flag_result(
         flag_key, distinct_id,
         groups: groups, person_properties: person_properties, group_properties: group_properties,
-        only_evaluate_locally: only_evaluate_locally, send_feature_flag_events: send_feature_flag_events
+        only_evaluate_locally: only_evaluate_locally, send_feature_flag_events: send_feature_flag_events,
+        device_id: device_id
       )
       response = result&.value
       return nil if response.nil?
@@ -583,6 +582,8 @@ module PostHog
     # @param [Hash] group_properties
     # @param only_evaluate_locally [Boolean] Skip the remote /flags call.
     # @param send_feature_flag_events [Boolean] Whether to capture `$feature_flag_called` for this access.
+    # @param device_id [String, nil] Device id for flags that bucket on device id. Defaults to the `$device_id`
+    #   person property. An explicit device id is sent to /flags.
     #
     # @return [String, Boolean, nil] The value of the feature flag
     #
@@ -605,7 +606,8 @@ module PostHog
       person_properties: {},
       group_properties: {},
       only_evaluate_locally: false,
-      send_feature_flag_events: true
+      send_feature_flag_events: true,
+      device_id: nil
     )
       _emit_deprecation(
         :get_feature_flag,
@@ -617,7 +619,8 @@ module PostHog
       result = _get_feature_flag_result(
         key, distinct_id,
         groups: groups, person_properties: person_properties, group_properties: group_properties,
-        only_evaluate_locally: only_evaluate_locally, send_feature_flag_events: send_feature_flag_events
+        only_evaluate_locally: only_evaluate_locally, send_feature_flag_events: send_feature_flag_events,
+        device_id: device_id
       )
       result&.value
     end
@@ -631,6 +634,8 @@ module PostHog
     # @param group_properties [Hash] Properties to use when evaluating groups locally or remotely.
     # @param only_evaluate_locally [Boolean] Skip the remote /flags call.
     # @param send_feature_flag_events [Boolean] Whether to capture `$feature_flag_called` for this access.
+    # @param device_id [String, nil] Device id for flags that bucket on device id. Defaults to the `$device_id`
+    #   person property. An explicit device id is sent to /flags.
     # @return [PostHog::FeatureFlagResult, nil]
     def get_feature_flag_result(
       key,
@@ -639,7 +644,8 @@ module PostHog
       person_properties: {},
       group_properties: {},
       only_evaluate_locally: false,
-      send_feature_flag_events: true
+      send_feature_flag_events: true,
+      device_id: nil
     )
       _emit_deprecation(
         :get_feature_flag_result,
@@ -653,7 +659,8 @@ module PostHog
       _get_feature_flag_result(
         key, distinct_id,
         groups: groups, person_properties: person_properties, group_properties: group_properties,
-        only_evaluate_locally: only_evaluate_locally, send_feature_flag_events: send_feature_flag_events
+        only_evaluate_locally: only_evaluate_locally, send_feature_flag_events: send_feature_flag_events,
+        device_id: device_id
       )
     end
 
@@ -676,6 +683,8 @@ module PostHog
     # @param [Array<String, Symbol>, nil] flag_keys When set, scopes evaluation to only these flag keys.
     #   An empty array returns an empty snapshot without evaluating flags; +nil+ evaluates all flags.
     #   Distinct from {FeatureFlagEvaluations#only}, which filters the already-fetched snapshot in memory.
+    # @param device_id [String, nil] Device id for flags that bucket on device id. Defaults to the `$device_id`
+    #   person property. An explicit device id is sent to /flags.
     # @return [PostHog::FeatureFlagEvaluations]
     def evaluate_flags(
       distinct_id,
@@ -684,7 +693,8 @@ module PostHog
       group_properties: {},
       only_evaluate_locally: false,
       disable_geoip: nil,
-      flag_keys: nil
+      flag_keys: nil,
+      device_id: nil
     )
       host = _feature_flag_evaluations_host
 
@@ -719,7 +729,8 @@ module PostHog
         begin
           match = @feature_flags_poller.send(
             :_compute_flag_locally,
-            definition, distinct_id, groups, person_properties, group_properties, snapshot: definition_snapshot
+            definition, distinct_id, groups, person_properties, group_properties,
+            snapshot: definition_snapshot, device_id: device_id
           )
         rescue PostHog::RequiresServerEvaluation, PostHog::InconclusiveMatchError => e
           unresolved_flags[key.to_s] = e.reason
@@ -770,7 +781,8 @@ module PostHog
         minimal_flag_called_events = false
         begin
           flags_response = @feature_flags_poller.get_flags(
-            distinct_id, groups, person_properties, group_properties, flag_keys, disable_geoip
+            distinct_id, groups, person_properties, group_properties, flag_keys, disable_geoip,
+            device_id: device_id
           )
           minimal_flag_called_events = flags_response[:minimalFlagCalledEvents] == true
           request_id = flags_response[:requestId]
@@ -827,6 +839,8 @@ module PostHog
     # @param [Hash] person_properties key-value pairs of properties to associate with the user.
     # @param [Hash] group_properties
     # @param only_evaluate_locally [Boolean] Skip the remote /flags call.
+    # @param device_id [String, nil] Device id for flags that bucket on device id. Defaults to the `$device_id`
+    #   person property. An explicit device id is sent to /flags.
     #
     # @return [Hash] String (not symbol) key value pairs of flag and their values
     def get_all_flags(
@@ -834,7 +848,8 @@ module PostHog
       groups: {},
       person_properties: {},
       group_properties: {},
-      only_evaluate_locally: false
+      only_evaluate_locally: false,
+      device_id: nil
     )
       return {} if @disabled
 
@@ -842,7 +857,7 @@ module PostHog
         groups, person_properties, group_properties
       )
       @feature_flags_poller.get_all_flags(distinct_id, groups, person_properties, group_properties,
-                                          only_evaluate_locally)
+                                          only_evaluate_locally, device_id: device_id)
     end
 
     # Returns payload for a given feature flag
@@ -857,6 +872,8 @@ module PostHog
     # @param person_properties [Hash] key-value pairs of properties to associate with the user.
     # @param group_properties [Hash]
     # @param only_evaluate_locally [Boolean]
+    # @param device_id [String, nil] Device id for flags that bucket on device id. Defaults to the `$device_id`
+    #   person property. An explicit device id is sent to /flags.
     # @return [Object, nil] The parsed payload for the matched flag value.
     #
     # @deprecated Use {#evaluate_flags} and {FeatureFlagEvaluations#get_flag_payload} instead.
@@ -867,7 +884,8 @@ module PostHog
       groups: {},
       person_properties: {},
       group_properties: {},
-      only_evaluate_locally: false
+      only_evaluate_locally: false,
+      device_id: nil
     )
       _emit_deprecation(
         :get_feature_flag_payload,
@@ -883,7 +901,7 @@ module PostHog
         groups, person_properties, group_properties
       )
       @feature_flags_poller.get_feature_flag_payload(key, distinct_id, match_value, groups, person_properties,
-                                                     group_properties, only_evaluate_locally)
+                                                     group_properties, only_evaluate_locally, device_id: device_id)
     end
 
     # Returns all flags and payloads for a given user
@@ -897,13 +915,16 @@ module PostHog
     # @param person_properties [Hash] key-value pairs of properties to associate with the user.
     # @param group_properties [Hash]
     # @param only_evaluate_locally [Boolean] Skip the remote /flags call.
+    # @param device_id [String, nil] Device id for flags that bucket on device id. Defaults to the `$device_id`
+    #   person property. An explicit device id is sent to /flags.
     #
     def get_all_flags_and_payloads(
       distinct_id,
       groups: {},
       person_properties: {},
       group_properties: {},
-      only_evaluate_locally: false
+      only_evaluate_locally: false,
+      device_id: nil
     )
       return { featureFlags: {}, featureFlagPayloads: {} } if @disabled
 
@@ -911,7 +932,7 @@ module PostHog
         groups, person_properties, group_properties
       )
       response = @feature_flags_poller.get_all_flags_and_payloads(
-        distinct_id, groups, person_properties, group_properties, only_evaluate_locally
+        distinct_id, groups, person_properties, group_properties, only_evaluate_locally, device_id: device_id
       )
 
       # Remove internal information
@@ -965,9 +986,11 @@ module PostHog
     # sent. After the timeout, this method may wait up to one additional second
     # for worker and transport cleanup, which may continue after it returns.
     #
+    # When sync_mode is set and the timeout elapses while a request is in
+    # flight, the connection is closed once that request completes.
+    #
     # @param timeout [Numeric, nil] Maximum seconds to wait for pending events
-    #   to be sent, or +nil+ to wait indefinitely. Has no effect when sync_mode
-    #   is true.
+    #   to be sent, or +nil+ to wait indefinitely.
     # @return [Boolean] +true+ if all pending events were sent, +false+ if the
     #   timeout elapsed first.
     def shutdown(timeout: nil)
@@ -1000,8 +1023,9 @@ module PostHog
           if @sync_mode
             # Waiting for @sync_lock lets any in-flight sync send finish before
             # the connection is closed.
-            @sync_lock.synchronize { @transport&.shutdown }
-            true
+            closed = synchronized_within?(deadline) { @transport&.shutdown }
+            Thread.new { @sync_lock.synchronize { @transport&.shutdown } } unless closed
+            closed
           else
             drained = flush(timeout: timeout)
             @worker&.shutdown
@@ -1154,7 +1178,8 @@ module PostHog
       person_properties: {},
       group_properties: {},
       only_evaluate_locally: false,
-      send_feature_flag_events: true
+      send_feature_flag_events: true,
+      device_id: nil
     )
       return nil if @disabled
 
@@ -1165,7 +1190,8 @@ module PostHog
       feature_flag_response, flag_was_locally_evaluated, request_id, evaluated_at, feature_flag_error, payload,
         has_experiment, minimal_flag_called_events =
         @feature_flags_poller.get_feature_flag(
-          key, distinct_id, groups, person_properties, group_properties, only_evaluate_locally
+          key, distinct_id, groups, person_properties, group_properties, only_evaluate_locally,
+          device_id: device_id
         )
       if send_feature_flag_events
         properties = {
@@ -1313,6 +1339,30 @@ module PostHog
         success = res.status.between?(200, 299)
         @on_error.call(res.status, res.error) unless success
         success
+      end
+    end
+
+    # Mutex has no timed lock, so a deadline polls try_lock.
+    def synchronized_within?(deadline, &)
+      unless deadline
+        @sync_lock.synchronize(&)
+        return true
+      end
+      return false if @sync_lock.owned?
+
+      locked = false
+      begin
+        # Deferring interrupts until locked is set keeps the ensure from missing a held lock.
+        until Thread.handle_interrupt(Object => :never) { locked = @sync_lock.try_lock }
+          remaining = deadline - monotonic_time
+          return false if remaining <= 0
+
+          sleep(remaining.clamp(0, 0.01))
+        end
+        yield
+        true
+      ensure
+        @sync_lock.unlock if locked
       end
     end
 
