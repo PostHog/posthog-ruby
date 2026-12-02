@@ -311,6 +311,23 @@ RSpec.describe PostHog::Rails::Railtie do
         PostHog.client&.shutdown
       end
 
+      it 'passes the error tracking release from the init block to the client' do
+        PostHog.init do |config|
+          config.api_key = 'phc_test'
+          config.error_tracking = { release: { name: 'my-app', version: 'abc123' } }
+          config.test_mode = true
+        end
+
+        PostHog.capture_exception(StandardError.new('boom'), 'user')
+
+        expect(PostHog.client.dequeue_last_message[:properties]).to include(
+          '$app_namespace' => 'my-app',
+          '$app_version' => 'abc123'
+        )
+      ensure
+        PostHog.client&.shutdown
+      end
+
       it 'validates the flag definition cache provider interface' do
         expect do
           PostHog.init do |config|
