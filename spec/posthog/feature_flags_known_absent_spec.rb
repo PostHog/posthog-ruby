@@ -869,12 +869,12 @@ module PostHog
         context method do
           it 'resolves a listed key locally without a remote request' do
             definition = flag('incomplete', person('plan', 'is_not_set'))
-            definition[:filters][:payloads] = { 'true' => 'listed' }
+            definition[:filters][:payloads] = { 'true' => '"listed"' }
             c = local_client(definition)
 
             result = call.call(c, 'incomplete', person_property_keys_known_absent: ['plan'])
 
-            expect(result).to(satisfy { |value| [true, 'listed'].include?(value) })
+            expect(result).to(satisfy { |value| [true, '"listed"'].include?(value) })
             expect(WebMock).not_to have_requested(:post, flags_endpoint)
           end
 
