@@ -211,6 +211,7 @@ module PostHog
     def get_flags(distinct_id, groups = {}, person_properties = {}, group_properties = {}, flag_keys = nil,
                   disable_geoip = nil, known_absent: nil, device_id: nil)
       flag_keys = flag_keys.map(&:to_s) if flag_keys.is_a?(Array)
+      groups, group_properties = without_non_finite_group_keys(groups, group_properties)
       request_data = {
         distinct_id: distinct_id,
         groups: groups,
@@ -2361,6 +2362,20 @@ module PostHog
       req['If-None-Match'] = etag if etag
 
       _request(uri, req, nil, include_etag: true)
+    end
+
+    # JSON has no NaN or infinity, so a non-finite group key would fail the whole request. It counts as no key
+    # locally, so it's left out of the request too.
+    def without_non_finite_group_keys(groups, group_properties)
+      non_finite = groups&.select { |_name, key| key.is_a?(Float) && !key.finite? }
+      return [groups, group_properties] if non_finite.nil? || non_finite.empty?
+
+      group_properties = group_properties.to_h do |name, properties|
+        next [name, properties] unless non_finite.key?(name) && properties.is_a?(Hash)
+
+        [name, properties.reject { |key, value| key.to_s == '$group_key' && value.equal?(non_finite[name]) }]
+      end
+      [groups.except(*non_finite.keys), group_properties]
     end
 
     def _request_feature_flag_evaluation(data = {})
