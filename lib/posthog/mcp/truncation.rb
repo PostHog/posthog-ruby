@@ -31,6 +31,8 @@ module PostHog
       MAX_ERROR_MESSAGE_LENGTH = 2048
       MAX_RESOURCE_NAME_LENGTH = 256
       MAX_METADATA_LENGTH = 256
+      MAX_KEY_LENGTH = 256
+      MAX_REQUEST_MESSAGE_LENGTH = 2048
       MAX_STACK_FRAMES = 50
       MAX_CONTENT_TEXT_LENGTH = 32_768
 
@@ -55,6 +57,10 @@ module PostHog
       # client drops the whole message at batch time.
       NORMALIZED_FIELDS = %w[parameters response input_requests input_responses identify_actor_data error
                              properties].freeze
+      # Depth reduction stops where each request still shows its method and each answer its action.
+      MIN_DEPTHS = { 'input_requests' => 2, 'input_responses' => 2 }.freeze
+      # Key length and entry count, when the keys alone are too big. Entries go last.
+      ENTRY_LIMITS = [[64, MAX_BREADTH], [32, MAX_BREADTH], [32, 25], [32, 5]].freeze
 
       module_function
 
@@ -132,11 +138,11 @@ module PostHog
         value[0, max_length] + TRUNCATION_SUFFIX
       end
 
-      # At most {MAX_METADATA_LENGTH} characters, the suffix included.
-      def truncate_method(method)
-        return method unless method.is_a?(String) && method.length > MAX_METADATA_LENGTH
+      # At most `max_length` characters, the suffix included.
+      def truncate_text(value, max_length = MAX_METADATA_LENGTH)
+        return value unless value.is_a?(String) && value.length > max_length
 
-        method[0, MAX_METADATA_LENGTH - TRUNCATION_SUFFIX.length] + TRUNCATION_SUFFIX
+        value[0, max_length - TRUNCATION_SUFFIX.length] + TRUNCATION_SUFFIX
       end
 
       def truncate_stack_frames(frames)
@@ -285,16 +291,48 @@ module PostHog
         (MAX_DEPTH - 1).downto(1) do |depth|
           reduced = event.dup
           fields.each do |field|
-            reduced[field] = normalize(reduced[field], depth) unless reduced[field].nil?
+            floor = MIN_DEPTHS.fetch(field, 1)
+            reduced[field] = normalize(reduced[field], [depth, floor].max) unless reduced[field].nil?
           end
           return reduced if json_byte_size(reduced) <= MAX_EVENT_BYTES
         end
 
         minimal = event.dup
         fields.each do |field|
-          minimal[field] = normalize(minimal[field], 1) unless minimal[field].nil?
+          minimal[field] = normalize(minimal[field], MIN_DEPTHS.fetch(field, 1)) unless minimal[field].nil?
         end
-        truncate_largest_fields(minimal, MAX_EVENT_BYTES)
+        shrink_entries(truncate_largest_fields(minimal, MAX_EVENT_BYTES))
+      end
+
+      # The last resort: an event that is still too big would be lost whole. The
+      # parameters and the response go first, so that each request keeps its method.
+      # Then the keys are cut, because a client picks the keys of its answers.
+      def shrink_entries(event)
+        return event if json_byte_size(event) <= MAX_EVENT_BYTES
+
+        payloads = event.slice('parameters', 'response').compact.transform_values { |value| normalize(value, 0) }
+        ENTRY_LIMITS.reduce(event.merge(payloads)) do |shrunk, (key_length, count)|
+          break shrunk if json_byte_size(shrunk) <= MAX_EVENT_BYTES
+
+          fields = %w[input_requests input_responses input_request_methods].filter_map do |field|
+            [field, shrink_field(shrunk[field], key_length, count)] unless shrunk[field].nil?
+          end
+          shrunk.merge(fields.to_h)
+        end
+      end
+
+      def shrink_field(value, key_length, count)
+        return value.first(count) unless value.is_a?(Hash)
+
+        rename_keys(value.first(count)) { |key| truncate_text(key, key_length) }
+      end
+
+      # Of keys that become equal, the first is kept. Entries are in the order of the keys as received.
+      def rename_keys(entries)
+        entries.each_with_object({}) do |(key, entry), renamed|
+          name = yield(key)
+          renamed[name] = entry unless renamed.key?(name)
+        end
       end
 
       # Re-apply the byte budget to a built payload a `before_send` hook returned.
@@ -321,7 +359,7 @@ module PostHog
         end
 
         if result['input_request_methods'].is_a?(Array)
-          result['input_request_methods'] = result['input_request_methods'].map { |method| truncate_method(method) }
+          result['input_request_methods'] = result['input_request_methods'].map { |method| truncate_text(method) }
         end
         result['error'] = truncate_exception_list(result['error']) if result['error'].is_a?(Hash)
         result['response'] = truncate_response_content(result['response']) unless result['response'].nil?

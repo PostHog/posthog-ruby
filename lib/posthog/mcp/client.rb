@@ -107,7 +107,8 @@ module PostHog
       # returns a Hash; the retry that completes the call is the tool call.
       #
       # @param input_requests [Hash, nil] the round's `inputRequests`. Personal
-      #   data in each `message` is redacted, and credentials everywhere.
+      #   data in each `message` is redacted, credentials are redacted everywhere,
+      #   and pre-filled form values are dropped.
       # @param input_responses [Hash, nil] the request's `inputResponses`, as the
       #   client sent them, when the request answers a round and the tool asks again
       # @return [void]

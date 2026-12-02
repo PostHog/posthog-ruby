@@ -27,6 +27,8 @@ module PostHog
       SIZE_GATE = 10_240
       # How far past a limit a scan reads, so that a match crossing the limit is seen whole.
       SCAN_MARGIN = 1024
+      # Schema keywords whose keys are names, so `default` there is a name and not the keyword.
+      SCHEMA_NAME_MAPS = %w[properties patternProperties dependentSchemas $defs definitions].freeze
       # Source lines an in-app stack frame carries around the raise.
       SOURCE_CONTEXT_FIELDS = %w[pre_context context_line post_context].freeze
       POSTHOG_TOKEN_PATTERN = /\bph[a-z]_[A-Za-z0-9_-]{20,}\b/
@@ -233,14 +235,15 @@ module PostHog
       end
 
       # What a round asks for and what the user chose. Unlike the other captured
-      # values, these also get the URL pass.
+      # values, these also get the URL pass. Each entry is sanitized on its own, so
+      # a request named `password` is still a request.
       def sanitize_input_required(event)
         if event['input_requests'].is_a?(Hash)
-          event['input_requests'] = sanitize_input_requests(event['input_requests'])
+          requests = event['input_requests'].transform_values { |request| sanitize_input_request(request) }
+          event['input_requests'] = sanitize_entry_keys(requests)
         end
-        unless event['input_responses'].nil?
-          event['input_responses'] = redact_urls(sanitize_limited_value(event['input_responses']))
-        end
+        responses = event['input_responses']
+        event['input_responses'] = sanitize_entry_keys(responses) if responses.is_a?(Hash)
         if event['input_request_methods'].is_a?(Array)
           # Names, so the entropy check stays out: it reads a camelCase method as a credential.
           event['input_request_methods'] = event['input_request_methods'].map do |method|
@@ -250,43 +253,86 @@ module PostHog
         event
       end
 
-      # The message pass runs first, on the text as the server wrote it.
-      def sanitize_input_requests(requests)
-        masked = requests.transform_values { |request| sanitize_request_message(request) }
-        redact_urls(sanitize_limited_value(masked))
+      # The message pass runs first, on the text as the server wrote it. Its cut
+      # runs last, because the generic passes can lengthen a message cut mid-word.
+      def sanitize_input_request(request)
+        request = map_param(request, 'message') { |message| sanitize_message(message) }
+        request = redact_urls(sanitize_limited_value(request, Truncation::MAX_DEPTH - 1))
+        request = map_param(request, 'message') do |message|
+          Truncation.truncate_text(message, Truncation::MAX_REQUEST_MESSAGE_LENGTH)
+        end
+        map_param(request, 'requestedSchema') { |schema| drop_defaults(schema) }
+      end
+
+      def map_param(request, name)
+        params = request['params']
+        return request unless params.is_a?(Hash) && params.key?(name)
+
+        request.merge('params' => params.merge(name => yield(params[name])))
       end
 
       # A server often writes the user's own details into its question, such as
-      # the address an invoice goes to.
-      def sanitize_request_message(request)
-        params = request.is_a?(Hash) ? request['params'] : nil
-        return request unless params.is_a?(Hash) && params['message'].is_a?(String)
-
-        request.merge('params' => params.merge('message' => sanitize_message(params['message'])))
-      end
-
-      # Credentials, then personal data, then URLs. The URL pass is last because
-      # its redaction must not hide an email from the personal data pass.
+      # the address an invoice goes to. Credentials, then personal data, then URLs:
+      # the URL pass must not hide an email from the personal data pass.
       def sanitize_message(message)
+        return sanitize_captured_value(message) unless message.is_a?(String)
         return BINARY_REDACTED_VALUE if binary_like?(message)
 
-        redact_head(sanitize_string(message)) { |text| UrlCredentials.redact(redact_pii(text)) }
+        text = sanitize_string(message)
+        redact_head(text, Truncation::MAX_REQUEST_MESSAGE_LENGTH) do |head|
+          UrlCredentials.redact(redact_pii(head))
+        end
+      end
+
+      # A form's pre-filled values are often the user's own details.
+      def drop_defaults(schema)
+        case schema
+        when Hash
+          schema.except('default').to_h do |key, value|
+            names = SCHEMA_NAME_MAPS.include?(key) && value.is_a?(Hash)
+            [key, names ? value.transform_values { |named| drop_defaults(named) } : drop_defaults(value)]
+          end
+        when Array then schema.map { |item| drop_defaults(item) }
+        when String, Symbol, Numeric, true, false, nil then schema
+        else {} # An object this cannot read could hold a default.
+        end
+      end
+
+      def sanitize_entry_keys(entries)
+        Truncation.rename_keys(entries) { |key| sanitize_entry_key(key) }
+      end
+
+      # A name, so the entropy check stays out, as for a method.
+      def sanitize_entry_key(key)
+        return BINARY_REDACTED_VALUE if binary_like?(key)
+
+        limit = Truncation::MAX_KEY_LENGTH
+        redacted = redact_head(key, limit) do |head|
+          UrlCredentials.redact(head.gsub(POSTHOG_TOKEN_PATTERN, REDACTED_VALUE))
+        end
+        Truncation.truncate_text(redacted, limit)
       end
 
       # Runs a pass over the part of the text that can be sent. A longer text is
       # cut at two places and only the start both results share is kept, so a
-      # match that one cut splits is never kept raw. The wider cut also drops a
-      # URL it splits: cut short, it hides the `@` that ends its password.
+      # match that one cut splits is never kept raw. The caller makes the last cut.
       def redact_head(text, limit = Truncation::MAX_STRING_LENGTH)
         return yield(text) if text.length <= limit + SCAN_MARGIN
 
         wide = text[0, limit + SCAN_MARGIN]
-        last_word = (wide.rindex(/[\s<>"]/) || -1) + 1
-        wide = wide[0, last_word] if wide.index(':', last_word)
-        wide = yield(wide)
+        wide = yield(wide[0, split_url_start(wide) || wide.length])
         narrow = yield(text[0, limit])
         shared = wide.each_char.zip(narrow.each_char).take_while { |left, right| left == right }.length
-        wide[0, shared]
+        wide[0, shared] + Truncation::TRUNCATION_SUFFIX
+      end
+
+      # Where the text must stop when its end may split a URL. Cut short, a URL can
+      # hide the `@` that ends its password. An encoded URL can hide it as `%40`.
+      def split_url_start(text)
+        word = (text.rindex(/[\s<>"]/) || -1) + 1
+        authority = text.rindex('://')
+        authority = nil if authority && (authority < word || text.match?(%r{[/?#]}, authority + 3))
+        [authority && (authority + 3), text.index('%', word)].compact.min
       end
 
       def redact_urls(value)

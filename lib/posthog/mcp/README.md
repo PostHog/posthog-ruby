@@ -31,7 +31,7 @@ These are the few things that differ from what the docs describe for the other S
   call with `$mcp_error_type: "input_required"`.
 * **A custom dispatcher picks the event.** `PostHog::MCP.input_requests(result)` returns a Hash for a
   round and nil for anything else. Pass it, and the client's `inputResponses`, as you received them:
-  the SDK masks the questions and keeps only what the user chose.
+  the SDK masks the questions, drops pre-filled form values, and keeps only what the user chose.
 
   ```ruby
   requests = PostHog::MCP.input_requests(result)

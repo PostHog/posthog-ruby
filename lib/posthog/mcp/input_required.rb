@@ -15,6 +15,8 @@ module PostHog
                        '2026-07-28 cannot receive'
       # `$mcp_input_requests` and `$mcp_input_responses` hold at most this many entries.
       MAX_ENTRIES = 100
+      # What an elicitation answer can say. Anything else is not a choice, so it is not kept.
+      ACTIONS = %w[accept decline cancel].freeze
       # A task changes how the client runs the request. It is not part of the question.
       DROPPED_PARAMS = %w[_meta task].freeze
 
@@ -67,15 +69,22 @@ module PostHog
       def wire_request(request)
         request = hash_of(request)
         params = value(request, :params)
-        params = hash_of(params).reject { |key, _| DROPPED_PARAMS.include?(key.to_s) } unless params.nil?
-        { 'method' => value(request, :method), 'params' => params }.compact
+        { 'method' => value(request, :method), 'params' => params.nil? ? nil : wire_params(params) }.compact
       rescue StandardError
         {}
       end
 
+      def wire_params(params)
+        hash_of(params).each_with_object({}) do |(key, param), kept|
+          next if DROPPED_PARAMS.include?(key.to_s)
+
+          kept[key] = key.to_s == 'requestedSchema' ? hash_of(param) : param
+        end
+      end
+
       def choice(response)
         action = value(hash_of(response), :action)
-        action.is_a?(String) ? { 'action' => action } : {}
+        ACTIONS.include?(action) ? { 'action' => action } : {}
       rescue StandardError
         {}
       end
