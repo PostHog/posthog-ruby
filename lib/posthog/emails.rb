@@ -187,7 +187,8 @@ module PostHog
     # @param category [String] Code form: the key of one of the project's message categories, such as
     #   `newsletter`, for the email your code rendered. A marketing category skips recipients who opted out of it or
     #   of all marketing email, fills `{{ unsubscribe_url }}` with the recipient's preferences link, and adds
-    #   List-Unsubscribe headers. A marketing email can't have `cc` or `bcc` (`marketing_copies_unsupported`).
+    #   List-Unsubscribe headers. A marketing email can't have `cc` or `bcc` (`marketing_copies_unsupported`), and
+    #   PostHog refuses one with `attachments` (`workflow_can_wait`) after the files upload.
     #   PostHog refuses a key that names no category with `category_not_found`, and a marketing email from the
     #   PostHog test sender, used while the project has no verified sending domain, with
     #   `sandbox_fields_unsupported`. Sent only when you set it, and needs a PostHog version that takes it.
@@ -368,13 +369,20 @@ module PostHog
       end
 
       %i[html text from category].each do |name|
-        raise ArgumentError, "#{name} must be a string." if fields.key?(name) && !fields[name].is_a?(String)
+        next unless fields.key?(name)
+
+        case fields[name]
+        when String then nil
+        else raise ArgumentError, "#{name} must be a string."
+        end
       end
       %i[capture_engagement sensitive].each do |name|
         raise ArgumentError, "#{name} must be true or false." unless [nil, true, false].include?(fields[name])
       end
 
-      code = fields.slice(:subject, :html, :text, :from, :category).merge(template_key: template_key)
+      code = fields.slice(:subject, :html, :text, :from).merge(template_key: template_key)
+      # A plain copy, so a String subclass's own to_json can't send a category other than the caller's key.
+      code[:category] = String.new(fields[:category]) if fields.key?(:category)
       code[:reply_to] = addresses(:reply_to, fields[:reply_to]) if fields.key?(:reply_to)
       %i[cc bcc].each do |name|
         list = fields.key?(name) ? addresses(name, fields[name]) : []

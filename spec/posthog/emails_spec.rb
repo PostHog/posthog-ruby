@@ -234,6 +234,30 @@ module PostHog
         expect(sent_bodies.map { |body| body.slice('category') }).to eq([{ 'category' => 'newsletter' }, {}])
       end
 
+      it "sends the caller's category key from a String subclass with its own to_json" do
+        stub_request(:post, send_url).to_return(accept)
+        key = Class.new(String) { def to_json(*) = '"receipts"' }.new('newsletter')
+
+        send_code(category: key)
+
+        expect(sent_bodies.first['category']).to eq('newsletter')
+      end
+
+      [
+        [{ category: 'retired' }, 'category_not_found', 'category'],
+        [{ category: 'newsletter', cc: 'team@example.com' }, 'marketing_copies_unsupported', 'cc']
+      ].each do |fields, code, attr|
+        it "raises PostHog's #{code} refusal of a categorized send without retrying it" do
+          stub_request(:post, send_url).to_return(refuse(400, code, attr: attr), accept)
+
+          expect { send_code(**fields) }.to raise_error(EmailError) { |error|
+            expect([error.code, error.name, error.status_code, error.field])
+              .to eq([code, 'validation_error', 400, attr])
+          }
+          expect(sent_bodies.map { |body| body['category'] }).to eq([fields[:category]])
+        end
+      end
+
       it 'refuses template_data, because local templates are not supported' do
         expect { send_code(template_data: { name: 'Ada' }) }
           .to raise_error(ArgumentError, /template_key doesn't take template_data/)
@@ -806,6 +830,7 @@ module PostHog
         expect { send_code(tracking: { clicks: 'yes' }) }.to raise_error(ArgumentError, /tracking\[:clicks\]/)
         expect { send_code(reply_to: [1]) }.to raise_error(ArgumentError, /reply_to/)
         expect { send_code(category: :newsletter) }.to raise_error(ArgumentError, /category must be a string/)
+        expect { send_code(category: BasicObject.new) }.to raise_error(ArgumentError, /category must be a string/)
         expect { send_template(headers: {}) }.to raise_error(ArgumentError, /unknown keyword: :headers/)
         expect(a_request(:any, %r{/messaging/})).not_to have_been_made
       end
@@ -1092,8 +1117,6 @@ module PostHog
       end
 
       [
-        [400, 'category_not_found', 'validation_error'],
-        [400, 'marketing_copies_unsupported', 'validation_error'],
         [401, 'authentication_failed', 'missing_api_key'],
         [404, 'not_found', 'not_found'],
         [409, 'template_outdated', 'validation_error'],
