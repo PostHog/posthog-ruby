@@ -843,6 +843,8 @@ module PostHog
         expect { send_code(category: "news\xFF".dup.force_encoding('UTF-8')) }
           .to raise_error(ArgumentError, 'category must be valid UTF-8.')
         expect { send_code(category: "news\xFF".b) }.to raise_error(ArgumentError, 'category must be valid UTF-8.')
+        expect { send_code(category: "n\x00e".dup.force_encoding('UTF-16LE')) }
+          .to raise_error(ArgumentError, 'category must be valid UTF-8.')
         expect { send_template(headers: {}) }.to raise_error(ArgumentError, /unknown keyword: :headers/)
         expect(a_request(:any, %r{/messaging/})).not_to have_been_made
       end
