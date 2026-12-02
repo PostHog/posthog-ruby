@@ -1912,6 +1912,10 @@ module PostHog
               evaluate_flag_dependency(prop, evaluation_cache, distinct_id, properties, cohort_properties,
                                        snapshot: snapshot, context: context,
                                        dependency_evaluation: dependency_evaluation)
+            elsif reads_condition_properties?(prop, condition_aggregation, context)
+              FeatureFlagsPoller.match_property(prop, properties, cohort_properties,
+                                                property_matching_version: snapshot[:property_matching_version],
+                                                known_absent_scope: known_absent_scope)
             else
               filter_properties, filter_scope = filter_property_source(prop, properties, known_absent_scope,
                                                                        condition_aggregation, context, snapshot)
@@ -1955,6 +1959,19 @@ module PostHog
       end
 
       :match
+    end
+
+    # The common case, checked without allocating on the per-filter hot path.
+    def reads_condition_properties?(property, condition_aggregation, context)
+      return true if context.nil?
+
+      case property[:type]
+      when 'person' then condition_aggregation.nil?
+      when 'group'
+        filter_index = property[:group_type_index]
+        filter_index.nil? ? !condition_aggregation.nil? : filter_index.to_s == condition_aggregation.to_s
+      else true
+      end
     end
 
     # Like the flags service, a filter reads the properties of its own type, not those of the condition's
