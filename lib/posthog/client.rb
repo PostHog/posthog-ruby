@@ -1445,7 +1445,8 @@ module PostHog
         groups, person_properties, group_properties
       )
 
-      all_group_properties = {}
+      # Group properties without a group key are kept: a filter on that group type still reads them.
+      all_group_properties = group_properties.dup
       groups&.each do |group_name, group_key|
         all_group_properties[group_name] = {
           '$group_key': group_key
