@@ -327,7 +327,7 @@ module PostHog
         rename_keys(value.first(count)) { |key| truncate_text(key, key_length) }
       end
 
-      # Of keys that become equal, the first is kept. Entries are in the order of the keys as received.
+      # Of keys that become equal, the first is kept.
       def rename_keys(entries)
         entries.each_with_object({}) do |(key, entry), renamed|
           name = yield(key)

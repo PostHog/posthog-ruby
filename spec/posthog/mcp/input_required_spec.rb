@@ -50,6 +50,19 @@ class PostHogMcpSpecStateOnlyTool < MCP::Tool
   end
 end
 
+class PostHogMcpSpecSignInTool < MCP::Tool
+  tool_name 'sign_in'
+  class << self
+    def call(server_context:, **)
+      return MCP::Tool::Response.new([{ type: 'text', text: 'in' }]) if server_context.input_response('password')
+
+      MCP::Server::InputRequiredResult.new(
+        input_requests: { password: PostHogMcpInputRequiredSpec.ask('Confirm your sign-in') }
+      )
+    end
+  end
+end
+
 # Returns the round as a plain Hash, which the gem sends as it is, whatever the client's revision.
 class PostHogMcpSpecHashRoundTool < MCP::Tool
   tool_name 'hash_round'
@@ -77,7 +90,7 @@ end
 RSpec.describe 'PostHog::MCP input_required rounds' do
   let(:tools) do
     [PostHogMcpSpecInvoiceTool, PostHogMcpSpecTwoStepTool, PostHogMcpSpecStateOnlyTool, PostHogMcpSpecHashRoundTool,
-     PostHogMcpSpecBrokenTool]
+     PostHogMcpSpecSignInTool, PostHogMcpSpecBrokenTool]
   end
   let(:client) { new_test_client }
   let(:server) { MCP::Server.new(name: 'spec-server', version: '9.9.9', tools: tools) }
@@ -168,6 +181,16 @@ RSpec.describe 'PostHog::MCP input_required rounds' do
       expect(calls(events).map { |call| call['$mcp_input_responses'] })
         .to eq([{ 'type_name' => { 'action' => 'accept' } }])
       expect(events.to_s).not_to include('Baker Street')
+    end
+
+    it 'records the choice for a question named like a secret' do
+      call(1, 'sign_in')
+      done = call(2, 'sign_in', inputResponses: { password: { action: 'accept', content: { password: 'hunter2' } } })
+      expect(done['result']['content'][0]['text']).to eq('in')
+      events = drain_events(client)
+      expect(rounds(events)[0].dig('$mcp_input_requests', 'password', 'method')).to eq('elicitation/create')
+      expect(calls(events)[0]['$mcp_input_responses']).to eq('password' => { 'action' => 'accept' })
+      expect(events.to_s).not_to include('hunter2')
     end
 
     it 'records a round that carries only requestState with nothing asked' do
@@ -557,11 +580,29 @@ RSpec.describe 'PostHog::MCP input_required rounds' do
         expect(round_with(requests)['$mcp_input_requests']).to eq('https://[redacted]@a.test' => { 'method' => 'a' })
       end
 
-      it 'keeps an entry whose key names a credential' do
-        sent = round_with({ password: PostHogMcpInputRequiredSpec.ask('Go?') },
-                          input_responses: { token: { action: 'accept' } })
-        expect(sent.dig('$mcp_input_requests', 'password', 'params', 'message')).to eq('Go?')
-        expect(sent['$mcp_input_responses']).to eq('token' => { 'action' => 'accept' })
+      it 'keeps an entry whose key names a credential, and redacts inside it' do
+        answers = { password: { action: 'accept', content: { password: 'hunter2' } }, token: { action: 'decline' } }
+        requests = { password: PostHogMcpInputRequiredSpec.ask('Go?'),
+                     api_key: { method: 'custom', params: { api_key: 'hunter2' } } }
+        round = round_with(requests, input_responses: answers)
+        expect(round.dig('$mcp_input_requests', 'password', 'params', 'message')).to eq('Go?')
+        expect(round.dig('$mcp_input_requests', 'api_key'))
+          .to eq('method' => 'custom', 'params' => { 'api_key' => '[redacted]' })
+        call = choices_of(answers)
+        [round, call].each do |properties|
+          expect(properties['$mcp_input_responses'])
+            .to eq('password' => { 'action' => 'accept' }, 'token' => { 'action' => 'decline' })
+          expect(properties.to_s).not_to include('hunter2')
+        end
+      end
+
+      it 'redacts and cuts the keys inside a request' do
+        links = { 'https://b.test/?X-Amz-Signature=abc123' => 'b', 'https://svc:hunter2@a.test' => 'second',
+                  'https://aaa:hunter2@a.test' => 'first', 'k' * 300 => 'long' }
+        sent = round_with({ a: { method: 'roots/list', params: { links: [links] } } })
+        expect(sent.dig('$mcp_input_requests', 'a', 'params', 'links'))
+          .to eq([{ 'https://b.test/?X-Amz-Signature=[redacted]' => 'b', 'https://[redacted]@a.test' => 'first',
+                    "#{'k' * 253}..." => 'long' }])
       end
 
       it 'redacts only credentials in the rest of a request' do
@@ -595,6 +636,8 @@ RSpec.describe 'PostHog::MCP input_required rounds' do
         expect(sent['$mcp_input_request_methods'][0...3])
           .to eq(['custom://[redacted]@host', 'custom/[redacted]', 'tools/Get_Organization_Memberships'])
         expect(sent['$mcp_input_request_methods'][3]).to eq("#{'x' * 253}...")
+        expect(sent['$mcp_input_requests']['3']).to eq('method' => "#{'x' * 253}...")
+        expect(sent['$mcp_input_requests']['0']).to eq('method' => 'custom://[redacted]@host')
         expect(sent.to_s).not_to match(/user:p|phc_/)
       end
 

@@ -253,14 +253,15 @@ module PostHog
         event
       end
 
-      # The message pass runs first, on the text as the server wrote it. Its cut
-      # runs last, because the generic passes can lengthen a message cut mid-word.
+      # The message pass runs first, on the text as the server wrote it. The cuts
+      # run last, because the generic passes can lengthen a text cut mid-word.
       def sanitize_input_request(request)
         request = map_param(request, 'message') { |message| sanitize_message(message) }
         request = redact_urls(sanitize_limited_value(request, Truncation::MAX_DEPTH - 1))
         request = map_param(request, 'message') do |message|
           Truncation.truncate_text(message, Truncation::MAX_REQUEST_MESSAGE_LENGTH)
         end
+        request = request.merge('method' => Truncation.truncate_text(request['method'])) if request.key?('method')
         map_param(request, 'requestedSchema') { |schema| drop_defaults(schema) }
       end
 
@@ -298,8 +299,9 @@ module PostHog
         end
       end
 
+      # Sorted, so that of keys that become equal the one that sorts first is kept.
       def sanitize_entry_keys(entries)
-        Truncation.rename_keys(entries) { |key| sanitize_entry_key(key) }
+        Truncation.rename_keys(entries.sort_by(&:first)) { |key| sanitize_entry_key(key) }
       end
 
       # A name, so the entropy check stays out, as for a method.
@@ -339,7 +341,7 @@ module PostHog
         case value
         when String then redact_head(value) { |text| UrlCredentials.redact(text) }
         when Array then value.map { |item| redact_urls(item) }
-        when Hash then value.transform_values { |nested| redact_urls(nested) }
+        when Hash then sanitize_entry_keys(value.transform_values { |nested| redact_urls(nested) })
         else value
         end
       end
