@@ -71,6 +71,7 @@ module PostHog
       SERVER_NAME = '$mcp_server_name'
       SERVER_VERSION = '$mcp_server_version'
       SESSION_ID = '$session_id'
+      SESSION_SOURCE = '$mcp_session_source'
       SOURCE = '$mcp_source'
       TOOL_CATEGORY = '$mcp_tool_category'
       TOOL_DESCRIPTION = '$mcp_tool_description'
@@ -82,7 +83,6 @@ module PostHog
     # @api private
     module EventType
       CUSTOM = 'posthog:custom'
-      IDENTIFY = 'posthog:identify'
       MCP_INITIALIZE = 'mcp:initialize'
       MCP_INPUT_REQUIRED = 'mcp:input_required'
       MCP_MISSING_CAPABILITY = 'mcp:missing_capability'
@@ -96,7 +96,6 @@ module PostHog
 
       EVENT_NAME_BY_TYPE = {
         CUSTOM => Event::CUSTOM,
-        IDENTIFY => Event::IDENTIFY,
         MCP_INITIALIZE => Event::INITIALIZE,
         MCP_INPUT_REQUIRED => Event::INPUT_REQUIRED,
         MCP_MISSING_CAPABILITY => Event::MISSING_CAPABILITY,

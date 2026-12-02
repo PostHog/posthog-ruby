@@ -8,8 +8,6 @@ module PostHog
     # events flow through the same sanitize -> truncate -> `$exception` fan-out
     # pipeline as {PostHog::MCP.instrument}. Does not need the `mcp` gem.
     #
-    # @note Experimental.
-    #
     # @example
     #   posthog = PostHog::MCP::Client.new(api_key: 'phc_...', host: 'https://us.i.posthog.com')
     #   posthog.capture_tool_call('search_docs', duration_ms: 42, distinct_id: 'user_123')

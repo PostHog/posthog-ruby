@@ -14,6 +14,7 @@ require 'posthog/mcp/exceptions'
 require 'posthog/mcp/sanitization'
 require 'posthog/mcp/truncation'
 require 'posthog/mcp/conversation_id'
+require 'posthog/mcp/client_conversation'
 require 'posthog/mcp/input_required'
 require 'posthog/mcp/intent'
 require 'posthog/mcp/schema_mutation'
@@ -33,10 +34,7 @@ module PostHog
   # Wrap an `MCP::Server` so every tool call, handshake, listing, prompt,
   # resource read, and failure is captured to PostHog as a `$mcp_*` event.
   #
-  # @note Experimental and not officially supported: no support is provided for
-  #   this integration, and its API and the captured event schema may change in a
-  #   minor release. A warning is logged when this file is required.
-  #   Docs: https://posthog.com/docs/mcp-analytics
+  # Docs: https://posthog.com/docs/mcp-analytics
   #
   # @example
   #   require 'posthog/mcp'
@@ -48,11 +46,6 @@ module PostHog
   #   # With posthog-rails the client is resolved from PostHog.client:
   #   PostHog::MCP.instrument(server)
   module MCP
-    EXPERIMENTAL_NOTICE =
-      'PostHog::MCP is experimental and not officially supported: no support is provided for it, and its ' \
-      'API and the captured $mcp_* event schema may change in a minor release. Docs: ' \
-      'https://posthog.com/docs/mcp-analytics. Feedback welcome at https://github.com/PostHog/posthog-ruby/issues.'
-
     class << self
       # Instrument an `MCP::Server`.
       #
@@ -70,7 +63,6 @@ module PostHog
         opts = options.is_a?(Options) ? options : Options.new(**kwargs)
         # rubocop:enable Style/ArgumentsForwarding
         ensure_mcp_sdk!
-        experimental_notice!(opts)
 
         begin
           unless server.is_a?(::MCP::Server)
@@ -157,20 +149,6 @@ module PostHog
         defined?(::MCP::Server) ? true : false
       end
 
-      # @api private
-      def experimental_notice!(options = nil)
-        Log.debug(options, EXPERIMENTAL_NOTICE)
-        return if @experimental_notice_shown
-
-        @experimental_notice_shown = true
-        Kernel.warn("[posthog-ruby] #{EXPERIMENTAL_NOTICE}")
-      end
-
-      # @api private
-      def reset_for_tests!
-        @experimental_notice_shown = false
-      end
-
       private
 
       def ensure_mcp_sdk!
@@ -234,5 +212,3 @@ rescue LoadError
   # The `mcp` gem is a peer dependency of PostHog::MCP.instrument; PostHog::MCP::Client
   # (custom dispatchers) works without it. `instrument` raises a LoadError with a hint.
 end
-
-PostHog::MCP.experimental_notice!

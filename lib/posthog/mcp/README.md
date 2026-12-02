@@ -1,11 +1,5 @@
 # PostHog MCP analytics for Ruby
 
-> **Experimental and unsupported.** `PostHog::MCP` is not an officially supported PostHog SDK: no
-> support is provided for it, and its API, options, and the captured `$mcp_*` event schema may change
-> in a minor release. A one-line warning is logged when you require it. Bug reports and patches are
-> welcome at https://github.com/PostHog/posthog-ruby/issues, but don't build production reporting on
-> it yet.
-
 Product analytics for [Model Context Protocol](https://modelcontextprotocol.io) servers built on the
 official Ruby [`mcp`](https://rubygems.org/gems/mcp) gem. Wrap an `MCP::Server` so every tool call,
 agent intent, handshake, listing, prompt, resource read, and failure is captured to PostHog.
@@ -32,8 +26,9 @@ These are the few things that differ from what the docs describe for the other S
 * **Composed schemas are left alone.** A tool whose `input_schema` is `oneOf`/`allOf`/`anyOf` or a
   `$ref` has nothing injected into it and nothing stripped from its calls.
 * **stdio servers own `$stdout`.** The integration's own messages go only to the `logger:` you pass
-  (default: nowhere); the experimental notice and misconfiguration warnings go to stderr. Point the
-  core SDK's logger away from stdout too: `PostHog::Logging.logger = Logger.new($stderr)`.
+  (default: nowhere). Outside Rails, misconfiguration warnings and the core SDK's default logger go
+  to stderr. Under Rails, warnings and SDK errors go to `Rails.logger`, so keep it (and any custom
+  `PostHog::Logging.logger`) off stdout.
 
 ## Layout
 
@@ -42,6 +37,7 @@ These are the few things that differ from what the docs describe for the other S
 | `mcp.rb` (parent dir) | `PostHog::MCP.instrument` and the public helpers |
 | `server_extension.rb` | Prepended onto `MCP::Server` and the Streamable HTTP transport |
 | `instrumentation.rb` | Per-request dispatch: intent, identity, sessions, recording |
+| `session.rb`, `client_conversation.rb` | Session resolution and the clients whose `_meta` conversation ids it reads |
 | `client.rb` | `PostHog::MCP::Client` for custom dispatchers |
 | `rack_middleware.rb` | `Mcp-Session-Id` tokens for a custom Rack stack |
 | `sanitization.rb`, `truncation.rb` | Redaction and payload budgets |
