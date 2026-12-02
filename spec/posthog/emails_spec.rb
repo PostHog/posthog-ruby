@@ -243,6 +243,15 @@ module PostHog
         expect(sent_bodies.first['category']).to eq('newsletter')
       end
 
+      it 'sends a category key from another encoding as UTF-8' do
+        stub_request(:post, send_url).to_return(accept)
+
+        send_code(category: 'café'.encode('UTF-16LE'))
+        send_code(category: 'café'.b)
+
+        expect(sent_bodies.map { |body| body['category'] }).to eq(%w[café café])
+      end
+
       [
         [{ category: 'retired' }, 'category_not_found', 'category'],
         [{ category: 'newsletter', cc: 'team@example.com' }, 'marketing_copies_unsupported', 'cc']
@@ -831,6 +840,9 @@ module PostHog
         expect { send_code(reply_to: [1]) }.to raise_error(ArgumentError, /reply_to/)
         expect { send_code(category: :newsletter) }.to raise_error(ArgumentError, /category must be a string/)
         expect { send_code(category: BasicObject.new) }.to raise_error(ArgumentError, /category must be a string/)
+        expect { send_code(category: "news\xFF".dup.force_encoding('UTF-8')) }
+          .to raise_error(ArgumentError, 'category must be valid UTF-8.')
+        expect { send_code(category: "news\xFF".b) }.to raise_error(ArgumentError, 'category must be valid UTF-8.')
         expect { send_template(headers: {}) }.to raise_error(ArgumentError, /unknown keyword: :headers/)
         expect(a_request(:any, %r{/messaging/})).not_to have_been_made
       end

@@ -187,8 +187,9 @@ module PostHog
     # @param category [String] Code form: the key of one of the project's message categories, such as
     #   `newsletter`, for the email your code rendered. A marketing category skips recipients who opted out of it or
     #   of all marketing email, fills `{{ unsubscribe_url }}` with the recipient's preferences link, and adds
-    #   List-Unsubscribe headers. A marketing email can't have `cc` or `bcc` (`marketing_copies_unsupported`), and
-    #   PostHog refuses one with `attachments` (`workflow_can_wait`) after the files upload.
+    #   List-Unsubscribe headers. A marketing email can't have `cc` or `bcc` (`marketing_copies_unsupported`).
+    #   PostHog refuses one with `attachments` after the files upload: `workflow_can_wait` from a verified sending
+    #   domain, `sandbox_fields_unsupported` from the PostHog test sender.
     #   PostHog refuses a key that names no category with `category_not_found`, and a marketing email from the
     #   PostHog test sender, used while the project has no verified sending domain, with
     #   `sandbox_fields_unsupported`. Sent only when you set it, and needs a PostHog version that takes it.
@@ -381,8 +382,7 @@ module PostHog
       end
 
       code = fields.slice(:subject, :html, :text, :from).merge(template_key: template_key)
-      # A plain copy, so a String subclass's own to_json can't send a category other than the caller's key.
-      code[:category] = String.new(fields[:category]) if fields.key?(:category)
+      code[:category] = category_key(fields[:category]) if fields.key?(:category)
       code[:reply_to] = addresses(:reply_to, fields[:reply_to]) if fields.key?(:reply_to)
       %i[cc bcc].each do |name|
         list = fields.key?(name) ? addresses(name, fields[name]) : []
@@ -392,6 +392,16 @@ module PostHog
       code[:sensitive] = fields[:sensitive] if fields.key?(:sensitive)
       code[:tracking] = tracking(fields[:tracking]) if fields.key?(:tracking)
       code
+    end
+
+    def category_key(value)
+      key = String.new(value)
+      key = key.encoding == Encoding::BINARY ? key.force_encoding(Encoding::UTF_8) : key.encode(Encoding::UTF_8)
+      return key if key.valid_encoding?
+
+      raise ArgumentError, 'category must be valid UTF-8.'
+    rescue EncodingError
+      raise ArgumentError, 'category must be valid UTF-8.'
     end
 
     def tracking(value)
