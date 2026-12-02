@@ -97,7 +97,8 @@ module PostHog
     # Listed keys for one evaluation scope: person properties, or the properties of one group type.
     # Any other filter type, such as `person_metadata`, never resolves from a listing.
     class Scope
-      PERSON_FILTER_TYPES = [nil, '', 'person'].freeze
+      # Inside a dynamic cohort, a `flag` leaf with an operator other than flag_evaluates_to reads person properties.
+      PERSON_FILTER_TYPES = [nil, '', 'person', 'flag'].freeze
 
       # @return [Integer, String, nil] The group type index, or nil for the person scope.
       attr_reader :group_type_index

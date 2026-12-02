@@ -1559,13 +1559,15 @@ module PostHog
 
     # The unresolved reason that comes from the flag's definition alone, so it is known when
     # definitions load. Matches the reason local evaluation reports for the same cause.
-    def self.definition_unresolved_reason(flag, flags_by_key, cohorts, group_type_mapping)
+    # ignore_feature_enrollment is for a call whose known-absent enrollment key lets the release conditions decide.
+    def self.definition_unresolved_reason(flag, flags_by_key, cohorts, group_type_mapping,
+                                          ignore_feature_enrollment: false)
       return nil unless flag[:active]
       return UnresolvedFlagReason::EXPERIENCE_CONTINUITY if flag[:ensure_experience_continuity]
 
       flag_filters = flag[:filters] || {}
       # Enrollment decides the flag before its group aggregation and release conditions are read.
-      return nil if feature_enrollment?(flag)
+      return nil if !ignore_feature_enrollment && feature_enrollment?(flag)
 
       aggregation = flag_filters[:aggregation_group_type_index]
       if !aggregation.nil? && group_type_mapping[aggregation.to_s.to_sym].nil?
@@ -1723,8 +1725,9 @@ module PostHog
       # that excludes anyone can't be resolved without one.
       if holdout_excludes_anyone?(flag_filters[:holdout]) &&
          !FeatureFlagsPoller.usable_group_key?(groups[group_name_symbol])
+        reason = _definition_unresolved_reason(flag, snapshot) || UnresolvedFlagReason::MISSING_CONTEXT
         raise InconclusiveMatchError.new('Flag has a holdout bucketed on a group key that was not passed in',
-                                         reason: UnresolvedFlagReason::MISSING_CONTEXT)
+                                         reason: reason)
       end
 
       focused_group_properties = group_properties[group_name_symbol]
@@ -1862,9 +1865,10 @@ module PostHog
       person_properties.merge(distinct_id: context[:distinct_id])
     end
 
+    # Called once evaluation is past the enrollment check, so enrollment never hides a release condition's cause.
     def _definition_unresolved_reason(flag, snapshot)
       self.class.definition_unresolved_reason(flag, snapshot[:flags_by_key] || {}, snapshot[:cohorts],
-                                              snapshot[:group_type_mapping])
+                                              snapshot[:group_type_mapping], ignore_feature_enrollment: true)
     rescue StandardError
       # A malformed definition must not stop the fallback to the server.
       nil

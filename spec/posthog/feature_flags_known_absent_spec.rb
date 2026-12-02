@@ -406,6 +406,27 @@ module PostHog
         expect(snapshot.get_flag('no-plan-cohort')).to be(true)
       end
 
+      describe 'a flag leaf with an operator other than flag_evaluates_to' do
+        let(:cohorts) do
+          { '9' => { type: 'AND', values: [{ type: 'AND', values: [
+            { key: 'parent', type: 'flag', operator: 'exact', value: 'pro' }
+          ] }] } }
+        end
+
+        [{}, { 'parent' => 'pro' }].each do |person_properties|
+          it "reads the listing with person properties #{person_properties.inspect}" do
+            c = local_client(flag('leaf-cohort', { key: 'id', value: 9, type: 'cohort' }), cohorts: cohorts)
+
+            snapshot = c.evaluate_flags('user-1', flag_keys: ['leaf-cohort'], only_evaluate_locally: true,
+                                                  person_properties: person_properties,
+                                                  person_property_keys_known_absent: ['parent'])
+
+            expect(snapshot.get_flag('leaf-cohort')).to be(false)
+            expect(snapshot.unresolved_flags).to be_empty
+          end
+        end
+      end
+
       [false, true].each do |negation|
         it "check operator support before the known-absent table with negation #{negation}" do
           range_cohorts = {
@@ -741,6 +762,20 @@ module PostHog
 
         expect(unlisted.unresolved_flags).to eq('dependent' => UnresolvedFlagReason::UNRESOLVED_DEPENDENCY)
         expect(listed.get_flag('dependent')).to be(true)
+      end
+
+      it 'reports a definition cause of the release conditions when the enrollment key is listed' do
+        dependency = { key: 'needs-region', type: 'flag', value: true, operator: 'flag_evaluates_to',
+                       dependency_chain: ['needs-region'] }
+        beta = enrollment_flag(dependency).tap do |f|
+          f[:filters][:groups] << { properties: [person('plan', 'future_operator', 'x')], rollout_percentage: 100 }
+        end
+        c = local_client(beta, flag('needs-region', { key: 'id', value: 42, type: 'cohort' }))
+
+        snapshot = c.evaluate_flags('user-1', flag_keys: ['beta-feature'], only_evaluate_locally: true,
+                                              person_property_keys_known_absent: [enrollment_key])
+
+        expect(snapshot.unresolved_flags).to eq('beta-feature' => UnresolvedFlagReason::UNSUPPORTED_DEFINITION)
       end
     end
 

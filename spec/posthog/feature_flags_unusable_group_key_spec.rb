@@ -252,6 +252,31 @@ module PostHog
         end
       end
 
+      # A cause in the flag's own definition outranks the missing group key, like the load-time warning.
+      {
+        'an unknown operator' => { key: 'tier', operator: 'future_operator', value: 'x', type: 'group',
+                                   group_type_index: 0 },
+        'a missing cohort' => { key: 'id', value: 42, type: 'cohort' }
+      }.each do |description, property|
+        it "is unsupported_definition with #{description}" do
+          definition = holdout_org_flag(50).tap { |f| f[:filters][:groups] = [condition(property)] }
+          c = local_client(definition)
+
+          snapshot = c.evaluate_flags('user-1', groups: {}, only_evaluate_locally: true)
+
+          expect(snapshot.unresolved_flags).to eq('org-flag' => UnresolvedFlagReason::UNSUPPORTED_DEFINITION)
+        end
+      end
+
+      it 'stays missing_context with a dependency on a loaded flag' do
+        definition = holdout_org_flag(50).tap { |f| f[:filters][:groups] = [condition(flag_dependency('parent'))] }
+        c = local_client(definition, person_flag('parent', condition))
+
+        snapshot = c.evaluate_flags('user-1', flag_keys: ['org-flag'], groups: {}, only_evaluate_locally: true)
+
+        expect(snapshot.unresolved_flags).to eq('org-flag' => UnresolvedFlagReason::MISSING_CONTEXT)
+      end
+
       it 'buckets the holdout on a usable group key' do
         c = local_client(holdout_org_flag(100))
 
