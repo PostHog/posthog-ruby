@@ -2543,6 +2543,28 @@ module PostHog
         end
       end
 
+      it 'sends $release_id on a non-exception event that carries $app_namespace and $app_version' do
+        client.capture(distinct_id: 'user', event: 'Save',
+                       properties: { '$app_namespace' => 'com.example.app', '$app_version' => '1.2.3' })
+
+        expect(client.dequeue_last_message[:properties]['$release_id']).to eq(release_id)
+      end
+
+      [
+        ['a non-exception event', ->(c, props) { c.capture(distinct_id: 'user', event: 'Save', properties: props) }],
+        ['an exception', ->(c, props) { c.capture_exception(StandardError.new('boom'), 'user', props) }]
+      ].each do |description, call|
+        [{ '$release_id' => nil }, { '$release_id': nil }].each do |properties|
+          it "keeps an explicit nil #{properties.keys.first.inspect} on #{description}" do
+            call.call(client, properties)
+
+            sent = client.dequeue_last_message[:properties]
+            expect(sent.keys.select { |k| k.to_s == '$release_id' }).to eq(properties.keys)
+            expect(sent[properties.keys.first]).to be_nil
+          end
+        end
+      end
+
       it 'passes $release_id to before_send, which can remove it' do
         client = Client.new(
           api_key: API_KEY,
@@ -2576,6 +2598,168 @@ module PostHog
 
             expect(client.dequeue_last_message[:properties]).not_to have_key('$release_id')
           end
+        end
+      end
+    end
+
+    describe 'error_tracking release option' do
+      let(:release_id_env) { nil }
+      let(:release) { { name: 'my-app', version: 'abc123' } }
+      let(:client) { Client.new(api_key: API_KEY, test_mode: true, error_tracking: { release: release }) }
+
+      before do
+        allow(ENV).to receive(:fetch).and_call_original
+        allow(ENV).to receive(:fetch).with('POSTHOG_RELEASE_ID', nil).and_return(release_id_env)
+      end
+
+      def exception_properties(additional_properties = {})
+        client.capture_exception(StandardError.new('boom'), 'user', additional_properties)
+        client.dequeue_last_message[:properties]
+      end
+
+      def release_properties_of(properties)
+        properties.select { |key, _| %w[$release_id $app_namespace $app_version $app_build].include?(key.to_s) }
+      end
+
+      it 'sends the name and version as app properties on exceptions' do
+        expect(release_properties_of(exception_properties)).to eq(
+          '$app_namespace' => 'my-app', '$app_version' => 'abc123'
+        )
+      end
+
+      context 'with a build' do
+        let(:release) { { name: 'my-app', version: 'abc123', build: '42' } }
+
+        it 'sends it as $app_build' do
+          expect(exception_properties).to include('$app_build' => '42')
+        end
+      end
+
+      context 'with string keys and surrounding whitespace' do
+        let(:release) { { 'name' => ' my-app ', 'version' => "abc123\n", 'build' => ' 42 ' } }
+        let(:client) { Client.new(api_key: API_KEY, test_mode: true, error_tracking: { 'release' => release }) }
+
+        it 'reads the keys and trims the values' do
+          expect(release_properties_of(exception_properties)).to eq(
+            '$app_namespace' => 'my-app', '$app_version' => 'abc123', '$app_build' => '42'
+          )
+        end
+      end
+
+      context 'with a blank build' do
+        let(:release) { { name: 'my-app', version: 'abc123', build: '  ' } }
+
+        it 'omits $app_build' do
+          expect(exception_properties).not_to have_key('$app_build')
+        end
+      end
+
+      context 'with a release id' do
+        let(:release) { { id: ' release-id ' } }
+
+        it 'sends the trimmed id as $release_id on exceptions' do
+          expect(release_properties_of(exception_properties)).to eq('$release_id' => 'release-id')
+        end
+      end
+
+      it 'sends the release on an exception sent through capture' do
+        client.capture(distinct_id: 'user', event: '$exception', properties: { '$exception_list' => [] })
+
+        expect(client.dequeue_last_message[:properties]).to include('$app_namespace' => 'my-app')
+      end
+
+      it 'does not send the release on other events' do
+        client.capture(distinct_id: 'user', event: 'Event')
+
+        expect(release_properties_of(client.dequeue_last_message[:properties])).to be_empty
+      end
+
+      context 'when POSTHOG_RELEASE_ID is set' do
+        let(:release_id_env) { 'env-release-id' }
+
+        it 'sends the option instead of the env id on exceptions' do
+          expect(release_properties_of(exception_properties)).to eq(
+            '$app_namespace' => 'my-app', '$app_version' => 'abc123'
+          )
+        end
+
+        it 'still sends the env id on other events' do
+          client.capture(distinct_id: 'user', event: 'Event')
+
+          expect(release_properties_of(client.dequeue_last_message[:properties])).to eq(
+            '$release_id' => 'env-release-id'
+          )
+        end
+      end
+
+      [
+        ['$release_id', { '$release_id' => 'explicit' }],
+        ['$app_namespace and $app_version', { '$app_namespace' => 'other-app', '$app_version' => '2.0' }],
+        ['$app_namespace and $app_build as symbol keys', { '$app_namespace': 'other-app', '$app_build': '7' }]
+      ].each do |description, properties|
+        it "keeps a release the exception sets with #{description}" do
+          expect(release_properties_of(exception_properties(properties))).to eq(properties)
+        end
+      end
+
+      it 'replaces an incomplete release the exception sets with only $app_namespace' do
+        expect(release_properties_of(exception_properties('$app_namespace' => 'other-app'))).to eq(
+          '$app_namespace' => 'my-app', '$app_version' => 'abc123'
+        )
+      end
+
+      it 'replaces an incomplete symbol-keyed release without adding a string twin' do
+        expect(release_properties_of(exception_properties('$app_namespace': 'other-app'))).to eq(
+          '$app_namespace' => 'my-app', '$app_version' => 'abc123'
+        )
+      end
+      it 'keeps a release the request context sets' do
+        context_class.with_context(properties: { '$release_id' => 'context-release-id' }) do
+          client.capture_exception(StandardError.new('boom'), 'user')
+        end
+
+        expect(release_properties_of(client.dequeue_last_message[:properties])).to eq(
+          '$release_id' => 'context-release-id'
+        )
+      end
+
+      [
+        { id: 'release-id', name: 'my-app', version: 'abc123' },
+        { id: 'release-id', build: '42' },
+        { id: '  ' },
+        { name: 'my-app' },
+        { version: 'abc123' },
+        { name: 'my-app', version: '  ' },
+        { name: :my_app, version: 'abc123' },
+        { name: 'my-app', version: 'abc123', build: 42 },
+        'my-app@abc123'
+      ].each do |invalid_release|
+        context "with #{invalid_release.inspect}" do
+          let(:release) { invalid_release }
+          let(:release_id_env) { 'env-release-id' }
+
+          it 'ignores it with a warning and sends the env id' do
+            expect(release_properties_of(exception_properties)).to eq('$release_id' => 'env-release-id')
+            expect(logger).to have_received(:warn).with(/Ignoring the error_tracking option/)
+          end
+        end
+      end
+
+      it 'ignores an error_tracking option that is not a hash with a warning' do
+        client = Client.new(api_key: API_KEY, test_mode: true, error_tracking: 'my-app@abc123')
+        client.capture_exception(StandardError.new('boom'), 'user')
+
+        expect(release_properties_of(client.dequeue_last_message[:properties])).to be_empty
+        expect(logger).to have_received(:warn).with(/Ignoring the error_tracking option/)
+      end
+
+      [nil, {}, { release: nil }].each do |error_tracking|
+        it "sends no release and no warning for error_tracking: #{error_tracking.inspect}" do
+          client = Client.new(api_key: API_KEY, test_mode: true, error_tracking: error_tracking)
+          client.capture_exception(StandardError.new('boom'), 'user')
+
+          expect(release_properties_of(client.dequeue_last_message[:properties])).to be_empty
+          expect(logger).not_to have_received(:warn).with(/error_tracking/)
         end
       end
     end
