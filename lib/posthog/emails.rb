@@ -193,7 +193,7 @@ module PostHog
     #   email, keeps PostHog's value. The client checks only that it is a Hash and sends it as given: PostHog refuses
     #   other names and values with {EmailError#code} `invalid_header`. An empty Hash sends nothing. A template send
     #   can't take it, and PostHog refuses it from the PostHog test sender with `sandbox_fields_unsupported`, and with
-    #   `field_not_accepted` where PostHog doesn't take it yet. Added in posthog-ruby 3.40.0.
+    #   `field_not_accepted` where PostHog doesn't take it yet. Added in posthog-ruby 3.42.0.
     # @param tags [Hash{String => String}] Code form: names and values PostHog adds to the email's events, such as
     #   +{ 'plan' => 'pro' }+. They come back as `$email_tags` on the `$workflows_email_sent`, delivered, opened,
     #   clicked and bounced events, so you can break those down by a property such as `$email_tags.plan`. At most 10.
@@ -201,7 +201,7 @@ module PostHog
     #   same characters. The client checks only that it is a Hash and sends it as given: PostHog refuses other names
     #   and values with {EmailError#code} `invalid_tag`. An empty Hash sends nothing. A template send can't take it,
     #   and PostHog refuses it from the PostHog test sender with `sandbox_fields_unsupported`, and with
-    #   `field_not_accepted` where PostHog doesn't take it yet. Added in posthog-ruby 3.40.0.
+    #   `field_not_accepted` where PostHog doesn't take it yet. Added in posthog-ruby 3.42.0.
     # @param distinct_id [String] The recipient's distinct ID in your product. The email's events go to this
     #   person. Without it, they go to a person whose distinct ID is the email address.
     # @param idempotency_key [String] 1 to 255 visible ASCII characters. A send with a key PostHog has already
