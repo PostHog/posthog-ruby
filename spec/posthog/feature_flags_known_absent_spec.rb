@@ -550,7 +550,7 @@ module PostHog
                                                   group_type_index: 1 }),
                          group_type_mapping: group_type_mapping)
 
-        snapshot = c.evaluate_flags('user-1', flag_keys: ['org-flag'], groups: { organization: 'acme' },
+        snapshot = c.evaluate_flags('user-1', flag_keys: ['org-flag'], groups: { organization: 'acme', project: 'web' },
                                               only_evaluate_locally: true,
                                               group_property_keys_known_absent: { organization: ['tier'] })
 
@@ -693,7 +693,8 @@ module PostHog
                                                 group_type_index: 1 })
         c = local_client(other_type, group_type_mapping: group_type_mapping)
 
-        snapshot = c.evaluate_flags('user-1', flag_keys: ['other-type'], groups: { organization: 'acme' },
+        snapshot = c.evaluate_flags('user-1', flag_keys: ['other-type'],
+                                              groups: { organization: 'acme', project: 'web' },
                                               group_property_keys_known_absent: { organization: ['tier'] },
                                               only_evaluate_locally: true)
 

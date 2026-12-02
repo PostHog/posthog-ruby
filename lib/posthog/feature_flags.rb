@@ -1575,8 +1575,10 @@ module PostHog
       end
 
       unsupported = (flag_filters[:groups] || []).any? do |condition|
+        person_condition = condition.fetch(:aggregation_group_type_index, aggregation).nil?
         (condition[:properties] || []).any? do |property|
-          unsupported_property?(property, flags_by_key, cohorts, Set.new)
+          (person_condition && index_less_group_filter?(property)) ||
+            unsupported_property?(property, flags_by_key, cohorts, Set.new)
         end
       end
       unsupported ? UnresolvedFlagReason::UNSUPPORTED_DEFINITION : nil
@@ -1606,6 +1608,11 @@ module PostHog
       return nil if missing_dependency.nil?
 
       "Cannot evaluate flag dependency '#{missing_dependency}' - flag not found in local flags"
+    end
+
+    # In a person condition an index-less group filter has no group type to read.
+    def self.index_less_group_filter?(property)
+      property[:type] == 'group' && property[:group_type_index].nil?
     end
 
     def self.unsupported_property?(property, flags_by_key, cohorts, visited_cohort_ids)
@@ -1659,6 +1666,7 @@ module PostHog
     end
 
     private_class_method :extract_value, :cohort_flag_dependency?, :unparsable_cohort_flag_leaf?,
+                         :index_less_group_filter?,
                          :assert_cohort_flag_leaves_parse,
                          :find_cohort_property, :nested_property_group?,
                          :property_group_items_match?, :assert_property_filter_type_supported,
@@ -1819,7 +1827,8 @@ module PostHog
         case condition_match_outcome(flag, effective_bucketing, condition, effective_properties, evaluation_cache,
                                      cohort_properties, snapshot: snapshot, context: context,
                                                         known_absent_scope: effective_known_absent_scope,
-                                                        dependency_evaluation: dependency_evaluation)
+                                                        dependency_evaluation: dependency_evaluation,
+                                                        condition_aggregation: condition_aggregation)
         when :match
           variant_override = condition[:variant]
           flag_multivariate = flag_filters[:multivariate] || {}
@@ -1889,7 +1898,7 @@ module PostHog
     # early_exit behavior (mirrors the server-side Rust evaluation engine).
     def condition_match_outcome(flag, distinct_id, condition, properties, evaluation_cache, cohort_properties = {},
                                 snapshot: _evaluation_snapshot, known_absent_scope: nil, context: nil,
-                                dependency_evaluation: nil)
+                                dependency_evaluation: nil, condition_aggregation: nil)
       rollout_percentage = condition[:rollout_percentage]
 
       unless (condition[:properties] || []).empty?
@@ -1904,9 +1913,12 @@ module PostHog
                                        snapshot: snapshot, context: context,
                                        dependency_evaluation: dependency_evaluation)
             else
-              FeatureFlagsPoller.match_property(prop, properties, cohort_properties,
-                                                property_matching_version: snapshot[:property_matching_version],
-                                                known_absent_scope: known_absent_scope)
+              filter_properties, filter_scope = filter_property_source(prop, properties, known_absent_scope,
+                                                                       condition_aggregation, context, snapshot)
+              !filter_properties.nil? &&
+                FeatureFlagsPoller.match_property(prop, filter_properties, cohort_properties,
+                                                  property_matching_version: snapshot[:property_matching_version],
+                                                  known_absent_scope: filter_scope)
             end
           return :no_match unless matches
         rescue RequiresServerEvaluation => e
@@ -1943,6 +1955,69 @@ module PostHog
       end
 
       :match
+    end
+
+    # Like the flags service, a filter reads the properties of its own type, not those of the condition's
+    # aggregation: a person filter reads the person, and a group filter reads the group type it names.
+    # Returns the properties and known-absent scope for the filter, or nil properties for a definitive no-match.
+    def filter_property_source(property, properties, known_absent_scope, condition_aggregation, context, snapshot)
+      return [properties, known_absent_scope] if context.nil?
+
+      type = property[:type]
+      known_absent = context[:known_absent]
+      # Like posthog-rs, a filter without a type keeps reading the condition's properties, as older definitions expect.
+      if type == 'person'
+        return [properties, known_absent_scope] if condition_aggregation.nil?
+
+        return [person_properties_with_distinct_id(context), known_absent&.person_scope]
+      end
+      return [properties, known_absent_scope] unless type == 'group'
+
+      filter_index = property[:group_type_index]
+      if filter_index.nil?
+        return [properties, known_absent_scope] unless condition_aggregation.nil?
+
+        raise InconclusiveMatchError.new(
+          "Can't evaluate group filter '#{property[:key]}' without a group type index in a person condition",
+          reason: UnresolvedFlagReason::UNSUPPORTED_DEFINITION
+        )
+      end
+      return [properties, known_absent_scope] if filter_index.to_s == condition_aggregation.to_s
+
+      other_group_type_source(property, filter_index, context, snapshot)
+    end
+
+    def other_group_type_source(property, filter_index, context, snapshot)
+      key = property[:key].to_s
+      group_name = snapshot[:group_type_mapping][filter_index.to_s.to_sym]
+      if group_name.nil?
+        # The filter has no group type to read. Without group context the flags service reads every key absent.
+        return [nil, nil] if group_context?(context)
+
+        return [{}, KnownAbsentPropertyKeys::Scope.new(Set[key], filter_index)]
+      end
+
+      group_properties = context[:group_properties][group_name.to_sym] || {}
+      listed = context[:known_absent]&.group_keys(group_name) || Set.new
+      if FeatureFlagsPoller.usable_group_key?(context[:groups][group_name.to_sym])
+        return [group_properties, KnownAbsentPropertyKeys::Scope.new(listed, filter_index)]
+      end
+
+      # Without a key for that group type, the supplied properties are all the flags service has.
+      supplied = group_properties.key?(key.to_sym) || group_properties.key?(key)
+      listed |= [key] unless supplied
+      [group_properties, KnownAbsentPropertyKeys::Scope.new(listed, filter_index)]
+    end
+
+    # The flags service adds a supplied group key as `$group_key`, so an unusable injected key isn't context.
+    def group_context?(context)
+      return true if context[:groups].values.any? { |group_key| FeatureFlagsPoller.usable_group_key?(group_key) }
+
+      context[:group_properties].values.any? do |group_properties|
+        group_properties.any? do |name, value|
+          name.to_s != '$group_key' || FeatureFlagsPoller.usable_group_key?(value)
+        end
+      end
     end
 
     # This function takes a distinct_id and a feature flag key and returns a float between 0 and 1.
