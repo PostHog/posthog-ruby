@@ -277,6 +277,22 @@ module PostHog
         expect(snapshot.unresolved_flags).to eq('org-flag' => UnresolvedFlagReason::MISSING_CONTEXT)
       end
 
+      # A non-finite number isn't valid JSON, so the fallback request leaves the key out rather than failing.
+      [Float::NAN, Float::INFINITY].each do |group_key|
+        it "falls back to the server without the #{group_key} group key" do
+          c = local_client(holdout_org_flag(50))
+
+          snapshot = c.evaluate_flags('user-1', flag_keys: ['org-flag'], groups: { organization: group_key },
+                                                group_properties: { organization: { plan: 'pro' } })
+
+          expect(snapshot.get_flag('org-flag')).to be(true)
+          expect(WebMock).to(have_requested(:post, flags_endpoint).with do |request|
+            body = JSON.parse(request.body)
+            body['groups'] == {} && body['group_properties'] == { 'organization' => { 'plan' => 'pro' } }
+          end)
+        end
+      end
+
       it 'buckets the holdout on a usable group key' do
         c = local_client(holdout_org_flag(100))
 
