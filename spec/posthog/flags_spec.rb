@@ -2375,15 +2375,48 @@ module PostHog
       end
     end
 
-    it 'reports missing group properties as missing_context' do
-      checkout = flag('checkout', [])
-      checkout[:filters][:groups][0][:aggregation_group_type_index] = 0
-      poller._apply_flag_definitions(flags: [checkout], group_type_mapping: { '0' => 'company' })
-      snapshot = poller._evaluation_snapshot
+    describe 'a mixed-targeting group condition with a group key and no group properties' do
+      def group_filter(key, operator, value = nil)
+        filter = { key: key, operator: operator, type: 'group', group_type_index: 0 }
+        filter[:value] = value unless value.nil?
+        filter
+      end
 
-      expect_unresolved(InconclusiveMatchError, UnresolvedFlagReason::MISSING_CONTEXT) do
-        poller.match_feature_flag_properties(snapshot[:flags_by_key]['checkout'], 'user-123', {}, {}, {},
-                                             groups: { company: 'acme' }, group_properties: {})
+      def evaluate_mixed(properties, known_absent: nil)
+        checkout = flag('checkout', properties)
+        checkout[:filters][:groups][0][:aggregation_group_type_index] = 0
+        poller._apply_flag_definitions(flags: [checkout], group_type_mapping: { '0' => 'company' })
+        snapshot = poller._evaluation_snapshot
+        poller._compute_flag_locally(snapshot[:flags_by_key]['checkout'], 'user-123', { company: 'acme' }, {}, {},
+                                     snapshot: snapshot, known_absent: known_absent)
+      end
+
+      it 'resolves a rollout-only condition by the group key' do
+        expect(evaluate_mixed([])).to be(true)
+      end
+
+      it 'resolves a $group_key filter against the group key' do
+        expect(evaluate_mixed([group_filter('$group_key', 'exact', 'acme')])).to be(true)
+        expect(evaluate_mixed([group_filter('$group_key', 'exact', 'other')])).to be(false)
+      end
+
+      it 'reports a group filter on an unsupplied, unlisted key as missing_context' do
+        expect_unresolved(InconclusiveMatchError, UnresolvedFlagReason::MISSING_CONTEXT) do
+          evaluate_mixed([group_filter('tier', 'exact', 'pro')])
+        end
+      end
+
+      it 'resolves a group filter on a listed known-absent key' do
+        known_absent = KnownAbsentPropertyKeys.build(nil, { company: ['tier'] })
+
+        expect(evaluate_mixed([group_filter('tier', 'is_not_set')], known_absent: known_absent)).to be(true)
+        expect(evaluate_mixed([group_filter('tier', 'exact', 'pro')], known_absent: known_absent)).to be(false)
+      end
+
+      it 'reports an unsupported operator as unsupported_definition' do
+        expect_unresolved(InconclusiveMatchError, UnresolvedFlagReason::UNSUPPORTED_DEFINITION) do
+          evaluate_mixed([group_filter('tier', 'bogus', 'pro')])
+        end
       end
     end
 
