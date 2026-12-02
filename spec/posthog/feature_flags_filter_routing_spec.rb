@@ -179,5 +179,16 @@ module PostHog
         end
       end
     end
+
+    it 'sends group properties without a group key to /flags' do
+      local_client.evaluate_flags(
+        'user-1', groups: { organization: 'acme' }, group_properties: { project: { tier: 'pro' } }
+      )
+
+      expect(WebMock).to(have_requested(:post, flags_endpoint).with do |request|
+        JSON.parse(request.body)['group_properties'] ==
+          { 'organization' => { '$group_key' => 'acme' }, 'project' => { 'tier' => 'pro' } }
+      end)
+    end
   end
 end
