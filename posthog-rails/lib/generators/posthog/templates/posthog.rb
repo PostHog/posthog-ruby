@@ -180,6 +180,10 @@ PostHog.init do |config|
   #   event
   # }
 
+  # Link exceptions to a release created with `posthog-cli release resolve`, by the
+  # name and version it was created with, or by its id: { release: { id: release_id } }
+  # config.error_tracking = { release: { name: 'my-app', version: ENV['GIT_SHA'] } }
+
   # ============================================================================
   # ENVIRONMENT-SPECIFIC CONFIGURATION
   # ============================================================================

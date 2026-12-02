@@ -2543,6 +2543,28 @@ module PostHog
         end
       end
 
+      it 'sends $release_id on a non-exception event that carries $app_namespace and $app_version' do
+        client.capture(distinct_id: 'user', event: 'Save',
+                       properties: { '$app_namespace' => 'com.example.app', '$app_version' => '1.2.3' })
+
+        expect(client.dequeue_last_message[:properties]['$release_id']).to eq(release_id)
+      end
+
+      [
+        ['a non-exception event', ->(c, props) { c.capture(distinct_id: 'user', event: 'Save', properties: props) }],
+        ['an exception', ->(c, props) { c.capture_exception(StandardError.new('boom'), 'user', props) }]
+      ].each do |description, call|
+        [{ '$release_id' => nil }, { '$release_id': nil }].each do |properties|
+          it "keeps an explicit nil #{properties.keys.first.inspect} on #{description}" do
+            call.call(client, properties)
+
+            sent = client.dequeue_last_message[:properties]
+            expect(sent.keys.select { |k| k.to_s == '$release_id' }).to eq(properties.keys)
+            expect(sent[properties.keys.first]).to be_nil
+          end
+        end
+      end
+
       it 'passes $release_id to before_send, which can remove it' do
         client = Client.new(
           api_key: API_KEY,
@@ -2686,6 +2708,11 @@ module PostHog
         )
       end
 
+      it 'replaces an incomplete symbol-keyed release without adding a string twin' do
+        expect(release_properties_of(exception_properties('$app_namespace': 'other-app'))).to eq(
+          '$app_namespace' => 'my-app', '$app_version' => 'abc123'
+        )
+      end
       it 'keeps a release the request context sets' do
         context_class.with_context(properties: { '$release_id' => 'context-release-id' }) do
           client.capture_exception(StandardError.new('boom'), 'user')

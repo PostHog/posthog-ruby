@@ -1346,27 +1346,29 @@ module PostHog
       end
     end
 
-    # A release that the caller or the request context already set wins. Then an exception gets the
-    # `error_tracking` release, and an event that still has no release gets the POSTHOG_RELEASE_ID
-    # release. An exception with an `error_tracking` name and version does not also get the env id,
-    # because Cymbal reads `$release_id` before the app properties.
+    # A `$release_id` key that the caller or the request context set wins on every event, even with a nil
+    # value. An exception also keeps app properties that name a release. Otherwise an exception gets the
+    # `error_tracking` release, and any event gets the POSTHOG_RELEASE_ID release. An exception with an
+    # `error_tracking` name and version does not also get the env id, because Cymbal reads `$release_id`
+    # before the app properties.
     def add_release(action)
       properties = action[:properties]
       return action unless properties.is_a?(Hash)
-      return action if release_set?(properties)
 
-      release = @error_tracking_release_properties if action[:event] == '$exception'
-      release ||= @env_release_properties
+      exception = action[:event] == '$exception'
+      release = (@error_tracking_release_properties if exception) || @env_release_properties
       return action if release.nil?
+      return action if property_key?(properties, '$release_id')
+      return action if exception && app_release_set?(properties)
 
-      action.merge(properties: properties.merge(release))
+      # Replaces a symbol key with the string key, because json 3 refuses to serialize both.
+      action.merge(properties: Internal::Context.merge_properties(properties, release))
     end
 
-    # Cymbal finds the release from `$release_id`, or from `$app_namespace` with `$app_version` or `$app_build`.
-    def release_set?(properties)
-      property_set?(properties, '$release_id') ||
-        (property_set?(properties, '$app_namespace') &&
-          (property_set?(properties, '$app_version') || property_set?(properties, '$app_build')))
+    # Without `$release_id`, Cymbal finds the release from `$app_namespace` with `$app_version` or `$app_build`.
+    def app_release_set?(properties)
+      property_set?(properties, '$app_namespace') &&
+        (property_set?(properties, '$app_version') || property_set?(properties, '$app_build'))
     end
 
     def property_set?(properties, key)
