@@ -8,9 +8,11 @@ require 'posthog/logging'
 require 'posthog/defaults'
 require 'posthog/backoff_policy'
 require 'posthog/feature_flag'
+require 'posthog/feature_flag_result'
 require 'posthog/flag_definition_cache'
 require 'posthog/unresolved_flag_reason'
 require 'posthog/flag_evaluation_errors'
+require 'posthog/known_absent_property_keys'
 require 'digest'
 
 module PostHog
@@ -43,6 +45,10 @@ module PostHog
     NUMERIC_OPERATORS = %w[gt gte lt lte].freeze
     DATE_OPERATORS = %w[is_date_before is_date_after].freeze
     SEMVER_COMPARISON_OPERATORS = %w[semver_eq semver_neq semver_gt semver_gte semver_lt semver_lte].freeze
+    # Every property-filter operator this SDK evaluates locally.
+    LOCAL_OPERATORS = (%w[exact is_not is_set is_not_set icontains not_icontains starts_with not_starts_with
+                          ends_with not_ends_with semver_tilde semver_caret semver_wildcard] +
+                       REGEX_OPERATORS + NUMERIC_OPERATORS + DATE_OPERATORS + SEMVER_COMPARISON_OPERATORS).freeze
 
     # @param polling_interval [Integer, nil] Seconds between local feature flag definition polls.
     #   Defaults to {Defaults::FeatureFlags::POLLING_INTERVAL_SECONDS}.
@@ -154,7 +160,8 @@ module PostHog
       person_properties = {},
       group_properties = {},
       only_evaluate_locally = false,
-      raise_on_error = false
+      raise_on_error = false,
+      known_absent: nil
     )
       groups, person_properties, group_properties = normalize_flag_evaluation_inputs(
         groups, person_properties, group_properties
@@ -166,7 +173,8 @@ module PostHog
         person_properties,
         group_properties,
         only_evaluate_locally,
-        raise_on_error
+        raise_on_error,
+        known_absent: known_absent
       )
 
       if flags_data.key?(:featureFlags)
@@ -182,13 +190,15 @@ module PostHog
       groups = {},
       person_properties = {},
       group_properties = {},
-      _only_evaluate_locally = false
+      _only_evaluate_locally = false,
+      known_absent: nil, device_id: nil
     )
       flags_data = get_all_flags_and_payloads(
         distinct_id,
         groups,
         person_properties,
-        group_properties
+        group_properties,
+        known_absent: known_absent, device_id: device_id
       )
 
       if flags_data.key?(:featureFlagPayloads)
@@ -200,14 +210,18 @@ module PostHog
     end
 
     def get_flags(distinct_id, groups = {}, person_properties = {}, group_properties = {}, flag_keys = nil,
-                  disable_geoip = nil)
+                  disable_geoip = nil, known_absent: nil, device_id: nil)
       flag_keys = flag_keys.map(&:to_s) if flag_keys.is_a?(Array)
+      groups, group_properties = without_non_finite_group_keys(groups, group_properties)
       request_data = {
         distinct_id: distinct_id,
         groups: groups,
         person_properties: person_properties,
         group_properties: group_properties
       }
+      request_data.merge!(known_absent.request_fields) if known_absent
+      device_id = FeatureFlagsPoller.usable_device_id(device_id)
+      request_data[:device_id] = device_id unless device_id.nil?
       request_data[:flag_keys_to_evaluate] = flag_keys if flag_keys && !flag_keys.empty?
       # The flags endpoint treats an omitted/null value as false; serialize that same default explicitly.
       request_data[:geoip_disable] = disable_geoip.nil? ? false : disable_geoip
@@ -248,7 +262,8 @@ module PostHog
       person_properties = {},
       group_properties = {},
       only_evaluate_locally = false,
-      snapshot: nil
+      snapshot: nil,
+      known_absent: nil, device_id: nil
     )
       key = key.to_s
 
@@ -263,7 +278,7 @@ module PostHog
       unless feature_flag.nil?
         begin
           response = _compute_flag_locally(feature_flag, distinct_id, groups, person_properties, group_properties,
-                                           snapshot: snapshot)
+                                           snapshot: snapshot, known_absent: known_absent, device_id: device_id)
           payload = _compute_flag_payload_locally(key, response, snapshot: snapshot) unless response.nil?
           logger.debug "Successfully computed flag locally: #{key} -> #{response}"
         rescue RequiresServerEvaluation, InconclusiveMatchError => e
@@ -293,7 +308,8 @@ module PostHog
         begin
           errors = []
           flags_data = get_all_flags_and_payloads(distinct_id, groups, person_properties, group_properties,
-                                                  only_evaluate_locally, true)
+                                                  only_evaluate_locally, true, known_absent: known_absent,
+                                                                               device_id: device_id)
           if flags_data.key?(:featureFlags)
             flags = stringify_keys(flags_data[:featureFlags] || {})
             payloads = stringify_keys(flags_data[:featureFlagPayloads] || {})
@@ -347,7 +363,8 @@ module PostHog
       groups = {},
       person_properties = {},
       group_properties = {},
-      only_evaluate_locally = false
+      only_evaluate_locally = false,
+      known_absent: nil, device_id: nil
     )
       if @quota_limited.true?
         logger.debug 'Not fetching flags from server - quota limited'
@@ -360,7 +377,8 @@ module PostHog
         groups,
         person_properties,
         group_properties,
-        only_evaluate_locally
+        only_evaluate_locally,
+        known_absent: known_absent, device_id: device_id
       )
 
       response[:featureFlags]
@@ -372,7 +390,8 @@ module PostHog
       person_properties = {},
       group_properties = {},
       only_evaluate_locally = false,
-      raise_on_error = false
+      raise_on_error = false,
+      known_absent: nil, device_id: nil
     )
       load_feature_flags
       snapshot = _evaluation_snapshot
@@ -385,7 +404,7 @@ module PostHog
 
       snapshot[:flags].each do |flag|
         match_value = _compute_flag_locally(flag, distinct_id, groups, person_properties, group_properties,
-                                            snapshot: snapshot)
+                                            snapshot: snapshot, known_absent: known_absent, device_id: device_id)
         flags[flag[:key]] = match_value
         match_payload = _compute_flag_payload_locally(flag[:key], match_value, snapshot: snapshot)
         payloads[flag[:key]] = match_payload if match_payload
@@ -404,7 +423,8 @@ module PostHog
 
       if fallback_to_server && !only_evaluate_locally
         begin
-          flags_and_payloads = get_flags(distinct_id, groups, person_properties, group_properties)
+          flags_and_payloads = get_flags(distinct_id, groups, person_properties, group_properties,
+                                         known_absent: known_absent, device_id: device_id)
           flag_details = flags_and_payloads[:flags]
           errors_while_computing = flags_and_payloads[:errorsWhileComputingFlags] || false
           quota_limited = flags_and_payloads[:quotaLimited]
@@ -467,7 +487,8 @@ module PostHog
       groups = {},
       person_properties = {},
       group_properties = {},
-      only_evaluate_locally = false
+      only_evaluate_locally = false,
+      known_absent: nil, device_id: nil
     )
       key = key.to_s
       load_feature_flags
@@ -481,16 +502,21 @@ module PostHog
           person_properties,
           group_properties,
           true,
-          snapshot: snapshot
+          snapshot: snapshot,
+          known_absent: known_absent, device_id: device_id
         )[0]
       end
       response = nil
       response = _compute_flag_payload_locally(key, match_value, snapshot: snapshot) unless match_value.nil?
       if response.nil? && !only_evaluate_locally
-        flags_payloads = get_feature_payloads(distinct_id, groups, person_properties, group_properties)
+        flags_payloads = get_feature_payloads(distinct_id, groups, person_properties, group_properties,
+                                              known_absent: known_absent, device_id: device_id)
         response = flags_payloads[key.downcase] || nil
       end
-      response
+      # This getter hands back the payload in its stored, serialized form, so
+      # validate it rather than decoding it: a payload that isn't valid JSON
+      # reads as no payload here too.
+      FeatureFlagResult.validate_serialized_payload(response)
     end
 
     def shutdown_poller
@@ -505,6 +531,33 @@ module PostHog
     end
 
     # Class methods
+
+    # A usable group key is a non-empty string or a finite number, as it is sent to the server as JSON. A
+    # Symbol is sent as its string. Any other key counts as no key, matching the server: conditions
+    # aggregated on that group type are skipped.
+    def self.usable_group_key?(group_key)
+      case group_key
+      when String, Symbol
+        !group_key.empty?
+      when Numeric
+        group_key.finite?
+      else
+        false
+      end
+    end
+
+    # A device id is usable only as a non-empty string; anything else counts as missing.
+    def self.usable_device_id(device_id)
+      device_id.is_a?(String) && !device_id.empty? ? device_id : nil
+    end
+
+    # Only the exact value "device_id" buckets person conditions on the device id.
+    def self.device_bucketed?(flag, flag_filters = flag[:filters] || {})
+      identifier = flag[:bucketing_identifier]
+      # A malformed flag fails when it is evaluated, not while the definitions load.
+      identifier ||= flag_filters[:bucketing_identifier] if flag_filters.is_a?(Hash)
+      identifier == 'device_id'
+    end
 
     def self.pick_unresolved_reason(current, reason)
       return reason if current.nil?
@@ -765,16 +818,31 @@ module PostHog
 
     private_class_method :boolean_like?, :legacy_truthy?, :sorted_composite, :property_string, :exact_property_match?
 
-    def self.match_property(property, property_values, cohort_properties = {}, property_matching_version: 1)
+    # @param known_absent_scope [PostHog::KnownAbsentPropertyKeys::Scope, nil] Keys of property_values known
+    #   to be absent. A filter the scope covers resolves definitively by operator, even when property_values
+    #   has a value for it.
+    def self.match_property(property, property_values, cohort_properties = {}, property_matching_version: 1,
+                            known_absent_scope: nil)
       # only looks for matches where key exists in property_values
 
       # Handle cohort properties
       if extract_value(property, :type) == 'cohort'
         return match_cohort(property, property_values, cohort_properties,
-                            property_matching_version: property_matching_version)
+                            property_matching_version: property_matching_version,
+                            known_absent_scope: known_absent_scope)
       end
 
+      # An unsupported filter type stays inconclusive even when its key is listed known absent.
       assert_property_filter_type_supported(property)
+
+      if known_absent_scope&.covers?(property)
+        # Like the flags service, a listed key resolves without parsing the condition value. An operator
+        # this SDK does not implement stays inconclusive, so it still falls back to the server.
+        operator = property[:operator] || property['operator'] || 'exact'
+        assert_operator_supported(operator)
+        assert_condition_value_present(property, operator)
+        return KnownAbsentPropertyKeys::MATCHING_OPERATORS.include?(operator)
+      end
 
       begin
         match_property_value(property, property_values, property_matching_version)
@@ -784,6 +852,17 @@ module PostHog
         raise
       end
     end
+
+    # An omitted or JSON null condition value leaves a value-requiring operator inconclusive, even for a
+    # known-absent key, because is_not would otherwise match.
+    def self.assert_condition_value_present(property, operator)
+      return if %w[is_set is_not_set].include?(operator)
+      return unless (property.key?(:value) ? property[:value] : property['value']).nil?
+
+      raise InconclusiveMatchError.new("Missing condition value for operator #{operator}",
+                                       reason: UnresolvedFlagReason::UNSUPPORTED_DEFINITION)
+    end
+    private_class_method :assert_condition_value_present
 
     def self.match_property_value(property, property_values, property_matching_version)
       key = property[:key] || property['key']
@@ -877,6 +956,13 @@ module PostHog
     end
     private_class_method :match_property_value
 
+    def self.assert_operator_supported(operator)
+      return if LOCAL_OPERATORS.include?(operator)
+
+      raise InconclusiveMatchError.new("Unknown operator: #{operator}",
+                                       reason: UnresolvedFlagReason::UNSUPPORTED_DEFINITION)
+    end
+
     # Filter types matched against the person or group properties the call passes. A missing, null, or empty
     # type is a person filter. Cohort and flag filters have their own matching. Any other type, such as
     # person_metadata (a value the flags service reads from the persons table, not from person properties),
@@ -901,10 +987,8 @@ module PostHog
     def self.assert_filter_supported(property)
       value = property.key?(:value) ? property[:value] : property['value']
       operator = property[:operator] || property['operator'] || 'exact'
+      assert_operator_supported(operator)
       case operator
-      when 'exact', 'is_not', 'is_set', 'is_not_set', 'icontains', 'not_icontains', 'starts_with',
-           'not_starts_with', 'ends_with', 'not_ends_with'
-        nil
       when *REGEX_OPERATORS
         # An empty input is the most portable one, so this raises only for a pattern that needs the
         # server whatever the value. Compile without matching, so a server-supplied pattern never runs
@@ -923,9 +1007,6 @@ module PostHog
         semver_caret_bounds(value)
       when 'semver_wildcard'
         semver_wildcard_bounds(value)
-      else
-        raise InconclusiveMatchError.new("Unknown operator: #{operator}",
-                                         reason: UnresolvedFlagReason::UNSUPPORTED_DEFINITION)
       end
     end
 
@@ -1100,7 +1181,8 @@ module PostHog
     end
     private_class_method :regex_repetition_end
 
-    def self.match_cohort(property, property_values, cohort_properties, property_matching_version: 1)
+    def self.match_cohort(property, property_values, cohort_properties, property_matching_version: 1,
+                          known_absent_scope: nil)
       # Cohort properties are in the form of property groups like this:
       # {
       #   "cohort_id" => {
@@ -1122,10 +1204,12 @@ module PostHog
 
       assert_cohort_flag_leaves_parse(property_group, cohort_properties, Set.new)
       match_property_group(property_group, property_values, cohort_properties,
-                           property_matching_version: property_matching_version)
+                           property_matching_version: property_matching_version,
+                           known_absent_scope: known_absent_scope)
     end
 
-    def self.match_property_group(property_group, property_values, cohort_properties, property_matching_version: 1)
+    def self.match_property_group(property_group, property_values, cohort_properties, property_matching_version: 1,
+                                  known_absent_scope: nil)
       return true if property_group.nil? || property_group.empty?
 
       group_type = extract_value(property_group, :type)
@@ -1136,7 +1220,8 @@ module PostHog
       if nested_property_group?(properties)
         property_group_items_match?(properties, group_type) do |group|
           match_property_group(group, property_values, cohort_properties,
-                               property_matching_version: property_matching_version)
+                               property_matching_version: property_matching_version,
+                               known_absent_scope: known_absent_scope)
         end
       else
         property_group_items_match?(properties, group_type) do |prop|
@@ -1144,7 +1229,8 @@ module PostHog
                       false
                     else
                       match_property(prop, property_values, cohort_properties,
-                                     property_matching_version: property_matching_version)
+                                     property_matching_version: property_matching_version,
+                                     known_absent_scope: known_absent_scope)
                     end
           extract_value(prop, :negation) ? !matches : matches
         end
@@ -1249,10 +1335,14 @@ module PostHog
     # @param distinct_id [String] The distinct ID being evaluated
     # @param properties [Hash] Person properties for evaluation
     # @param cohort_properties [Hash] Cohort properties for evaluation
+    # @param context [Hash, nil] The evaluation inputs of the top-level flag. Each dependency is evaluated from
+    #   them like a standalone flag, with its own aggregation, bucketing identifier and properties, as the flags
+    #   service does.
     # @return [Boolean] True if the referenced flag's value matches property[:value], false otherwise
-    def evaluate_flag_dependency(property, evaluation_cache, distinct_id, properties, cohort_properties,
-                                 person_properties: properties, snapshot: _evaluation_snapshot,
-                                 dependency_evaluation: nil)
+    def evaluate_flag_dependency(property, evaluation_cache, distinct_id, properties, _cohort_properties = {},
+                                 snapshot: _evaluation_snapshot, context: nil, dependency_evaluation: nil)
+      context ||= { distinct_id: distinct_id, groups: {}, person_properties: properties, group_properties: {},
+                    known_absent: nil, device_id: nil }
       dependency_evaluation ||= DependencyEvaluation.new
       if snapshot[:flags_by_key].nil? || evaluation_cache.nil?
         # Cannot evaluate flag dependencies without required context
@@ -1277,8 +1367,7 @@ module PostHog
       actual_value = if evaluation_cache.key?(dep_flag_key)
                        cached_flag_dependency_value(dep_flag_key, evaluation_cache)
                      else
-                       evaluate_flag_dependency_value(dep_flag_key, evaluation_cache, distinct_id, properties,
-                                                      cohort_properties, person_properties, snapshot,
+                       evaluate_flag_dependency_value(dep_flag_key, evaluation_cache, snapshot, context,
                                                       dependency_evaluation)
                      end
 
@@ -1299,8 +1388,7 @@ module PostHog
       value
     end
 
-    def evaluate_flag_dependency_value(dep_flag_key, evaluation_cache, distinct_id, properties, cohort_properties,
-                                       person_properties, snapshot, dependency_evaluation)
+    def evaluate_flag_dependency_value(dep_flag_key, evaluation_cache, snapshot, context, dependency_evaluation)
       dep_flag = snapshot[:flags_by_key][dep_flag_key]
       # Same check as in _compute_flag_locally.
       return evaluation_cache[dep_flag_key] = false unless dep_flag[:active]
@@ -1313,27 +1401,63 @@ module PostHog
         )
       end
 
-      evaluate_uncached_flag_dependency(dep_flag_key, dep_flag, evaluation_cache, distinct_id, properties,
-                                        cohort_properties, person_properties, snapshot, dependency_evaluation)
+      evaluate_uncached_flag_dependency(dep_flag_key, dep_flag, evaluation_cache, snapshot, context,
+                                        dependency_evaluation)
     end
 
     # Per-evaluation bookkeeping for flag dependencies, kept apart from the result cache. A cycle depends on the
-    # path to a flag, so the flags on it are not cached. A result computed while the depth limit or budget was hit
-    # below it holds only on paths at least as deep, so it is depth-tagged instead of cached: it is reused only at
-    # the same depth or deeper while the cache has not grown, so each flag is evaluated at most once per depth and
-    # cache size.
+    # path to a flag, so the flags on it are not cached. A result computed while the depth limit or budget cut
+    # something off below it is kept as a depth-limited result instead of cached, with the depth and resolution
+    # version it was computed at. Reusing a failure at the same or deeper depth is a conservative approximation that
+    # keeps the work linear: a deeper cut-off could hide what failed, so it stays inconclusive and defers to the
+    # server. A value is reused only at exactly the same depth, where re-evaluation would give the same result, so
+    # values are kept per depth and a failure keeps the shallowest depth it was seen at. Both hold only until a key
+    # that was cut off or has a depth-limited result is resolved, which bumps the resolution version.
     class DependencyEvaluation
-      attr_reader :in_progress, :depth_tagged
+      attr_reader :in_progress, :resolution_version
       attr_accessor :evaluations, :cycles, :depth_limits
 
       def initialize(flag_key = nil)
         @path = flag_key.nil? ? [] : [flag_key]
         @in_progress = Set.new(@path)
         @cycle_edges = Set.new
-        @depth_tagged = {}
+        # Allocated on first use: most evaluations never hit the depth limit or budget.
+        @depth_limited_values = nil
+        @depth_limited_failures = nil
+        @depth_limited_keys = nil
+        @resolution_version = 0
         @evaluations = 0
         @cycles = 0
         @depth_limits = 0
+      end
+
+      def store_depth_limited_value(flag_key, depth, value, resolution_version)
+        (@depth_limited_values ||= {})[[flag_key, depth]] = { value: value, resolution_version: resolution_version }
+        add_depth_limited_key(flag_key)
+      end
+
+      def store_depth_limited_failure(flag_key, depth, error, resolution_version)
+        @depth_limited_failures ||= {}
+        stored = @depth_limited_failures[flag_key]
+        unless !stored.nil? && stored[:resolution_version] == resolution_version && stored[:depth] <= depth
+          @depth_limited_failures[flag_key] = { error: error, depth: depth, resolution_version: resolution_version }
+        end
+        add_depth_limited_key(flag_key)
+      end
+
+      # The stored value from exactly this depth, or else the stored failure from this depth or shallower, while
+      # the resolution version is unchanged.
+      def depth_limited_result(flag_key, depth)
+        value = @depth_limited_values&.[]([flag_key, depth])
+        return value if !value.nil? && value[:resolution_version] == @resolution_version
+
+        failure = @depth_limited_failures&.[](flag_key)
+        failure if !failure.nil? && failure[:resolution_version] == @resolution_version && failure[:depth] <= depth
+      end
+
+      # Called when a flag's result is cached. Results that a cut-off of this flag limited may now differ.
+      def resolved!(flag_key)
+        @resolution_version += 1 if @depth_limited_keys&.delete?(flag_key)
       end
 
       # The flag whose conditions are being evaluated, or nil before the first one is entered.
@@ -1363,60 +1487,75 @@ module PostHog
         @cycle_edges.include?([parent_key, flag_key])
       end
 
-      def depth_limit!(message)
+      def depth_limit!(flag_key, message)
         @depth_limits += 1
+        add_depth_limited_key(flag_key)
         raise InconclusiveMatchError.new(message, reason: UnresolvedFlagReason::UNRESOLVED_DEPENDENCY)
+      end
+
+      private
+
+      def add_depth_limited_key(flag_key)
+        (@depth_limited_keys ||= Set.new).add(flag_key)
       end
     end
 
-    def evaluate_uncached_flag_dependency(dep_flag_key, dep_flag, evaluation_cache, distinct_id, properties,
-                                          cohort_properties, person_properties, snapshot, dependency_evaluation)
+    def evaluate_uncached_flag_dependency(dep_flag_key, dep_flag, evaluation_cache, snapshot, context,
+                                          dependency_evaluation)
       dependency_evaluation.cycle!(dep_flag_key) if dependency_evaluation.in_progress.include?(dep_flag_key)
+      if dependency_evaluation.evaluations >= MAX_FLAG_DEPENDENCY_EVALUATIONS
+        dependency_evaluation.depth_limit!(dep_flag_key,
+                                           "Evaluated more than #{MAX_FLAG_DEPENDENCY_EVALUATIONS} flag dependencies")
+      end
       # The top-level flag is in progress too, so the depth is one less than the number of flags in progress.
       entry_depth = dependency_evaluation.in_progress.size
-      tagged = dependency_evaluation.depth_tagged[dep_flag_key]
-      if !tagged.nil? && entry_depth >= tagged[:depth] && evaluation_cache.size == tagged[:cache_size]
-        # The reused result is depth-tagged, so the flags that depend on it are too.
-        dependency_evaluation.depth_limits += 1
-        raise tagged[:error] if tagged.key?(:error)
-
-        return tagged[:value]
-      end
-      if dependency_evaluation.evaluations >= MAX_FLAG_DEPENDENCY_EVALUATIONS
-        dependency_evaluation.depth_limit!("Evaluated more than #{MAX_FLAG_DEPENDENCY_EVALUATIONS} flag dependencies")
-      end
       # Deeper chains are inconclusive, so a long chain can't exhaust the stack.
       if entry_depth > MAX_FLAG_DEPENDENCY_DEPTH
         dependency_evaluation.depth_limit!(
-          "Flag dependency chain for '#{dep_flag_key}' is deeper than #{MAX_FLAG_DEPENDENCY_DEPTH}"
+          dep_flag_key, "Flag dependency chain for '#{dep_flag_key}' is deeper than #{MAX_FLAG_DEPENDENCY_DEPTH}"
         )
+      end
+      stored = dependency_evaluation.depth_limited_result(dep_flag_key, entry_depth)
+      unless stored.nil?
+        # The reused result is depth-limited, so the flags that depend on it are too.
+        dependency_evaluation.depth_limits += 1
+        raise stored[:error] if stored.key?(:error)
+
+        return stored[:value]
       end
 
       dependency_evaluation.evaluations += 1
       cycles = dependency_evaluation.cycles
       depth_limits = dependency_evaluation.depth_limits
+      resolution_version = dependency_evaluation.resolution_version
       parent_key = dependency_evaluation.current_flag
       # Whether a result can be cached: not when a cycle or the depth limit or budget was hit below it. A cycle's
-      # result is dropped; a depth-limited one is depth-tagged with the depth and cache size it was computed at.
+      # result is dropped; a depth-limited one is stored with the depth and the resolution version from before
+      # the flag was evaluated, so a key its own conditions resolved still invalidates it.
       cacheable = lambda do |outcome|
         next false unless dependency_evaluation.cycles == cycles
-        next true if dependency_evaluation.depth_limits == depth_limits
 
-        dependency_evaluation.depth_tagged[dep_flag_key] = outcome.merge(depth: entry_depth,
-                                                                         cache_size: evaluation_cache.size)
+        if dependency_evaluation.depth_limits == depth_limits
+          dependency_evaluation.resolved!(dep_flag_key)
+          next true
+        end
+
+        if outcome.key?(:error)
+          dependency_evaluation.store_depth_limited_failure(dep_flag_key, entry_depth, outcome[:error],
+                                                            resolution_version)
+        else
+          dependency_evaluation.store_depth_limited_value(dep_flag_key, entry_depth, outcome[:value],
+                                                          resolution_version)
+        end
         false
       end
       dependency_evaluation.enter(dep_flag_key)
       begin
-        dep_result = if FeatureFlagsPoller.feature_enrollment?(dep_flag)
-                       FeatureFlagsPoller.feature_enrolled?(dep_flag, person_properties || {})
-                     else
-                       match_feature_flag_properties(
-                         dep_flag, distinct_id, properties, evaluation_cache, cohort_properties,
-                         person_properties: person_properties, snapshot: snapshot,
-                         dependency_evaluation: dependency_evaluation
-                       )
-                     end
+        dep_result = _compute_flag_locally(
+          dep_flag, context[:distinct_id], context[:groups], context[:person_properties], context[:group_properties],
+          snapshot: snapshot, known_absent: context[:known_absent], evaluation_cache: evaluation_cache,
+          dependency_evaluation: dependency_evaluation, device_id: context[:device_id]
+        )
       rescue RequiresServerEvaluation => e
         error = RequiresServerEvaluation.new("Cannot evaluate flag dependency '#{dep_flag_key}': #{e.message}",
                                              reason: UnresolvedFlagReason::UNRESOLVED_DEPENDENCY)
@@ -1477,8 +1616,12 @@ module PostHog
     # An early-access feature flag resolves to the person's enrollment: only true or "true" means enrolled,
     # and any other present value, nil included, means opted out. Without the property only /flags knows
     # the stored enrollment.
+    def self.feature_enrollment_key(flag)
+      "$feature_enrollment/#{flag[:key]}"
+    end
+
     def self.feature_enrolled?(flag, person_properties)
-      enrollment_key = "$feature_enrollment/#{flag[:key]}"
+      enrollment_key = feature_enrollment_key(flag)
       enrollment = person_properties.fetch(enrollment_key.to_sym) do
         person_properties.fetch(enrollment_key) do
           raise InconclusiveMatchError.new(
@@ -1492,13 +1635,15 @@ module PostHog
 
     # The unresolved reason that comes from the flag's definition alone, so it is known when
     # definitions load. Matches the reason local evaluation reports for the same cause.
-    def self.definition_unresolved_reason(flag, flags_by_key, cohorts, group_type_mapping)
+    # ignore_feature_enrollment is for a call whose known-absent enrollment key lets the release conditions decide.
+    def self.definition_unresolved_reason(flag, flags_by_key, cohorts, group_type_mapping,
+                                          ignore_feature_enrollment: false)
       return nil unless flag[:active]
       return UnresolvedFlagReason::EXPERIENCE_CONTINUITY if flag[:ensure_experience_continuity]
 
       flag_filters = flag[:filters] || {}
       # Enrollment decides the flag before its group aggregation and release conditions are read.
-      return nil if feature_enrollment?(flag)
+      return nil if !ignore_feature_enrollment && feature_enrollment?(flag)
 
       aggregation = flag_filters[:aggregation_group_type_index]
       if !aggregation.nil? && group_type_mapping[aggregation.to_s.to_sym].nil?
@@ -1593,7 +1738,7 @@ module PostHog
                          :assert_cohort_flag_leaves_parse,
                          :find_cohort_property, :nested_property_group?,
                          :property_group_items_match?, :assert_property_filter_type_supported,
-                         :assert_filter_supported,
+                         :assert_filter_supported, :assert_operator_supported,
                          :unsupported_property?, :unsupported_property_group?, :unsupported_filter?
 
     # Publish/capture all matching state together so a poll cannot switch semantics
@@ -1603,7 +1748,8 @@ module PostHog
     end
 
     def _compute_flag_locally(flag, distinct_id, groups = {}, person_properties = {}, group_properties = {},
-                              snapshot: _evaluation_snapshot)
+                              snapshot: _evaluation_snapshot, known_absent: nil, evaluation_cache: nil,
+                              dependency_evaluation: nil, device_id: nil)
       # An inactive flag is false whatever its experience continuity setting.
       return false unless flag[:active]
 
@@ -1613,25 +1759,38 @@ module PostHog
       end
 
       person_properties ||= {}
-      # Enrollment is a person property, so group-aggregated flags read it from the person too.
-      return self.class.feature_enrolled?(flag, person_properties) if self.class.feature_enrollment?(flag)
+      # Enrollment is a person property, so group-aggregated flags read it from the person too. A known-absent
+      # enrollment key means not enrolled, so the holdout and release conditions decide the flag.
+      if self.class.feature_enrollment?(flag) &&
+         !known_absent&.person_keys&.include?(self.class.feature_enrollment_key(flag))
+        return self.class.feature_enrolled?(flag, person_properties)
+      end
 
-      # Create evaluation cache for flag dependencies
-      evaluation_cache = {}
-
+      evaluation_cache ||= {}
       flag_filters = flag[:filters] || {}
+      # An explicit device id wins; otherwise use the `$device_id` person property, as /flags does.
+      # Without a device-bucketed flag in the definitions (dependencies included), no flag reads it.
+      device_id = if snapshot[:has_device_bucketed_flags] == false
+                    nil
+                  else
+                    FeatureFlagsPoller.usable_device_id(device_id) ||
+                      FeatureFlagsPoller.usable_device_id(
+                        person_properties&.fetch(:$device_id, nil) || person_properties&.fetch('$device_id', nil)
+                      )
+                  end
+      context = { distinct_id: distinct_id, groups: groups, person_properties: person_properties,
+                  group_properties: group_properties, known_absent: known_absent, device_id: device_id }
 
       aggregation_group_type_index = flag_filters[:aggregation_group_type_index]
       if aggregation_group_type_index.nil?
-        local_person_properties = person_properties
-        unless local_person_properties.key?(:distinct_id) || local_person_properties.key?('distinct_id')
-          local_person_properties = local_person_properties.merge(distinct_id: distinct_id)
-        end
-
-        return match_feature_flag_properties(flag, distinct_id, local_person_properties, evaluation_cache,
+        return match_feature_flag_properties(flag, distinct_id, person_properties_with_distinct_id(context),
+                                             evaluation_cache,
                                              snapshot[:cohorts], groups: groups, group_properties: group_properties,
-                                                                 person_properties: person_properties,
-                                                                 snapshot: snapshot)
+                                                                 snapshot: snapshot, known_absent: known_absent,
+                                                                 known_absent_scope: known_absent&.person_scope,
+                                                                 context: context,
+                                                                 dependency_evaluation: dependency_evaluation,
+                                                                 device_id: device_id)
       end
 
       group_name = snapshot[:group_type_mapping][aggregation_group_type_index.to_s.to_sym]
@@ -1647,17 +1806,25 @@ module PostHog
 
       group_name_symbol = group_name.to_sym
 
-      unless groups.key?(group_name_symbol)
-        # Group flags are never enabled if appropriate `groups` aren't passed in
-        # don't failover to `/flags/`, since response will be the same
-        logger.warn "[FEATURE FLAGS] Can't compute group feature flag: #{flag[:key]} without group names passed in"
-        return false
+      # Without a usable group key, conditions aggregated on the group are skipped one by one below, so a
+      # person condition can still match. The holdout runs first and buckets on the group key, so a holdout
+      # that excludes anyone can't be resolved without one.
+      if holdout_excludes_anyone?(flag_filters[:holdout]) &&
+         !FeatureFlagsPoller.usable_group_key?(groups[group_name_symbol])
+        reason = _definition_unresolved_reason(flag, snapshot) || UnresolvedFlagReason::MISSING_CONTEXT
+        raise InconclusiveMatchError.new('Flag has a holdout bucketed on a group key that was not passed in',
+                                         reason: reason)
       end
 
       focused_group_properties = group_properties[group_name_symbol]
       match_feature_flag_properties(flag, groups[group_name_symbol], focused_group_properties, evaluation_cache,
                                     snapshot[:cohorts], groups: groups, group_properties: group_properties,
-                                                        person_properties: person_properties, snapshot: snapshot)
+                                                        snapshot: snapshot, known_absent: known_absent,
+                                                        known_absent_scope: known_absent&.group_scope(
+                                                          group_name, aggregation_group_type_index
+                                                        ), context: context,
+                                                        dependency_evaluation: dependency_evaluation,
+                                                        device_id: device_id)
     end
 
     def _compute_flag_payload_locally(key, match_value, snapshot: _evaluation_snapshot)
@@ -1673,23 +1840,40 @@ module PostHog
       response
     end
 
-    # person_properties defaults to properties, which hold the person's properties unless the flag is
-    # group-aggregated. Flag dependencies read feature enrollment from them.
+    # known_absent_scope holds the listed keys for `properties`; known_absent holds every listing, so a
+    # condition aggregated by another group type can use that group type's keys. `device_id` is the resolved
+    # device id, or nil when none is usable.
     def match_feature_flag_properties(flag, distinct_id, properties, evaluation_cache, cohort_properties = {},
-                                      groups: {}, group_properties: {}, person_properties: properties,
-                                      snapshot: _evaluation_snapshot, dependency_evaluation: nil)
+                                      groups: {}, group_properties: {}, snapshot: _evaluation_snapshot,
+                                      known_absent: nil, known_absent_scope: nil, context: nil,
+                                      dependency_evaluation: nil, device_id: nil)
       dependency_evaluation ||= DependencyEvaluation.new(flag[:key])
       flag_filters = flag[:filters] || {}
+      flag_aggregation = flag_filters[:aggregation_group_type_index]
+      device_bucketed = FeatureFlagsPoller.device_bucketed?(flag, flag_filters)
 
       # Holdouts precede release conditions: a held-out identifier is excluded from
       # the flag's targeting entirely rather than bucketed into one of its variants.
       # The per-condition aggregation handled below never changes holdout membership,
       # so this uses the flag-level bucketing identity the caller resolved.
-      holdout_variant = holdout_variant_for(flag_filters[:holdout], distinct_id)
-      return holdout_variant unless holdout_variant.nil?
+      if (holdout = flag_filters[:holdout])
+        person_device_bucketed = flag_aggregation.nil? && device_bucketed
+        begin
+          holdout_variant = holdout_variant_for(holdout, person_device_bucketed ? device_id : distinct_id,
+                                                missing_device_id: person_device_bucketed && device_id.nil?)
+        rescue InconclusiveMatchError => e
+          # No condition can be checked without the holdout, so a cause in the definition outranks it.
+          definition_reason = _definition_unresolved_reason(flag, snapshot)
+          raise e if definition_reason.nil?
+
+          raise InconclusiveMatchError.new(
+            e.message, reason: FeatureFlagsPoller.pick_unresolved_reason(e.reason, definition_reason)
+          )
+        end
+        return holdout_variant unless holdout_variant.nil?
+      end
 
       flag_conditions = flag_filters[:groups] || []
-      flag_aggregation = flag_filters[:aggregation_group_type_index]
       early_exit = flag_filters[:early_exit] == true
       inconclusive_reason = nil
       result = nil
@@ -1703,36 +1887,64 @@ module PostHog
 
         effective_properties = properties
         effective_bucketing = distinct_id
+        effective_known_absent_scope = known_absent_scope
 
-        # Mixed-override path: condition-level aggregation differs from flag-level.
-        # This assumes flag-level aggregation is nil for mixed flags.
-        if condition_aggregation != flag_aggregation
-          if condition_aggregation.nil?
-            # Person condition under a mixed flag — caller already passed person props/bucketing.
-          else
-            group_name = snapshot[:group_type_mapping][condition_aggregation.to_s.to_sym]
-            if group_name.nil? || !groups.key?(group_name.to_sym)
-              logger.debug do
-                "[FEATURE FLAGS] Skipping group condition for flag '#{flag[:key]}': " \
-                  "group type index #{condition_aggregation} not available"
-              end
-              next
+        if condition_aggregation.nil?
+          # A person condition under a group flag uses the person, not the group the caller resolved.
+          unless flag_aggregation.nil? || context.nil?
+            effective_properties = person_properties_with_distinct_id(context)
+            effective_bucketing = context[:distinct_id]
+            effective_known_absent_scope = known_absent&.person_scope
+          end
+        else
+          # A condition aggregated on a group without a usable key is skipped, and later conditions still run.
+          group_name = snapshot[:group_type_mapping][condition_aggregation.to_s.to_sym]
+          if group_name.nil? || !FeatureFlagsPoller.usable_group_key?(groups[group_name.to_sym])
+            logger.debug do
+              "[FEATURE FLAGS] Skipping group condition for flag '#{flag[:key]}': " \
+                "group type index #{condition_aggregation} not available"
             end
-            unless group_properties.key?(group_name.to_sym)
-              inconclusive_reason = FeatureFlagsPoller.pick_unresolved_reason(
-                inconclusive_reason, UnresolvedFlagReason::MISSING_CONTEXT
-              )
-              next
-            end
-            effective_properties = group_properties[group_name.to_sym]
-            effective_bucketing = groups[group_name.to_sym]
+            next
+          end
+          if condition_aggregation != flag_aggregation
+            # Missing group properties don't skip the condition: each filter decides, as on the flags service.
+            group_key = groups[group_name.to_sym]
+            effective_properties = { '$group_key': group_key }.merge(group_properties[group_name.to_sym] || {})
+            effective_bucketing = group_key
+            effective_known_absent_scope = known_absent&.group_scope(group_name, condition_aggregation)
           end
         end
 
-        case condition_match_outcome(flag, effective_bucketing, condition, effective_properties, evaluation_cache,
-                                     cohort_properties, person_properties: person_properties,
-                                                        snapshot: snapshot,
-                                                        dependency_evaluation: dependency_evaluation)
+        condition_distinct_id = effective_bucketing
+        missing_device_id = false
+        # A person condition of a device-bucketed flag hashes the device id. Without one, it is
+        # inconclusive once its filters match, whatever its rollout or variants, rather than
+        # bucketed on the distinct id.
+        if condition_aggregation.nil? && device_bucketed
+          if device_id.nil?
+            missing_device_id = true
+          else
+            effective_bucketing = device_id
+          end
+        end
+
+        outcome =
+          if device_bucketed
+            condition_match_outcome(flag, condition_distinct_id, condition, effective_properties, evaluation_cache,
+                                    cohort_properties, snapshot: snapshot, context: context,
+                                                       known_absent_scope: effective_known_absent_scope,
+                                                       bucketing_value: effective_bucketing,
+                                                       missing_device_id: missing_device_id,
+                                                       dependency_evaluation: dependency_evaluation)
+          else
+            # Without device bucketing the condition hashes its distinct id; skipping the extra keywords
+            # keeps the common path as cheap as before.
+            condition_match_outcome(flag, condition_distinct_id, condition, effective_properties, evaluation_cache,
+                                    cohort_properties, snapshot: snapshot, context: context,
+                                                       known_absent_scope: effective_known_absent_scope,
+                                                       dependency_evaluation: dependency_evaluation)
+          end
+        case outcome
         when :match
           variant_override = condition[:variant]
           flag_multivariate = flag_filters[:multivariate] || {}
@@ -1771,9 +1983,17 @@ module PostHog
       false
     end
 
+    def person_properties_with_distinct_id(context)
+      person_properties = context[:person_properties] || {}
+      return person_properties if person_properties.key?(:distinct_id) || person_properties.key?('distinct_id')
+
+      person_properties.merge(distinct_id: context[:distinct_id])
+    end
+
+    # Called once evaluation is past the enrollment check, so enrollment never hides a release condition's cause.
     def _definition_unresolved_reason(flag, snapshot)
       self.class.definition_unresolved_reason(flag, snapshot[:flags_by_key] || {}, snapshot[:cohorts],
-                                              snapshot[:group_type_mapping])
+                                              snapshot[:group_type_mapping], ignore_feature_enrollment: true)
     rescue StandardError
       # A malformed definition must not stop the fallback to the server.
       nil
@@ -1792,8 +2012,12 @@ module PostHog
     #                            rollout percentage excluded the user
     # Distinguishing :no_match from :out_of_rollout_bound lets the caller implement the
     # early_exit behavior (mirrors the server-side Rust evaluation engine).
+    #
+    # `bucketing_value` is hashed for the rollout. `missing_device_id` marks a person condition of a
+    # device-bucketed flag without a device id, so it is inconclusive once its filters match.
     def condition_match_outcome(flag, distinct_id, condition, properties, evaluation_cache, cohort_properties = {},
-                                person_properties: properties, snapshot: _evaluation_snapshot,
+                                snapshot: _evaluation_snapshot, known_absent_scope: nil, context: nil,
+                                bucketing_value: distinct_id, missing_device_id: false,
                                 dependency_evaluation: nil)
       rollout_percentage = condition[:rollout_percentage]
 
@@ -1806,11 +2030,12 @@ module PostHog
           matches =
             if prop[:type] == 'flag'
               evaluate_flag_dependency(prop, evaluation_cache, distinct_id, properties, cohort_properties,
-                                       person_properties: person_properties, snapshot: snapshot,
+                                       snapshot: snapshot, context: context,
                                        dependency_evaluation: dependency_evaluation)
             else
               FeatureFlagsPoller.match_property(prop, properties, cohort_properties,
-                                                property_matching_version: snapshot[:property_matching_version])
+                                                property_matching_version: snapshot[:property_matching_version],
+                                                known_absent_scope: known_absent_scope)
             end
           return :no_match unless matches
         rescue RequiresServerEvaluation => e
@@ -1838,11 +2063,14 @@ module PostHog
           raise InconclusiveMatchError.new("Can't determine if a condition of flag #{flag[:key]} matches",
                                            reason: inconclusive_reason)
         end
-
-        return :match if rollout_percentage.nil?
       end
 
-      if !rollout_percentage.nil? && (_hash(flag[:key], distinct_id) > (rollout_percentage.to_f / 100))
+      if missing_device_id
+        raise InconclusiveMatchError.new("Can't bucket a condition of flag #{flag[:key]} without a device id",
+                                         reason: UnresolvedFlagReason::MISSING_CONTEXT)
+      end
+
+      if !rollout_percentage.nil? && (_hash(flag[:key], bucketing_value) > (rollout_percentage.to_f / 100))
         return :out_of_rollout_bound
       end
 
@@ -1863,20 +2091,40 @@ module PostHog
     # not need to exist in `filters.multivariate.variants`. Returns nil when the flag has
     # no usable holdout or the identifier falls outside it, leaving ordinary evaluation
     # unchanged.
-    def holdout_variant_for(holdout, bucketing_value)
-      return nil unless holdout.is_a?(Hash)
+    def holdout_variant_for(holdout, bucketing_value, missing_device_id: false)
+      return nil if holdout.nil?
 
-      id = holdout[:id]
-      exclusion_percentage = holdout[:exclusion_percentage]
-      return nil if id.nil? || !exclusion_percentage.is_a?(Numeric)
+      percentage = holdout_exclusion_percentage(holdout)
+      return nil if percentage.nil?
 
-      # The server clamps an out-of-range percentage rather than rejecting it, and treats
-      # 100 as everyone without hashing, so a full holdout can't miss on a hash boundary.
-      # Fractional percentages are kept as-is.
-      percentage = exclusion_percentage.to_f.clamp(0, 100)
+      if missing_device_id
+        # A device-bucketed person flag without a device id: hashing another identity would
+        # hold out the wrong population. Even 100% is inconclusive, as for a missing group key.
+        return nil if percentage.zero?
+
+        raise InconclusiveMatchError.new("Can't evaluate a device-bucketed holdout without a device id",
+                                         reason: UnresolvedFlagReason::MISSING_CONTEXT)
+      end
+      # The server treats 100 as everyone without hashing, so a full holdout can't miss on a hash boundary.
       return nil if percentage < 100 && _holdout_hash(bucketing_value) > (percentage / 100)
 
-      "holdout-#{id}"
+      "holdout-#{holdout[:id]}"
+    end
+
+    def holdout_excludes_anyone?(holdout)
+      percentage = holdout_exclusion_percentage(holdout)
+      !percentage.nil? && percentage.positive?
+    end
+
+    # The exclusion percentage of a usable holdout, or nil. The server clamps an out-of-range percentage
+    # rather than rejecting it. Fractional percentages are kept as-is.
+    def holdout_exclusion_percentage(holdout)
+      return nil unless holdout.is_a?(Hash)
+
+      exclusion_percentage = holdout[:exclusion_percentage]
+      return nil if holdout[:id].nil? || !exclusion_percentage.is_a?(Numeric)
+
+      exclusion_percentage.to_f.clamp(0, 100)
     end
 
     # Holdout membership hashes `holdout-<bucketing value>` with no separator, salt, flag
@@ -2038,6 +2286,7 @@ module PostHog
       new_group_type_mapping = Concurrent::Hash[deep_symbolize_keys(group_type_mapping)]
       new_cohorts = Concurrent::Hash[deep_symbolize_keys(cohorts)]
       unresolvable_flags = _unresolvable_flags(new_flags, new_by_key, new_cohorts, new_group_type_mapping)
+      has_device_bucketed_flags = new_flags.any? { |flag| FeatureFlagsPoller.device_bucketed?(flag) }
       unwarned_flags = nil
 
       # A read of the new definitions must not record its event before the tracker reset.
@@ -2046,7 +2295,8 @@ module PostHog
           flags: new_flags, flags_by_key: new_by_key,
           group_type_mapping: new_group_type_mapping, cohorts: new_cohorts,
           minimal_flag_called_events: minimal_flag_called_events == true,
-          property_matching_version: property_matching_version
+          property_matching_version: property_matching_version,
+          has_device_bucketed_flags: has_device_bucketed_flags
         }.freeze
         @feature_flags = new_flags
         @feature_flags_by_key = new_by_key
@@ -2116,6 +2366,20 @@ module PostHog
       req['If-None-Match'] = etag if etag
 
       _request(uri, req, nil, include_etag: true)
+    end
+
+    # JSON has no NaN or infinity, so a non-finite group key would fail the whole request. It counts as no key
+    # locally, so it's left out of the request too.
+    def without_non_finite_group_keys(groups, group_properties)
+      non_finite = groups&.select { |_name, key| key.is_a?(Float) && !key.finite? }
+      return [groups, group_properties] if non_finite.nil? || non_finite.empty?
+
+      group_properties = group_properties.to_h do |name, properties|
+        next [name, properties] unless non_finite.key?(name) && properties.is_a?(Hash)
+
+        [name, properties.reject { |key, value| key.to_s == '$group_key' && value.equal?(non_finite[name]) }]
+      end
+      [groups.except(*non_finite.keys), group_properties]
     end
 
     def _request_feature_flag_evaluation(data = {})
