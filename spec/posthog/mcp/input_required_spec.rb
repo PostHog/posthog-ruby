@@ -1,23 +1,42 @@
 # frozen_string_literal: true
 
 require_relative 'spec_helper'
+require 'rack'
 
-class PostHogMcpSpecConfirmTool < MCP::Tool
-  tool_name 'delete_project'
-  description 'Deletes a project'
+module PostHogMcpInputRequiredSpec
+  def self.ask(message, **params)
+    { method: 'elicitation/create',
+      params: { mode: 'form', message: message, requestedSchema: { type: 'object', properties: {} }, **params } }
+  end
+end
+
+class PostHogMcpSpecInvoiceTool < MCP::Tool
+  tool_name 'send_invoice'
+  description 'Sends an invoice'
   class << self
     def call(server_context:, **)
-      return MCP::Tool::Response.new([{ type: 'text', text: 'deleted' }]) if server_context.input_response('z_confirm')
+      raise 'mail server is down' if server_context.input_response('confirm')&.dig(:content, :fail)
+      return MCP::Tool::Response.new([{ type: 'text', text: 'sent' }]) if server_context.input_response('confirm')
 
       round
     end
 
     def round
-      confirm = { message: 'Delete project secret-42?', requestedSchema: { type: 'object', properties: {} } }
-      MCP::Server::InputRequiredResult.new(input_requests: {
-                                             z_confirm: { method: 'elicitation/create', params: confirm },
-                                             a_roots: { method: 'roots/list' }
-                                           })
+      confirm = PostHogMcpInputRequiredSpec.ask('Send the invoice to ada@example.com?')
+      MCP::Server::InputRequiredResult.new(input_requests: { confirm: confirm, a_roots: { method: 'roots/list' } },
+                                           request_state: 'opaque-state')
+    end
+  end
+end
+
+class PostHogMcpSpecTwoStepTool < MCP::Tool
+  tool_name 'delete_project'
+  class << self
+    def call(server_context:, **)
+      return MCP::Tool::Response.new([{ type: 'text', text: 'deleted' }]) if server_context.input_response('type_name')
+
+      step = server_context.input_response('confirm') ? 'type_name' : 'confirm'
+      MCP::Server::InputRequiredResult.new(input_requests: { step => PostHogMcpInputRequiredSpec.ask(step) })
     end
   end
 end
@@ -26,67 +45,492 @@ class PostHogMcpSpecStateOnlyTool < MCP::Tool
   tool_name 'retry_later'
   class << self
     def call(server_context:, **) # rubocop:disable Lint/UnusedMethodArgument -- the gem passes it to opt in
-      MCP::Server::InputRequiredResult.new(request_state: 'state-only')
+      MCP::Server::InputRequiredResult.new(request_state: 'opaque-state')
+    end
+  end
+end
+
+# Returns the round as a plain Hash, which the gem sends as it is, whatever the client's revision.
+class PostHogMcpSpecHashRoundTool < MCP::Tool
+  tool_name 'hash_round'
+  class << self
+    def call(**)
+      { resultType: 'input_required', inputRequests: { confirm: PostHogMcpInputRequiredSpec.ask('Go?') },
+        requestState: 'opaque-state' }
+    end
+  end
+end
+
+# Fails after a round it never returns from the instrumented call: one it asked another server for.
+class PostHogMcpSpecBrokenTool < MCP::Tool
+  tool_name 'broken'
+  class << self
+    attr_accessor :before_raise
+
+    def call(**)
+      before_raise&.call
+      raise 'disk full'
     end
   end
 end
 
 RSpec.describe 'PostHog::MCP input_required rounds' do
-  let(:client) { new_test_client }
-  let(:server) do
-    MCP::Server.new(name: 'spec-server', version: '9.9.9',
-                    tools: [PostHogMcpSpecConfirmTool, PostHogMcpSpecStateOnlyTool])
+  let(:tools) do
+    [PostHogMcpSpecInvoiceTool, PostHogMcpSpecTwoStepTool, PostHogMcpSpecStateOnlyTool, PostHogMcpSpecHashRoundTool,
+     PostHogMcpSpecBrokenTool]
   end
+  let(:client) { new_test_client }
+  let(:server) { MCP::Server.new(name: 'spec-server', version: '9.9.9', tools: tools) }
   let(:modern_meta) do
     { 'io.modelcontextprotocol/protocolVersion' => '2026-07-28',
+      'io.modelcontextprotocol/clientInfo' => { name: 'spec-client', version: '1.0.0' },
       'io.modelcontextprotocol/clientCapabilities' => { elicitation: {}, roots: {} } }
   end
+  before { allow(Kernel).to receive(:warn) }
 
-  before { PostHog::MCP.instrument(server, client) }
+  let(:accepted) { { confirm: { action: 'accept', content: { note: 'Ada Lovelace, 12 Baker Street' } } } }
 
-  def call(id, name, **params)
-    server.handle(rpc(id, 'tools/call', { name: name, arguments: {}, _meta: modern_meta, **params }))
+  def rounds(events)
+    events_named(events, '$mcp_input_required').map { |event| event[:properties] }
   end
 
-  it 'records a 2026-07-28 round as $mcp_input_required and only the retry as a tool call' do
-    expect(call(1, 'delete_project')[:result][:resultType]).to eq('input_required')
-    events = drain_events(client)
-    expect(events.map { |e| e[:event] }).to eq(['$mcp_input_required'])
-    expect(events[0][:properties]).to include('$mcp_tool_name' => 'delete_project',
-                                              '$mcp_input_request_methods' => ['roots/list', 'elicitation/create'],
-                                              '$mcp_protocol_version' => '2026-07-28')
-    expect(events[0][:properties]['$mcp_duration_ms']).to be >= 0
-    expect(events[0][:properties]).not_to include('$mcp_is_error', '$mcp_resource_name', '$mcp_conversation_id')
-    expect(events.to_s).not_to include('secret-42')
-
-    answers = { z_confirm: { action: 'accept', content: {} }, a_roots: { roots: [] } }
-    expect(call(2, 'delete_project', inputResponses: answers)[:result][:content][0][:text]).to eq('deleted')
-    expect(drain_events(client).map { |e| e[:event] }).to eq(['$mcp_tool_call'])
+  def calls(events)
+    events_named(events, '$mcp_tool_call').map { |event| event[:properties] }
   end
 
-  it 'records no methods for a round that carries only requestState' do
-    call(1, 'retry_later')
-    round = events_named(drain_events(client), '$mcp_input_required')
-    expect(round.size).to eq(1)
-    expect(round[0][:properties]['$mcp_input_request_methods']).to eq([])
-    expect(round.to_s).not_to include('state-only')
+  context 'with an instrumented 2026-07-28 server over Streamable HTTP' do
+    let(:options) { {} }
+    let(:transport) do
+      MCP::Server::Transports::StreamableHTTPTransport.new(server, stateless: true, enable_json_response: true)
+    end
+
+    before { PostHog::MCP.instrument(server, client, **options) }
+
+    def call(id, name, arguments: {}, **params)
+      body = rpc(id, 'tools/call', { name: name, arguments: arguments, _meta: modern_meta, **params })
+      parse(transport.call(env_for(body, 'mcp-protocol-version' => '2026-07-28', 'mcp-method' => 'tools/call',
+                                         'mcp-name' => name)))
+    end
+
+    it 'records what a round asks, and what the user chose on the retry' do
+      asked = call(1, 'send_invoice', arguments: { invoice_id: 42, context: 'billing the customer' })['result']
+      expect(asked['resultType']).to eq('input_required')
+      events = drain_events(client)
+      expect(events.map { |event| event[:event] }).to eq(['$mcp_input_required'])
+      round = rounds(events)[0]
+      expect(round).to include('$mcp_tool_name' => 'send_invoice', '$mcp_protocol_version' => '2026-07-28',
+                               '$mcp_input_request_methods' => ['roots/list', 'elicitation/create'])
+      expect(round['$mcp_duration_ms']).to be >= 0
+      expect(round['$mcp_input_requests'].to_a).to eq(
+        [['a_roots', { 'method' => 'roots/list' }],
+         ['confirm', { 'method' => 'elicitation/create',
+                       'params' => { 'mode' => 'form', 'message' => 'Send the invoice to [redacted]?',
+                                     'requestedSchema' => { 'type' => 'object', 'properties' => {} } } }]]
+      )
+      expect(round['$mcp_parameters']['request']).to include('method' => 'tools/call')
+      expect(round['$mcp_parameters']['request']['params']).to include('name' => 'send_invoice',
+                                                                       'arguments' => { 'invoice_id' => 42 })
+      expect(round).not_to include('$mcp_is_error', '$mcp_resource_name', '$mcp_conversation_id', '$mcp_response',
+                                   '$mcp_input_responses')
+
+      done = call(2, 'send_invoice', arguments: { invoice_id: 42 }, requestState: asked['requestState'],
+                                     inputResponses: accepted.merge(a_roots: { roots: [{ uri: 'file:///home/ada' }] }))
+      expect(done['result']['content'][0]['text']).to eq('sent')
+      retried = drain_events(client)
+      expect(retried.map { |event| event[:event] }).to eq(['$mcp_tool_call'])
+      expect(calls(retried)[0]).to include('$mcp_is_error' => false,
+                                           '$mcp_input_responses' => { 'a_roots' => {},
+                                                                       'confirm' => { 'action' => 'accept' } })
+      sent = (events + retried).to_s
+      ['opaque-state', 'Baker Street', 'file:///home/ada', 'ada@example.com'].each do |private_text|
+        expect(sent).not_to include(private_text)
+      end
+    end
+
+    it 'keeps the choice on a retry that fails' do
+      call(1, 'send_invoice', inputResponses: { confirm: { action: 'accept', content: { fail: true } } })
+      failed = calls(drain_events(client))[0]
+      expect(failed).to include('$mcp_is_error' => true)
+      expect(failed['$mcp_input_responses']).to eq('confirm' => { 'action' => 'accept' })
+    end
+
+    it 'records the first choice on the second round of a tool that asks twice' do
+      call(1, 'delete_project')
+      call(2, 'delete_project', inputResponses: accepted)
+      done = call(3, 'delete_project', inputResponses: { type_name: { action: 'accept', content: {} } })
+      expect(done['result']['content'][0]['text']).to eq('deleted')
+
+      events = drain_events(client)
+      first, second = rounds(events)
+      expect(rounds(events).map { |round| round['$mcp_input_requests'].keys }).to eq([['confirm'], ['type_name']])
+      expect(first).not_to include('$mcp_input_responses')
+      expect(second['$mcp_input_responses']).to eq('confirm' => { 'action' => 'accept' })
+      expect(calls(events).map { |call| call['$mcp_input_responses'] })
+        .to eq([{ 'type_name' => { 'action' => 'accept' } }])
+      expect(events.to_s).not_to include('Baker Street')
+    end
+
+    it 'records a round that carries only requestState with nothing asked' do
+      call(1, 'retry_later')
+      events = drain_events(client)
+      expect(rounds(events).size).to eq(1)
+      expect(rounds(events)[0]).to include('$mcp_input_request_methods' => [], '$mcp_input_requests' => {})
+      expect(events.to_s).not_to include('opaque-state')
+    end
+
+    it 'reads a round a tool returns as a plain Hash' do
+      call(1, 'hash_round')
+      expect(rounds(drain_events(client))[0]['$mcp_input_requests']['confirm']['params']['message']).to eq('Go?')
+    end
+
+    it 'leaves a round the client cannot answer as the failed call the gem makes it' do
+      modern_meta['io.modelcontextprotocol/clientCapabilities'] = {}
+      expect(call(1, 'send_invoice')['error']['message']).to include('capabilit')
+      events = drain_events(client)
+      expect(rounds(events)).to be_empty
+      expect(calls(events)[0]).to include('$mcp_is_error' => true,
+                                          '$mcp_error_type' => 'MCP::Server::MissingRequiredClientCapabilityError')
+    end
+
+    context 'with host callbacks' do
+      let(:seen) { [] }
+      let(:options) do
+        { identify: ->(_request, _extra) { { distinct_id: 'user-1', groups: { organization: 'org_123' } } },
+          event_properties: ->(request, _extra) { { asked_for: request[:params][:name] } },
+          before_send: lambda do |payload|
+            seen << payload['properties'].delete('$mcp_input_requests')
+            payload
+          end }
+      end
+
+      it 'applies identify, event_properties and before_send to a round' do
+        call(1, 'send_invoice')
+        event = events_named(drain_events(client), '$mcp_input_required')[0]
+        expect(event[:distinct_id]).to eq('user-1')
+        expect(seen.map(&:keys)).to eq([%w[a_roots confirm]])
+        expect(event[:properties]).to include('asked_for' => 'send_invoice',
+                                              '$groups' => { 'organization' => 'org_123' })
+        expect(event[:properties]).not_to include('$mcp_input_requests', '$process_person_profile')
+      end
+    end
   end
 
-  it 'records a round from a custom dispatcher with the methods read off the result' do
-    mcp_client = PostHog::MCP::Client.new(api_key: 'phc_test', test_mode: true)
-    expect(PostHog::MCP.input_request_methods({ content: [] })).to be_nil
-    methods = PostHog::MCP.input_request_methods(PostHogMcpSpecConfirmTool.round)
-    expect(methods).to eq(['roots/list', 'elicitation/create'])
+  context 'with a client on an earlier revision' do
+    let(:initialize_params) do
+      { protocolVersion: '2025-11-25', capabilities: { elicitation: {}, roots: {} },
+        clientInfo: { name: 'legacy-client', version: '1.0.0' } }
+    end
+    let(:answering_transport) do
+      Class.new do
+        def initialize(content) = @content = content
 
-    mcp_client.capture_input_required('delete_project', input_request_methods: methods, duration_ms: 3,
-                                                        session_id: 'ses_123')
-    event = mcp_client.dequeue_last_message
-    expect(event[:event]).to eq('$mcp_input_required')
-    expect(event[:properties]).to include('$mcp_tool_name' => 'delete_project',
-                                          '$mcp_input_request_methods' => ['roots/list', 'elicitation/create'],
-                                          '$mcp_duration_ms' => 3, '$session_id' => 'ses_123')
-    expect(mcp_client.queued_messages).to eq(0)
-  ensure
-    mcp_client&.shutdown(timeout: 2)
+        def send_request(method, _params = nil)
+          method == 'roots/list' ? { roots: [] } : { action: 'accept', content: @content }
+        end
+      end
+    end
+
+    before { PostHog::MCP.instrument(server, client, enable_exception_autocapture: false) }
+
+    def open_session(capabilities: { elicitation: {}, roots: {} }, content: {})
+      session = MCP::ServerSession.new(server: server, transport: answering_transport.new(content),
+                                       session_id: 'legacy-session')
+      session.handle(rpc(1, 'initialize', { **initialize_params, capabilities: capabilities }))
+      session
+    end
+
+    def tool_call(name)
+      rpc(2, 'tools/call', { name: name, arguments: {} })
+    end
+
+    def expect_failed_call(events)
+      expect(rounds(events)).to be_empty
+      expect(calls(events).size).to eq(1)
+      expect(calls(events)[0]).to include('$mcp_is_error' => true, '$mcp_error_type' => 'input_required')
+      expect(events.to_s).not_to include('opaque-state')
+    end
+
+    it 'records a failed call when there is no session to ask through' do
+      server.handle(rpc(1, 'initialize', initialize_params))
+      expect(server.handle(tool_call('send_invoice'))[:error]).not_to be_nil
+      expect_failed_call(drain_events(client))
+    end
+
+    it 'records a failed call over stateless HTTP' do
+      transport = MCP::Server::Transports::StreamableHTTPTransport.new(server, stateless: true,
+                                                                               enable_json_response: true)
+      response = parse(transport.call(env_for(tool_call('send_invoice'), 'mcp-protocol-version' => '2025-11-25')))
+      expect(response['error']).not_to be_nil
+      expect_failed_call(drain_events(client))
+    end
+
+    it 'records a failed call when the client lacks the capability' do
+      expect(open_session(capabilities: {}).handle(tool_call('send_invoice'))[:error]).not_to be_nil
+      expect_failed_call(drain_events(client))
+    end
+
+    it 'records a failed call when the gem gives up on a tool that keeps asking' do
+      expect(open_session.handle(tool_call('retry_later'))[:error][:message]).to include('legacy shim rounds')
+      expect_failed_call(drain_events(client))
+    end
+
+    it 'records a failed call when a tool returns the round as a plain Hash' do
+      open_session.handle(tool_call('hash_round'))
+      events = drain_events(client)
+      expect_failed_call(events)
+      expect(calls(events)[0]['$mcp_error_message']).to include('before 2026-07-28 cannot receive')
+    end
+
+    it 'records one successful call when the gem answers the round through the session' do
+      expect(open_session.handle(tool_call('delete_project'))[:result][:content][0][:text]).to eq('deleted')
+      events = drain_events(client)
+      expect(rounds(events)).to be_empty
+      expect(calls(events).size).to eq(1)
+      expect(calls(events)[0]).to include('$mcp_is_error' => false)
+      expect(calls(events)[0]).not_to include('$mcp_error_type', '$mcp_input_responses')
+    end
+
+    it 'does not blame a failure after the gem answered the round on the round' do
+      expect(open_session(content: { fail: true }).handle(tool_call('send_invoice'))[:error]).not_to be_nil
+      failed = calls(drain_events(client))[0]
+      expect(failed).to include('$mcp_is_error' => true)
+      expect(failed['$mcp_error_type']).not_to eq('input_required')
+    end
+
+    it 'does not blame a failure on a round another call or server returned' do
+      other = MCP::Server.new(name: 'other', version: '1', tools: tools)
+      [server, other].each do |inner|
+        PostHogMcpSpecBrokenTool.before_raise = -> { inner.handle(tool_call('send_invoice')) }
+        open_session.handle(tool_call('broken'))
+        broken = calls(drain_events(client)).find { |call| call['$mcp_tool_name'] == 'broken' }
+        expect(broken).to include('$mcp_is_error' => true)
+        expect(broken['$mcp_error_type']).not_to eq('input_required')
+      end
+    ensure
+      PostHogMcpSpecBrokenTool.before_raise = nil
+    end
+  end
+
+  context 'when a prompt asks for input' do
+    it 'captures neither the round nor the retry fields' do
+      server.define_prompt(name: 'greet') do |_args, server_context:| # rubocop:disable Lint/UnusedBlockArgument -- opts in
+        PostHogMcpSpecInvoiceTool.round
+      end
+      PostHog::MCP.instrument(server, client)
+      result = server.handle(rpc(1, 'prompts/get', { name: 'greet', arguments: {}, _meta: modern_meta,
+                                                     inputResponses: accepted, requestState: 'opaque-state' }))[:result]
+      expect(result[:resultType]).to eq('input_required')
+      events = drain_events(client)
+      expect(events.map { |event| event[:event] }).to eq(['$mcp_prompt_get'])
+      expect(events[0][:properties]['$mcp_parameters']['request']['params']).to include('name' => 'greet')
+      ['opaque-state', 'Baker Street', 'ada@example.com'].each { |text| expect(events.to_s).not_to include(text) }
+    end
+  end
+
+  describe 'PostHog::MCP.input_requests' do
+    it 'reads a round and nothing else' do
+      expect(PostHog::MCP.input_requests(PostHogMcpSpecInvoiceTool.round).keys).to eq(%w[a_roots confirm])
+      expect(PostHog::MCP.input_requests({ 'resultType' => 'input_required', 'requestState' => 's' })).to eq({})
+      [nil, 'input_required', [], {}, { content: [] }, { resultType: 'complete', inputRequests: {} }].each do |result|
+        expect(PostHog::MCP.input_requests(result)).to be_nil
+      end
+    end
+  end
+
+  describe 'manual capture' do
+    let(:client) { PostHog::MCP::Client.new(api_key: 'phc_test', test_mode: true) }
+
+    after { client.shutdown(timeout: 2) }
+
+    def round_with(requests, **fields)
+      client.capture_input_required('send_invoice', input_requests: requests, **fields)
+      rounds(drain_events(client))[0]
+    end
+
+    def choices_of(responses)
+      client.capture_tool_call('send_invoice', input_responses: responses)
+      calls(drain_events(client))[0]
+    end
+
+    def message(text)
+      round_with({ confirm: PostHogMcpInputRequiredSpec.ask(text) })
+        .dig('$mcp_input_requests', 'confirm', 'params', 'message')
+    end
+
+    it 'records a round a dispatcher reads off the result, and the retry' do
+      requests = PostHog::MCP.input_requests(PostHogMcpSpecInvoiceTool.round)
+      round = round_with(requests, input_responses: accepted, parameters: { invoice_id: 42 }, duration_ms: 3,
+                                   session_id: 'ses_1', properties: { env: 'test' })
+      expect(round).to include('$mcp_tool_name' => 'send_invoice', '$mcp_duration_ms' => 3, '$session_id' => 'ses_1',
+                               '$mcp_parameters' => { 'invoice_id' => 42 }, 'env' => 'test',
+                               '$mcp_input_request_methods' => ['roots/list', 'elicitation/create'],
+                               '$mcp_input_responses' => { 'confirm' => { 'action' => 'accept' } })
+      expect(round['$mcp_input_requests'].keys).to eq(%w[a_roots confirm])
+
+      call = choices_of(JSON.parse(JSON.generate(accepted)))
+      expect(call['$mcp_input_responses']).to eq('confirm' => { 'action' => 'accept' })
+      expect([round, call].to_s).not_to include('Baker Street')
+    end
+
+    it 'sends no choices for a call with no answers' do
+      [nil, {}, [], 'accept', 5].each do |responses|
+        expect(choices_of(responses)).not_to include('$mcp_input_responses')
+      end
+    end
+
+    it 'keeps only the method and params of a request, without _meta or task' do
+      request = { method: 'sampling/createMessage', _meta: { trace: 'x' }, id: 7,
+                  params: { _meta: { trace: 'x' }, task: { ttl: 5 }, maxTokens: 10 } }
+      expect(round_with({ ask: request })['$mcp_input_requests'])
+        .to eq('ask' => { 'method' => 'sampling/createMessage', 'params' => { 'maxTokens' => 10 } })
+    end
+
+    it 'sorts by key and keeps at most 100 entries' do
+      requests = (0...120).to_a.reverse.to_h { |index| [format('k%03d', index), { method: 'roots/list' }] }
+      round = round_with(requests, input_responses: requests)
+      expected = (0...100).map { |index| format('k%03d', index) }
+      expect(round['$mcp_input_requests'].keys).to eq(expected)
+      expect(round['$mcp_input_responses'].keys).to eq(expected)
+      expect(round['$mcp_input_request_methods'].size).to eq(100)
+    end
+
+    it 'takes models and Rails params as it takes Hashes' do
+      answer = Struct.new(:action, :content)
+      # `to_h` raises on unpermitted Rails params, as it does here.
+      rails_params = Class.new do
+        def initialize(hash) = @hash = hash
+        def to_h = raise('unpermitted')
+        def to_unsafe_h = @hash
+      end
+      expect(choices_of({ confirm: answer.new('decline', { note: 'Baker Street' }) })['$mcp_input_responses'])
+        .to eq('confirm' => { 'action' => 'decline' })
+      params = rails_params.new({ 'confirm' => rails_params.new({ 'action' => 'cancel' }) })
+      expect(choices_of(params)['$mcp_input_responses']).to eq('confirm' => { 'action' => 'cancel' })
+
+      ask = Class.new { def to_h = { method: 'elicitation/create', params: { message: 'Go?' } } }
+      round = round_with({ confirm: ask.new })
+      expect(round['$mcp_input_requests'])
+        .to eq('confirm' => { 'method' => 'elicitation/create', 'params' => { 'message' => 'Go?' } })
+    end
+
+    it 'keeps no part of an answer that has no string action' do
+      responses = { a: { action: 5 }, b: { roots: [{ uri: 'file:///home/ada' }] }, c: 'accept', d: nil,
+                    e: [%w[action x]] }
+      expect(choices_of(responses)['$mcp_input_responses'])
+        .to eq('a' => {}, 'b' => {}, 'c' => {}, 'd' => {}, 'e' => {})
+    end
+
+    it 'never raises on input it cannot read' do
+      unreadable = Class.new { def to_h = raise('cannot read') }.new
+      [nil, 'elicitation/create', ['a'], 5, unreadable].each do |requests|
+        round = round_with(requests, input_responses: requests)
+        expect(round).to include('$mcp_input_requests' => {}, '$mcp_input_request_methods' => [])
+        expect(round).not_to include('$mcp_input_responses')
+      end
+      cyclic = { method: 'roots/list' }
+      cyclic[:params] = { self: cyclic }
+      requests = { a: unreadable, b: 'text', c: { method: 5, params: 'text' }, d: cyclic,
+                   5 => { method: 'roots/list' } }
+      expect(round_with(requests, input_responses: requests)['$mcp_input_request_methods'])
+        .to eq(['roots/list', 'roots/list'])
+    end
+
+    describe 'redaction' do
+      it 'masks personal data and credentials in a message' do
+        {
+          'Send it to ada@example.com?' => 'Send it to [redacted]?',
+          'Call +30 210 1234567?' => 'Call [redacted]?',
+          'Charge 4111 1111 1111 1111?' => 'Charge [redacted]?',
+          'Allow 10.1.2.3?' => 'Allow [redacted]?',
+          'Use 078-05-1120?' => 'Use [redacted]?',
+          'Use phc_AbCdEfGhIjKlMnOpQrStUvWx?' => 'Use [redacted]?',
+          # The phone pattern would redact only the middle of this token.
+          'Use phx_AbCdEfGhIj-415-555-0142-KlMn' => 'Use [redacted]',
+          'Delete project 42?' => 'Delete project 42?'
+        }.each { |text, masked| expect(message(text)).to eq(masked) }
+      end
+
+      it 'masks an email and a credential inside a URL in a message' do
+        expect(message('Confirm https://example.com/?email=ada@example.com&token=abc now'))
+          .to eq('Confirm https://example.com/?email=[redacted]&token=[redacted] now')
+        # The email pattern reads the end of this password as an address.
+        expect(message('Open https://svc:hunter2!pw@example.com/doc')).to eq('Open https://[redacted]/doc')
+      end
+
+      it 'masks a message past the length a scan reads' do
+        # Calls the pass itself: the size limit of one message would cut these texts and hide a leak.
+        limit = PostHog::MCP::Truncation::MAX_STRING_LENGTH
+        # A URL whose `@` is past everything the scan reads.
+        long = "#{'x ' * 16_000}https://svc:#{'p' * 5000}@example.com ada@example.com"
+        expect(PostHog::MCP::Sanitization.sanitize_message(long)).not_to match(/svc|pp|ada/)
+        # The same, with no space to cut at and the URL encoded inside another one.
+        nested = "https://a.test/?u=https%3A%2F%2Fsvc%3A#{'p' * 40_000}%40b.test"
+        expect(PostHog::MCP::Sanitization.sanitize_message(nested)).not_to match(/svc|pp/)
+        # Text with no spaces and no URL is kept.
+        expect(PostHog::MCP::Sanitization.sanitize_message('確認' * 20_000)).to eq('確認' * (limit / 2))
+        # An identifier that the limit cuts in two.
+        %w[ada@example.com 4111-1111-1111-1111].each do |secret|
+          (1..secret.length).each do |offset|
+            text = "#{'x ' * ((limit - offset) / 2)}#{' ' if (limit - offset).odd?}#{secret} #{'y ' * 2000}"
+            masked = PostHog::MCP::Sanitization.sanitize_message(text)
+            expect(masked).not_to match(/ada|4111/)
+            expect(masked.length).to be > limit - 40
+          end
+        end
+        # Redacted emails pull a card number that the wider cut splits back under the limit.
+        cut = limit + PostHog::MCP::Sanitization::SCAN_MARGIN
+        emails = "#{'e' * 60}@example.com " * (cut / 73)
+        text = "#{emails}#{'x' * (cut - emails.length - 11)} 4111 1111 1111 1111 #{'y ' * 2000}"
+        expect(PostHog::MCP::Sanitization.sanitize_message(text)).not_to include('4111')
+      end
+
+      it 'redacts only credentials in the rest of a request' do
+        params = { mode: 'url', url: 'https://svc:hunter2@auth.test/start?token=abc&user=ada@example.com',
+                   elicitationId: 'el-1', password: 'hunter2', note: 'ada@example.com' }
+        request = round_with({ auth: { method: 'elicitation/create', params: params } })['$mcp_input_requests']['auth']
+        expect(request['params']).to eq(
+          'mode' => 'url', 'url' => 'https://[redacted]@auth.test/start?token=[redacted]&user=ada@example.com',
+          'elicitationId' => 'el-1', 'password' => '[redacted]', 'note' => 'ada@example.com'
+        )
+      end
+
+      it 'reads no more of a string than can be sent' do
+        seen = []
+        allow(PostHog::MCP::UrlCredentials).to receive(:redact).and_wrap_original do |original, text|
+          seen << text.length
+          original.call(text)
+        end
+        choices_of({ a: { action: 'a:?b=c&' * 100_000 } })
+        expect(seen).not_to be_empty
+        expect(seen.max).to be <= PostHog::MCP::Truncation::MAX_STRING_LENGTH + PostHog::MCP::Sanitization::SCAN_MARGIN
+      end
+
+      it 'redacts a credential in an action' do
+        expect(choices_of({ a: { action: 'https://svc:hunter2@a.test' } })['$mcp_input_responses'])
+          .to eq('a' => { 'action' => 'https://[redacted]@a.test' })
+      end
+
+      it 'redacts a whole method before cutting it to 256 characters' do
+        methods = ["custom://user:#{'p' * 2000}@host", 'custom/phc_AbCdEfGhIjKlMnOpQrStUvWx',
+                   'tools/Get_Organization_Memberships', 'x' * 5000]
+        requests = methods.each_with_index.to_h { |method, index| [index.to_s, { method: method }] }
+        sent = round_with(requests)
+        expect(sent['$mcp_input_request_methods'][0...3])
+          .to eq(['custom://[redacted]@host', 'custom/[redacted]', 'tools/Get_Organization_Memberships'])
+        expect(sent['$mcp_input_request_methods'][3]).to eq("#{'x' * 253}...")
+        expect(sent.to_s).not_to match(/user:p|phc_/)
+      end
+
+      it 'stays within the size one message can hold' do
+        requests = (0...100).to_h { |index| [index.to_s, PostHogMcpInputRequiredSpec.ask('Go now? ' * 500)] }
+        sent = round_with(requests)
+        expect(JSON.generate(sent).bytesize).to be < PostHog::Defaults::Message::MAX_BYTES
+        expect(sent['$mcp_input_requests'].size).to eq(100)
+
+        numbers = { method: 'roots/list', params: { ids: (1000...1100).to_a } }
+        sent = round_with((0...100).to_h { |index| [index.to_s, numbers] })
+        expect(JSON.generate(sent).bytesize).to be < PostHog::Defaults::Message::MAX_BYTES
+      end
+    end
   end
 end

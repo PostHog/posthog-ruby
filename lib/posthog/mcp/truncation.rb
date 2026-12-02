@@ -53,7 +53,8 @@ module PostHog
       # `capture_tool_call`): a large numeric array cannot be shrunk by string
       # trimming, so it must take part in depth/breadth reduction or the core
       # client drops the whole message at batch time.
-      NORMALIZED_FIELDS = %w[parameters response identify_actor_data error properties].freeze
+      NORMALIZED_FIELDS = %w[parameters response input_requests input_responses identify_actor_data error
+                             properties].freeze
 
       module_function
 
@@ -129,6 +130,13 @@ module PostHog
         return value unless value.is_a?(String) && value.length > max_length
 
         value[0, max_length] + TRUNCATION_SUFFIX
+      end
+
+      # At most {MAX_METADATA_LENGTH} characters, the suffix included.
+      def truncate_method(method)
+        return method unless method.is_a?(String) && method.length > MAX_METADATA_LENGTH
+
+        method[0, MAX_METADATA_LENGTH - TRUNCATION_SUFFIX.length] + TRUNCATION_SUFFIX
       end
 
       def truncate_stack_frames(frames)
@@ -312,6 +320,9 @@ module PostHog
           result[key] = truncate_string(result[key], max_length) if result[key].is_a?(String)
         end
 
+        if result['input_request_methods'].is_a?(Array)
+          result['input_request_methods'] = result['input_request_methods'].map { |method| truncate_method(method) }
+        end
         result['error'] = truncate_exception_list(result['error']) if result['error'].is_a?(Hash)
         result['response'] = truncate_response_content(result['response']) unless result['response'].nil?
 

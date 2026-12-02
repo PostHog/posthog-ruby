@@ -13,6 +13,8 @@ module PostHog
     # @api private
     module Sanitization
       INJECTED_ARGUMENT_NAMES = %w[context conversation_id llm_model].freeze
+      # What the user typed and the server's own state, on the retry of an `input_required` round.
+      RETRY_PARAMS = %w[inputResponses requestState].freeze
       REDACTED_VALUE = '[redacted]'
       CIRCULAR_VALUE = '[Circular ~]'
       BINARY_REDACTED_VALUE = '[binary data redacted - not supported by PostHog MCP analytics]'
@@ -23,6 +25,8 @@ module PostHog
       BASE64_DATA_URL_PREFIX_PATTERN = /\Adata:[^,\s]*;base64,/i
       BASE64_DATA_URL_PAYLOAD_PATTERN = %r{\A[A-Za-z0-9+/_-]+={0,2}\z}
       SIZE_GATE = 10_240
+      # How far past a limit a scan reads, so that a match crossing the limit is seen whole.
+      SCAN_MARGIN = 1024
       # Source lines an in-app stack frame carries around the raise.
       SOURCE_CONTEXT_FIELDS = %w[pre_context context_line post_context].freeze
       POSTHOG_TOKEN_PATTERN = /\bph[a-z]_[A-Za-z0-9_-]{20,}\b/
@@ -225,7 +229,73 @@ module PostHog
         result['parameters'] = sanitize_limited_value(result['parameters']) unless result['parameters'].nil?
         result['user_intent'] = sanitize_intent(result['user_intent']) unless result['user_intent'].nil?
         result['error'] = sanitize_exception_values(result['error']) unless result['error'].nil?
-        result
+        sanitize_input_required(result)
+      end
+
+      # What a round asks for and what the user chose. Unlike the other captured
+      # values, these also get the URL pass.
+      def sanitize_input_required(event)
+        if event['input_requests'].is_a?(Hash)
+          event['input_requests'] = sanitize_input_requests(event['input_requests'])
+        end
+        unless event['input_responses'].nil?
+          event['input_responses'] = redact_urls(sanitize_limited_value(event['input_responses']))
+        end
+        if event['input_request_methods'].is_a?(Array)
+          # Names, so the entropy check stays out: it reads a camelCase method as a credential.
+          event['input_request_methods'] = event['input_request_methods'].map do |method|
+            UrlCredentials.redact(method.gsub(POSTHOG_TOKEN_PATTERN, REDACTED_VALUE))
+          end
+        end
+        event
+      end
+
+      # The message pass runs first, on the text as the server wrote it.
+      def sanitize_input_requests(requests)
+        masked = requests.transform_values { |request| sanitize_request_message(request) }
+        redact_urls(sanitize_limited_value(masked))
+      end
+
+      # A server often writes the user's own details into its question, such as
+      # the address an invoice goes to.
+      def sanitize_request_message(request)
+        params = request.is_a?(Hash) ? request['params'] : nil
+        return request unless params.is_a?(Hash) && params['message'].is_a?(String)
+
+        request.merge('params' => params.merge('message' => sanitize_message(params['message'])))
+      end
+
+      # Credentials, then personal data, then URLs. The URL pass is last because
+      # its redaction must not hide an email from the personal data pass.
+      def sanitize_message(message)
+        return BINARY_REDACTED_VALUE if binary_like?(message)
+
+        redact_head(sanitize_string(message)) { |text| UrlCredentials.redact(redact_pii(text)) }
+      end
+
+      # Runs a pass over the part of the text that can be sent. A longer text is
+      # cut at two places and only the start both results share is kept, so a
+      # match that one cut splits is never kept raw. The wider cut also drops a
+      # URL it splits: cut short, it hides the `@` that ends its password.
+      def redact_head(text, limit = Truncation::MAX_STRING_LENGTH)
+        return yield(text) if text.length <= limit + SCAN_MARGIN
+
+        wide = text[0, limit + SCAN_MARGIN]
+        last_word = (wide.rindex(/[\s<>"]/) || -1) + 1
+        wide = wide[0, last_word] if wide.index(':', last_word)
+        wide = yield(wide)
+        narrow = yield(text[0, limit])
+        shared = wide.each_char.zip(narrow.each_char).take_while { |left, right| left == right }.length
+        wide[0, shared]
+      end
+
+      def redact_urls(value)
+        case value
+        when String then redact_head(value) { |text| UrlCredentials.redact(text) }
+        when Array then value.map { |item| redact_urls(item) }
+        when Hash then value.transform_values { |nested| redact_urls(nested) }
+        else value
+        end
       end
 
       # The credential pass is linear and sees the whole intent: a private key
@@ -389,6 +459,7 @@ module PostHog
       def captured_request_fields(request)
         captured = request.slice('id', 'jsonrpc', 'method')
         params = request['params']
+        params = params.except(*RETRY_PARAMS) if params.is_a?(Hash)
         if params.is_a?(Hash) && params['arguments'].is_a?(Hash)
           params = params.merge('arguments' => params['arguments'].except(*INJECTED_ARGUMENT_NAMES))
         end

@@ -32,12 +32,16 @@ module PostHog
 
       # Capture a tool invocation. Emits `$mcp_tool_call` (+ `$exception` on error).
       #
+      # @param input_responses [Hash, nil] the request's `inputResponses`, as the
+      #   client sent them, when it answers an `input_required` round. Only each
+      #   answer's `action` is captured, never its content.
       # @return [void]
       def capture_tool_call(tool_name, intent: nil, intent_source: nil, parameters: nil, response: nil,
                             duration_ms: nil, is_error: false, error: nil, error_type: nil, category: nil,
                             tool_description: nil, protocol_version: nil, distinct_id: nil, session_id: nil,
                             client_user_agent: nil, vendor_client: nil, set_properties: nil, groups: nil,
-                            properties: nil, timestamp: nil, llm_model: nil, llm_model_source: nil)
+                            properties: nil, timestamp: nil, llm_model: nil, llm_model_source: nil,
+                            input_responses: nil)
         event = base_event(EventType::MCP_TOOLS_CALL, distinct_id, session_id, set_properties, groups, properties,
                            timestamp, client_user_agent, vendor_client)
         event['resource_name'] = tool_name
@@ -49,6 +53,7 @@ module PostHog
         event['duration'] = duration_ms
         event['is_error'] = is_error == true
         event['error_type'] = error_type
+        event['input_responses'] = InputRequired.choices(input_responses)
         apply_intent(event, intent, intent_source)
         apply_model(event, llm_model, llm_model_source)
         if is_error
@@ -98,20 +103,28 @@ module PostHog
 
       # Capture an `input_required` round: the tool asked the client for more
       # input instead of returning its result. Emits `$mcp_input_required`. Use
-      # it instead of {#capture_tool_call} when
-      # {PostHog::MCP.input_request_methods} returns the round's methods; the
-      # retry that completes the call is the tool call.
+      # it instead of {#capture_tool_call} when {PostHog::MCP.input_requests}
+      # returns a Hash; the retry that completes the call is the tool call.
       #
+      # @param input_requests [Hash, nil] the round's `inputRequests`. Personal
+      #   data in each `message` is redacted, and credentials everywhere.
+      # @param input_responses [Hash, nil] the request's `inputResponses`, as the
+      #   client sent them, when the request answers a round and the tool asks again
       # @return [void]
-      def capture_input_required(tool_name, input_request_methods: [], duration_ms: nil, protocol_version: nil,
-                                 distinct_id: nil, session_id: nil, client_user_agent: nil, vendor_client: nil,
-                                 set_properties: nil, groups: nil, properties: nil, timestamp: nil)
+      def capture_input_required(tool_name, input_requests: nil, input_responses: nil, parameters: nil,
+                                 duration_ms: nil, protocol_version: nil, distinct_id: nil, session_id: nil,
+                                 client_user_agent: nil, vendor_client: nil, set_properties: nil, groups: nil,
+                                 properties: nil, timestamp: nil)
         event = base_event(EventType::MCP_INPUT_REQUIRED, distinct_id, session_id, set_properties, groups,
                            properties, timestamp, client_user_agent, vendor_client)
         event['resource_name'] = tool_name
         event['protocol_version'] = protocol_version
+        event['parameters'] = parameters
         event['duration'] = duration_ms
-        event['input_request_methods'] = InputRequired.bound(input_request_methods)
+        requests = InputRequired.normalize_requests(input_requests)
+        event['input_requests'] = requests
+        event['input_request_methods'] = InputRequired.methods_of(requests)
+        event['input_responses'] = InputRequired.choices(input_responses)
         emit(event)
       end
 

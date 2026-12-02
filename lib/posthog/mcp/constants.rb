@@ -59,6 +59,8 @@ module PostHog
       ERROR_MESSAGE = '$mcp_error_message'
       ERROR_TYPE = '$mcp_error_type'
       INPUT_REQUEST_METHODS = '$mcp_input_request_methods'
+      INPUT_REQUESTS = '$mcp_input_requests'
+      INPUT_RESPONSES = '$mcp_input_responses'
       IS_ERROR = '$mcp_is_error'
       INTENT = '$mcp_intent'
       INTENT_SOURCE = '$mcp_intent_source'
