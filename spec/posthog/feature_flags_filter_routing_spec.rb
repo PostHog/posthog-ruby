@@ -18,8 +18,8 @@ module PostHog
       Client.new(api_key: API_KEY, personal_api_key: API_KEY, test_mode: true)
     end
 
-    def flag(property, aggregation: nil)
-      filters = { groups: [{ properties: [property], rollout_percentage: 100 }] }
+    def flag(property, aggregation: nil, **condition)
+      filters = { groups: [{ properties: [property], rollout_percentage: 100 }.merge(condition)] }
       filters[:aggregation_group_type_index] = aggregation unless aggregation.nil?
       { id: 1, key: 'flag', active: true, filters: filters }
     end
@@ -63,6 +63,37 @@ module PostHog
                                       person_property_keys_known_absent: ['plan'])
 
         expect(result).to eq([true, nil])
+      end
+    end
+
+    describe "a condition that overrides the flag's aggregation" do
+      let(:conflicting) do
+        { groups: { organization: 'acme' }, person_properties: { tier: 'free' },
+          group_properties: { organization: { tier: 'enterprise' } } }
+      end
+
+      it 'routes an index-less group filter in a group condition of a person flag to that group' do
+        definition = flag(tier('exact', 'enterprise'), aggregation_group_type_index: 0)
+
+        expect(evaluate(definition, **conflicting)).to eq([true, nil])
+        expect(FeatureFlagsPoller.definition_unresolved_reason(Utils.deep_symbolize_keys(definition), {}, {},
+                                                               group_type_mapping)).to be_nil
+      end
+
+      it 'reads person properties for a person filter in a group condition of a person flag' do
+        definition = flag({ key: 'tier', operator: 'exact', value: 'free', type: 'person' },
+                          aggregation_group_type_index: 0)
+
+        expect(evaluate(definition, **conflicting)).to eq([true, nil])
+      end
+
+      it 'is unsupported_definition for an index-less group filter in a person condition of a group flag' do
+        definition = flag(tier('exact', 'enterprise'), aggregation: 0, aggregation_group_type_index: nil)
+
+        expect(evaluate(definition, **conflicting)).to eq([nil, UnresolvedFlagReason::UNSUPPORTED_DEFINITION])
+        expect(FeatureFlagsPoller.definition_unresolved_reason(Utils.deep_symbolize_keys(definition), {}, {},
+                                                               group_type_mapping))
+          .to eq(UnresolvedFlagReason::UNSUPPORTED_DEFINITION)
       end
     end
 
