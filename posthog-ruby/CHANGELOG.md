@@ -1,5 +1,84 @@
 # posthog-ruby
 
+## 3.39.0
+
+### Minor Changes
+
+- 81dccb6: Evaluate early-access feature enrollment locally, so local flag results match /flags. A flag with `feature_enrollment` resolves from the person property `$feature_enrollment/<flag key>` before its holdout and release conditions, and without that property it falls back to /flags (or stays unresolved with `missing_context` in local-only evaluation).
+
+## 3.38.0
+
+### Minor Changes
+
+- 13468cb: `PostHog::MCP` is now supported. It no longer prints an experimental warning to stderr when you require it or call `instrument`, and `PostHog::MCP::EXPERIMENTAL_NOTICE` is removed.
+
+## 3.37.1
+
+### Patch Changes
+
+- 8d096fb: Local flag evaluation now treats a `flag_evaluates_to` leaf inside a cohort as a non-match, as the flags service does, instead of falling back to the server. A negated leaf matches. A cohort flag leaf whose key isn't a string or number makes the cohort fall back to the server, wherever the leaf sits in the cohort, and a numeric key matches person properties.
+
+## 3.37.0
+
+### Minor Changes
+
+- 4b319f5: `PostHog::MCP` no longer sends a standalone `$identify` event. Every event already carries the identity your `identify` option resolves, as its `distinct_id`, `$set`, and `$groups`, and `$exception` now carries `$set` too.
+
+## 3.36.0
+
+### Minor Changes
+
+- 3abe395: `PostHog::MCP` groups Claude, Cursor, and OpenAI hosted connector calls by the conversation id each client sends in `_meta` (`com.anthropic/session`, `gen_ai.conversation.id`, and `openai/session`), so their sessions survive with the injected `conversation_id` turned off. These clients still get a conversation handle when they send no id.
+- fbbe32c: `PostHog::MCP` groups ChatGPT, Codex, and VS Code calls by the conversation id each client sends in `_meta`, and every event now carries `$mcp_session_source`. The id is never sent itself, not even in `$mcp_parameters`, so the request your `identify` and `event_properties` callbacks receive no longer has that `_meta` key. ChatGPT is no longer advertised or minted a `conversation_id`, and neither is a call whose session the transport already carries. On HTTP, a request that carries no session, including every 2026-07-28 request, gets a `$session_id` of its own instead of the server's or the per-request session the `mcp` gem assigns, and is no longer named after another client's handshake. A custom event captured during a tool call carries the session and identity that call records, including a conversation handle the call delivers.
+
+### Patch Changes
+
+- 2e4a46f: On stdio, `PostHog::MCP` rolls the connection's `$session_id` over for the first tool call that arrives 30 minutes or more after the previous tool call ended. Listings no longer keep the session alive, and every event of a call keeps the session the call arrived with, however long it runs. A custom event captured before the first request now carries the connection's session.
+
+## 3.35.5
+
+### Patch Changes
+
+- 9532ddc: `PostHog::Client.new` no longer raises `NoMethodError` when `Rails` is defined but has no usable logger: before the app boots (`Rails.logger` is `nil`), or when a gem such as `rails-html-sanitizer` defines `Rails` without railties. The default logger now looks up `Rails.logger` on every log call. It writes to `$stderr` until `Rails.logger` is set, then switches to it.
+
+## 3.35.4
+
+### Patch Changes
+
+- 7351215: The default logger (used outside Rails when `PostHog::Logging.logger` isn't set) now writes to `$stderr` instead of `$stdout`, so failed sends can't corrupt a program's stdout, such as a stdio MCP server's JSON-RPC stream. To keep logs on stdout, set `PostHog::Logging.logger = Logger.new($stdout)`.
+- 867628c: In `sync_mode`, `flush(timeout:)` and `shutdown(timeout:)` now honor the timeout. If a request is still in flight when it elapses, they return `false` instead of waiting for the request and its retries to finish. `shutdown` then closes the connection once that request completes. A timed call from an `on_error` callback returns `false` right away instead of raising `ThreadError`. Calls without a timeout behave as before.
+
+## 3.35.3
+
+### Patch Changes
+
+- cc4ca9d: `PostHog::MCP::Analytics#flush` no longer raises into host code or blocks without limit. It waits at most 10 seconds for the client to send its queue, and a failed or timed-out flush is logged instead of raised.
+
+## 3.35.2
+
+### Patch Changes
+
+- 0586335: Local flag evaluation treats a filter type it cannot evaluate, such as a cohort's `person_metadata` filter on first seen, as inconclusive instead of matching it against a person property with the same key. A later condition can still decide the flag, and otherwise it falls back to `/flags`.
+
+## 3.35.1
+
+### Patch Changes
+
+- b0a7eab: Set the gem author to PostHog. The gemspec listed an empty author.
+- b1135df: `Time`, `ActiveSupport::TimeWithZone` and `DateTime` values in event, identify and group properties and in transactional email `template_data` are now sent in UTC with a `Z` suffix, for example `2026-11-23T05:00:15.123Z` instead of `2026-11-23T10:30:15.123+05:30`. The moment in time doesn't change, and PostHog filters and breakdowns behave the same, but a `before_send` hook or downstream export that compares the raw string, or an email template that prints the raw variable (for example `{{ variables.renews_at }}`), sees a different value. `DateTime` values no longer go through ActiveSupport's `to_time`, so Rails 7.x no longer prints its `to_time_preserves_timezone` deprecation warning, and the result no longer depends on the Rails version, that setting or the server's `TZ`. `Date` values are unchanged.
+
+## 3.35.0
+
+### Minor Changes
+
+- fa5f566: Require Ruby 3.2 or later. Ruby 3.0 and 3.1 are end-of-life and CI hasn't tested them. The changelog for 3.0.0 already listed Ruby 3.2 as the minimum, but the gemspec still allowed 3.0. Apps on Ruby 3.0 or 3.1 will keep resolving to the last posthog-ruby release that allowed them.
+
+## 3.34.4
+
+### Patch Changes
+
+- e8568ce: `PostHog::MCP` capture no longer slows down on large agent input. The intent card check is linear in the length of a digit run; a long `context` argument made it quadratic. The intent is scanned only as far as truncation keeps it. Tool parameters are cut to the depth and breadth limits before sanitizing, and a sensitive key is redacted without reading what it holds. What counts as a card, SSN or phone number is unchanged.
+
 ## 3.34.3
 
 ### Patch Changes

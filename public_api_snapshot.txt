@@ -210,7 +210,6 @@ class_method PostHog::MCP::ContextOptions.new(*arg0)
 constant PostHog::MCP::DEFAULT_CONTEXT_PARAMETER_DESCRIPTION: String
 constant PostHog::MCP::DEFAULT_CONVERSATION_ID_DESCRIPTION: String
 constant PostHog::MCP::DEFAULT_MODEL_PARAMETER_DESCRIPTION: String
-constant PostHog::MCP::EXPERIMENTAL_NOTICE: String
 module PostHog::MCP::Event
 constant PostHog::MCP::Event::CUSTOM: String
 constant PostHog::MCP::Event::EXCEPTION: String
@@ -289,6 +288,7 @@ constant PostHog::MCP::Property::RESPONSE: String
 constant PostHog::MCP::Property::SERVER_NAME: String
 constant PostHog::MCP::Property::SERVER_VERSION: String
 constant PostHog::MCP::Property::SESSION_ID: String
+constant PostHog::MCP::Property::SESSION_SOURCE: String
 constant PostHog::MCP::Property::SOURCE: String
 constant PostHog::MCP::Property::TOOL_CATEGORY: String
 constant PostHog::MCP::Property::TOOL_DESCRIPTION: String
@@ -348,6 +348,7 @@ class_method PostHog.capture(*args, **kwargs, &block)
 class_method PostHog.capture_exception(*args, **kwargs, &block)
 class_method PostHog.client()
 class_method PostHog.client=(arg0)
+class_method PostHog.evaluate_flags(*args, **kwargs, &block)
 class_method PostHog.get_all_flags(*args, **kwargs, &block)
 class_method PostHog.get_feature_flag(*args, **kwargs, &block)
 class_method PostHog.group_identify(*args, **kwargs, &block)
