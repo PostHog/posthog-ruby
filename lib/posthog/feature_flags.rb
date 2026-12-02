@@ -182,13 +182,15 @@ module PostHog
       groups = {},
       person_properties = {},
       group_properties = {},
-      _only_evaluate_locally = false
+      _only_evaluate_locally = false,
+      device_id: nil
     )
       flags_data = get_all_flags_and_payloads(
         distinct_id,
         groups,
         person_properties,
-        group_properties
+        group_properties,
+        device_id: device_id
       )
 
       if flags_data.key?(:featureFlagPayloads)
@@ -200,7 +202,7 @@ module PostHog
     end
 
     def get_flags(distinct_id, groups = {}, person_properties = {}, group_properties = {}, flag_keys = nil,
-                  disable_geoip = nil)
+                  disable_geoip = nil, device_id: nil)
       flag_keys = flag_keys.map(&:to_s) if flag_keys.is_a?(Array)
       request_data = {
         distinct_id: distinct_id,
@@ -208,6 +210,8 @@ module PostHog
         person_properties: person_properties,
         group_properties: group_properties
       }
+      device_id = FeatureFlagsPoller.usable_device_id(device_id)
+      request_data[:device_id] = device_id unless device_id.nil?
       request_data[:flag_keys_to_evaluate] = flag_keys if flag_keys && !flag_keys.empty?
       # The flags endpoint treats an omitted/null value as false; serialize that same default explicitly.
       request_data[:geoip_disable] = disable_geoip.nil? ? false : disable_geoip
@@ -248,7 +252,8 @@ module PostHog
       person_properties = {},
       group_properties = {},
       only_evaluate_locally = false,
-      snapshot: nil
+      snapshot: nil,
+      device_id: nil
     )
       key = key.to_s
 
@@ -263,7 +268,7 @@ module PostHog
       unless feature_flag.nil?
         begin
           response = _compute_flag_locally(feature_flag, distinct_id, groups, person_properties, group_properties,
-                                           snapshot: snapshot)
+                                           snapshot: snapshot, device_id: device_id)
           payload = _compute_flag_payload_locally(key, response, snapshot: snapshot) unless response.nil?
           logger.debug "Successfully computed flag locally: #{key} -> #{response}"
         rescue RequiresServerEvaluation, InconclusiveMatchError => e
@@ -293,7 +298,7 @@ module PostHog
         begin
           errors = []
           flags_data = get_all_flags_and_payloads(distinct_id, groups, person_properties, group_properties,
-                                                  only_evaluate_locally, true)
+                                                  only_evaluate_locally, true, device_id: device_id)
           if flags_data.key?(:featureFlags)
             flags = stringify_keys(flags_data[:featureFlags] || {})
             payloads = stringify_keys(flags_data[:featureFlagPayloads] || {})
@@ -347,7 +352,8 @@ module PostHog
       groups = {},
       person_properties = {},
       group_properties = {},
-      only_evaluate_locally = false
+      only_evaluate_locally = false,
+      device_id: nil
     )
       if @quota_limited.true?
         logger.debug 'Not fetching flags from server - quota limited'
@@ -360,7 +366,8 @@ module PostHog
         groups,
         person_properties,
         group_properties,
-        only_evaluate_locally
+        only_evaluate_locally,
+        device_id: device_id
       )
 
       response[:featureFlags]
@@ -372,7 +379,8 @@ module PostHog
       person_properties = {},
       group_properties = {},
       only_evaluate_locally = false,
-      raise_on_error = false
+      raise_on_error = false,
+      device_id: nil
     )
       load_feature_flags
       snapshot = _evaluation_snapshot
@@ -385,7 +393,7 @@ module PostHog
 
       snapshot[:flags].each do |flag|
         match_value = _compute_flag_locally(flag, distinct_id, groups, person_properties, group_properties,
-                                            snapshot: snapshot)
+                                            snapshot: snapshot, device_id: device_id)
         flags[flag[:key]] = match_value
         match_payload = _compute_flag_payload_locally(flag[:key], match_value, snapshot: snapshot)
         payloads[flag[:key]] = match_payload if match_payload
@@ -404,7 +412,8 @@ module PostHog
 
       if fallback_to_server && !only_evaluate_locally
         begin
-          flags_and_payloads = get_flags(distinct_id, groups, person_properties, group_properties)
+          flags_and_payloads = get_flags(distinct_id, groups, person_properties, group_properties,
+                                         device_id: device_id)
           flag_details = flags_and_payloads[:flags]
           errors_while_computing = flags_and_payloads[:errorsWhileComputingFlags] || false
           quota_limited = flags_and_payloads[:quotaLimited]
@@ -467,7 +476,8 @@ module PostHog
       groups = {},
       person_properties = {},
       group_properties = {},
-      only_evaluate_locally = false
+      only_evaluate_locally = false,
+      device_id: nil
     )
       key = key.to_s
       load_feature_flags
@@ -481,13 +491,15 @@ module PostHog
           person_properties,
           group_properties,
           true,
-          snapshot: snapshot
+          snapshot: snapshot,
+          device_id: device_id
         )[0]
       end
       response = nil
       response = _compute_flag_payload_locally(key, match_value, snapshot: snapshot) unless match_value.nil?
       if response.nil? && !only_evaluate_locally
-        flags_payloads = get_feature_payloads(distinct_id, groups, person_properties, group_properties)
+        flags_payloads = get_feature_payloads(distinct_id, groups, person_properties, group_properties,
+                                              device_id: device_id)
         response = flags_payloads[key.downcase] || nil
       end
       response
@@ -505,6 +517,19 @@ module PostHog
     end
 
     # Class methods
+
+    # A device id is usable only as a non-empty string; anything else counts as missing.
+    def self.usable_device_id(device_id)
+      device_id.is_a?(String) && !device_id.empty? ? device_id : nil
+    end
+
+    # Only the exact value "device_id" buckets person conditions on the device id.
+    def self.device_bucketed?(flag, flag_filters = flag[:filters] || {})
+      identifier = flag[:bucketing_identifier]
+      # A malformed flag fails when it is evaluated, not while the definitions load.
+      identifier ||= flag_filters[:bucketing_identifier] if flag_filters.is_a?(Hash)
+      identifier == 'device_id'
+    end
 
     def self.pick_unresolved_reason(current, reason)
       return reason if current.nil?
@@ -1252,7 +1277,7 @@ module PostHog
     # @return [Boolean] True if the referenced flag's value matches property[:value], false otherwise
     def evaluate_flag_dependency(property, evaluation_cache, distinct_id, properties, cohort_properties,
                                  person_properties: properties, snapshot: _evaluation_snapshot,
-                                 dependency_evaluation: nil)
+                                 device_id: nil, dependency_evaluation: nil)
       dependency_evaluation ||= DependencyEvaluation.new
       if snapshot[:flags_by_key].nil? || evaluation_cache.nil?
         # Cannot evaluate flag dependencies without required context
@@ -1279,7 +1304,7 @@ module PostHog
                      else
                        evaluate_flag_dependency_value(dep_flag_key, evaluation_cache, distinct_id, properties,
                                                       cohort_properties, person_properties, snapshot,
-                                                      dependency_evaluation)
+                                                      dependency_evaluation, device_id: device_id)
                      end
 
       self.class.matches_dependency_value(property[:value], actual_value)
@@ -1300,7 +1325,7 @@ module PostHog
     end
 
     def evaluate_flag_dependency_value(dep_flag_key, evaluation_cache, distinct_id, properties, cohort_properties,
-                                       person_properties, snapshot, dependency_evaluation)
+                                       person_properties, snapshot, dependency_evaluation, device_id: nil)
       dep_flag = snapshot[:flags_by_key][dep_flag_key]
       # Same check as in _compute_flag_locally.
       return evaluation_cache[dep_flag_key] = false unless dep_flag[:active]
@@ -1314,7 +1339,8 @@ module PostHog
       end
 
       evaluate_uncached_flag_dependency(dep_flag_key, dep_flag, evaluation_cache, distinct_id, properties,
-                                        cohort_properties, person_properties, snapshot, dependency_evaluation)
+                                        cohort_properties, person_properties, snapshot, dependency_evaluation,
+                                        device_id: device_id)
     end
 
     # Per-evaluation bookkeeping for flag dependencies, kept apart from the result cache. A cycle depends on the
@@ -1413,7 +1439,8 @@ module PostHog
     end
 
     def evaluate_uncached_flag_dependency(dep_flag_key, dep_flag, evaluation_cache, distinct_id, properties,
-                                          cohort_properties, person_properties, snapshot, dependency_evaluation)
+                                          cohort_properties, person_properties, snapshot, dependency_evaluation,
+                                          device_id: nil)
       dependency_evaluation.cycle!(dep_flag_key) if dependency_evaluation.in_progress.include?(dep_flag_key)
       if dependency_evaluation.evaluations >= MAX_FLAG_DEPENDENCY_EVALUATIONS
         dependency_evaluation.depth_limit!(dep_flag_key,
@@ -1468,7 +1495,7 @@ module PostHog
                      else
                        match_feature_flag_properties(
                          dep_flag, distinct_id, properties, evaluation_cache, cohort_properties,
-                         person_properties: person_properties, snapshot: snapshot,
+                         person_properties: person_properties, snapshot: snapshot, device_id: device_id,
                          dependency_evaluation: dependency_evaluation
                        )
                      end
@@ -1658,7 +1685,7 @@ module PostHog
     end
 
     def _compute_flag_locally(flag, distinct_id, groups = {}, person_properties = {}, group_properties = {},
-                              snapshot: _evaluation_snapshot)
+                              snapshot: _evaluation_snapshot, device_id: nil)
       # An inactive flag is false whatever its experience continuity setting.
       return false unless flag[:active]
 
@@ -1675,6 +1702,16 @@ module PostHog
       evaluation_cache = {}
 
       flag_filters = flag[:filters] || {}
+      # An explicit device id wins; otherwise use the `$device_id` person property, as /flags does.
+      # Without a device-bucketed flag in the definitions (dependencies included), no flag reads it.
+      device_id = if snapshot[:has_device_bucketed_flags] == false
+                    nil
+                  else
+                    FeatureFlagsPoller.usable_device_id(device_id) ||
+                      FeatureFlagsPoller.usable_device_id(
+                        person_properties&.fetch(:$device_id, nil) || person_properties&.fetch('$device_id', nil)
+                      )
+                  end
 
       aggregation_group_type_index = flag_filters[:aggregation_group_type_index]
       if aggregation_group_type_index.nil?
@@ -1686,7 +1723,7 @@ module PostHog
         return match_feature_flag_properties(flag, distinct_id, local_person_properties, evaluation_cache,
                                              snapshot[:cohorts], groups: groups, group_properties: group_properties,
                                                                  person_properties: person_properties,
-                                                                 snapshot: snapshot)
+                                                                 snapshot: snapshot, device_id: device_id)
       end
 
       group_name = snapshot[:group_type_mapping][aggregation_group_type_index.to_s.to_sym]
@@ -1712,7 +1749,8 @@ module PostHog
       focused_group_properties = group_properties[group_name_symbol]
       match_feature_flag_properties(flag, groups[group_name_symbol], focused_group_properties, evaluation_cache,
                                     snapshot[:cohorts], groups: groups, group_properties: group_properties,
-                                                        person_properties: person_properties, snapshot: snapshot)
+                                                        person_properties: person_properties, snapshot: snapshot,
+                                                        device_id: device_id)
     end
 
     def _compute_flag_payload_locally(key, match_value, snapshot: _evaluation_snapshot)
@@ -1729,22 +1767,38 @@ module PostHog
     end
 
     # person_properties defaults to properties, which hold the person's properties unless the flag is
-    # group-aggregated. Flag dependencies read feature enrollment from them.
+    # group-aggregated. Flag dependencies read feature enrollment from them. `device_id` is the resolved device
+    # id, or nil when none is usable.
     def match_feature_flag_properties(flag, distinct_id, properties, evaluation_cache, cohort_properties = {},
                                       groups: {}, group_properties: {}, person_properties: properties,
-                                      snapshot: _evaluation_snapshot, dependency_evaluation: nil)
+                                      snapshot: _evaluation_snapshot, device_id: nil, dependency_evaluation: nil)
       dependency_evaluation ||= DependencyEvaluation.new(flag[:key])
       flag_filters = flag[:filters] || {}
+      flag_aggregation = flag_filters[:aggregation_group_type_index]
+      device_bucketed = FeatureFlagsPoller.device_bucketed?(flag, flag_filters)
 
       # Holdouts precede release conditions: a held-out identifier is excluded from
       # the flag's targeting entirely rather than bucketed into one of its variants.
       # The per-condition aggregation handled below never changes holdout membership,
       # so this uses the flag-level bucketing identity the caller resolved.
-      holdout_variant = holdout_variant_for(flag_filters[:holdout], distinct_id)
-      return holdout_variant unless holdout_variant.nil?
+      if (holdout = flag_filters[:holdout])
+        person_device_bucketed = flag_aggregation.nil? && device_bucketed
+        begin
+          holdout_variant = holdout_variant_for(holdout, person_device_bucketed ? device_id : distinct_id,
+                                                missing_device_id: person_device_bucketed && device_id.nil?)
+        rescue InconclusiveMatchError => e
+          # No condition can be checked without the holdout, so a cause in the definition outranks it.
+          definition_reason = _definition_unresolved_reason(flag, snapshot)
+          raise e if definition_reason.nil?
+
+          raise InconclusiveMatchError.new(
+            e.message, reason: FeatureFlagsPoller.pick_unresolved_reason(e.reason, definition_reason)
+          )
+        end
+        return holdout_variant unless holdout_variant.nil?
+      end
 
       flag_conditions = flag_filters[:groups] || []
-      flag_aggregation = flag_filters[:aggregation_group_type_index]
       early_exit = flag_filters[:early_exit] == true
       inconclusive_reason = nil
       result = nil
@@ -1758,6 +1812,20 @@ module PostHog
 
         effective_properties = properties
         effective_bucketing = distinct_id
+        condition_distinct_id = distinct_id
+
+        missing_device_id = false
+
+        # A person condition of a device-bucketed flag hashes the device id. Without one, it is
+        # inconclusive once its filters match, whatever its rollout or variants, rather than
+        # bucketed on the distinct id.
+        if condition_aggregation.nil? && device_bucketed
+          if device_id.nil?
+            missing_device_id = true
+          else
+            effective_bucketing = device_id
+          end
+        end
 
         # Mixed-override path: condition-level aggregation differs from flag-level.
         # This assumes flag-level aggregation is nil for mixed flags.
@@ -1781,13 +1849,25 @@ module PostHog
             end
             effective_properties = group_properties[group_name.to_sym]
             effective_bucketing = groups[group_name.to_sym]
+            condition_distinct_id = effective_bucketing
           end
         end
 
-        case condition_match_outcome(flag, effective_bucketing, condition, effective_properties, evaluation_cache,
-                                     cohort_properties, person_properties: person_properties,
-                                                        snapshot: snapshot,
-                                                        dependency_evaluation: dependency_evaluation)
+        outcome =
+          if device_bucketed || !device_id.nil?
+            condition_match_outcome(flag, condition_distinct_id, condition, effective_properties, evaluation_cache,
+                                    cohort_properties, person_properties: person_properties, snapshot: snapshot,
+                                                       device_id: device_id, bucketing_value: effective_bucketing,
+                                                       missing_device_id: missing_device_id,
+                                                       dependency_evaluation: dependency_evaluation)
+          else
+            # Without device bucketing the condition hashes its distinct id; skipping the extra keywords
+            # keeps the common path as cheap as before.
+            condition_match_outcome(flag, condition_distinct_id, condition, effective_properties, evaluation_cache,
+                                    cohort_properties, person_properties: person_properties, snapshot: snapshot,
+                                                       dependency_evaluation: dependency_evaluation)
+          end
+        case outcome
         when :match
           variant_override = condition[:variant]
           flag_multivariate = flag_filters[:multivariate] || {}
@@ -1847,9 +1927,12 @@ module PostHog
     #                            rollout percentage excluded the user
     # Distinguishing :no_match from :out_of_rollout_bound lets the caller implement the
     # early_exit behavior (mirrors the server-side Rust evaluation engine).
+    #
+    # `bucketing_value` is hashed for the rollout. `missing_device_id` marks a person condition of a
+    # device-bucketed flag without a device id, so it is inconclusive once its filters match.
     def condition_match_outcome(flag, distinct_id, condition, properties, evaluation_cache, cohort_properties = {},
-                                person_properties: properties, snapshot: _evaluation_snapshot,
-                                dependency_evaluation: nil)
+                                person_properties: properties, snapshot: _evaluation_snapshot, device_id: nil,
+                                bucketing_value: distinct_id, missing_device_id: false, dependency_evaluation: nil)
       rollout_percentage = condition[:rollout_percentage]
 
       unless (condition[:properties] || []).empty?
@@ -1862,7 +1945,7 @@ module PostHog
             if prop[:type] == 'flag'
               evaluate_flag_dependency(prop, evaluation_cache, distinct_id, properties, cohort_properties,
                                        person_properties: person_properties, snapshot: snapshot,
-                                       dependency_evaluation: dependency_evaluation)
+                                       device_id: device_id, dependency_evaluation: dependency_evaluation)
             else
               FeatureFlagsPoller.match_property(prop, properties, cohort_properties,
                                                 property_matching_version: snapshot[:property_matching_version])
@@ -1893,11 +1976,14 @@ module PostHog
           raise InconclusiveMatchError.new("Can't determine if a condition of flag #{flag[:key]} matches",
                                            reason: inconclusive_reason)
         end
-
-        return :match if rollout_percentage.nil?
       end
 
-      if !rollout_percentage.nil? && (_hash(flag[:key], distinct_id) > (rollout_percentage.to_f / 100))
+      if missing_device_id
+        raise InconclusiveMatchError.new("Can't bucket a condition of flag #{flag[:key]} without a device id",
+                                         reason: UnresolvedFlagReason::MISSING_CONTEXT)
+      end
+
+      if !rollout_percentage.nil? && (_hash(flag[:key], bucketing_value) > (rollout_percentage.to_f / 100))
         return :out_of_rollout_bound
       end
 
@@ -1918,7 +2004,7 @@ module PostHog
     # not need to exist in `filters.multivariate.variants`. Returns nil when the flag has
     # no usable holdout or the identifier falls outside it, leaving ordinary evaluation
     # unchanged.
-    def holdout_variant_for(holdout, bucketing_value)
+    def holdout_variant_for(holdout, bucketing_value, missing_device_id: false)
       return nil unless holdout.is_a?(Hash)
 
       id = holdout[:id]
@@ -1929,6 +2015,14 @@ module PostHog
       # 100 as everyone without hashing, so a full holdout can't miss on a hash boundary.
       # Fractional percentages are kept as-is.
       percentage = exclusion_percentage.to_f.clamp(0, 100)
+      if missing_device_id
+        # A device-bucketed person flag without a device id: hashing another identity would
+        # hold out the wrong population. Even 100% is inconclusive, as for a missing group key.
+        return nil if percentage.zero?
+
+        raise InconclusiveMatchError.new("Can't evaluate a device-bucketed holdout without a device id",
+                                         reason: UnresolvedFlagReason::MISSING_CONTEXT)
+      end
       return nil if percentage < 100 && _holdout_hash(bucketing_value) > (percentage / 100)
 
       "holdout-#{id}"
@@ -2093,6 +2187,7 @@ module PostHog
       new_group_type_mapping = Concurrent::Hash[deep_symbolize_keys(group_type_mapping)]
       new_cohorts = Concurrent::Hash[deep_symbolize_keys(cohorts)]
       unresolvable_flags = _unresolvable_flags(new_flags, new_by_key, new_cohorts, new_group_type_mapping)
+      has_device_bucketed_flags = new_flags.any? { |flag| FeatureFlagsPoller.device_bucketed?(flag) }
       unwarned_flags = nil
 
       # A read of the new definitions must not record its event before the tracker reset.
@@ -2101,7 +2196,8 @@ module PostHog
           flags: new_flags, flags_by_key: new_by_key,
           group_type_mapping: new_group_type_mapping, cohorts: new_cohorts,
           minimal_flag_called_events: minimal_flag_called_events == true,
-          property_matching_version: property_matching_version
+          property_matching_version: property_matching_version,
+          has_device_bucketed_flags: has_device_bucketed_flags
         }.freeze
         @feature_flags = new_flags
         @feature_flags_by_key = new_by_key
