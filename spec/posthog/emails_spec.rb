@@ -253,9 +253,10 @@ module PostHog
       end
 
       [
-        [{ category: 'retired' }, 'category_not_found', 'category'],
-        [{ category: 'newsletter', cc: 'team@example.com' }, 'marketing_copies_unsupported', 'cc']
-      ].each do |fields, code, attr|
+        [{ category: 'retired' }, 'category_not_found', 'category', { 'category' => 'retired' }],
+        [{ category: 'newsletter', cc: 'team@example.com' }, 'marketing_copies_unsupported', 'cc',
+         { 'category' => 'newsletter', 'cc' => ['team@example.com'] }]
+      ].each do |fields, code, attr, sent|
         it "raises PostHog's #{code} refusal of a categorized send without retrying it" do
           stub_request(:post, send_url).to_return(refuse(400, code, attr: attr), accept)
 
@@ -263,7 +264,7 @@ module PostHog
             expect([error.code, error.name, error.status_code, error.field])
               .to eq([code, 'validation_error', 400, attr])
           }
-          expect(sent_bodies.map { |body| body['category'] }).to eq([fields[:category]])
+          expect(sent_bodies.map { |body| body.slice('category', 'cc') }).to eq([sent])
         end
       end
 
