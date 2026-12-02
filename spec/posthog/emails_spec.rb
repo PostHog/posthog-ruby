@@ -222,6 +222,38 @@ module PostHog
         expect(sent_bodies.first.keys).to contain_exactly('template_key', 'subject', 'text', 'to')
       end
 
+      it 'sends headers and tags as given' do
+        stub_request(:post, send_url).to_return(accept)
+
+        send_code(headers: { 'X-Entity-Ref-ID' => 'order-1234' }, tags: { 'plan' => 'pro', 'flow' => 'order-shipped' })
+
+        expect(sent_bodies.first).to include('headers' => { 'X-Entity-Ref-ID' => 'order-1234' },
+                                             'tags' => { 'plan' => 'pro', 'flow' => 'order-shipped' })
+      end
+
+      it 'leaves out empty headers and tags' do
+        stub_request(:post, send_url).to_return(accept)
+
+        send_code(headers: {}, tags: {})
+
+        expect(sent_bodies.first.keys).not_to include('headers', 'tags')
+      end
+
+      it 'refuses headers or tags that are not a Hash', :aggregate_failures do
+        expect { send_code(headers: 'X-Entity-Ref-ID: order-1234') }
+          .to raise_error(ArgumentError, /headers must be a Hash/)
+        expect { send_code(tags: 'plan=pro') }.to raise_error(ArgumentError, /tags must be a Hash/)
+        expect(a_request(:any, %r{/messaging/})).not_to have_been_made
+      end
+
+      it 'refuses headers and tags on a template send' do
+        %i[headers tags].each do |field|
+          expect { send_template(field => { 'plan' => 'pro' }) }
+            .to raise_error(ArgumentError, /template_id doesn't take #{field}.*send with template_key/)
+        end
+        expect(a_request(:any, %r{/messaging/})).not_to have_been_made
+      end
+
       it 'refuses template_data, because local templates are not supported' do
         expect { send_code(template_data: { name: 'Ada' }) }
           .to raise_error(ArgumentError, /template_key doesn't take template_data/)
@@ -793,7 +825,6 @@ module PostHog
         expect { send_code(tracking: 'no') }.to raise_error(ArgumentError, /tracking must be/)
         expect { send_code(tracking: { clicks: 'yes' }) }.to raise_error(ArgumentError, /tracking\[:clicks\]/)
         expect { send_code(reply_to: [1]) }.to raise_error(ArgumentError, /reply_to/)
-        expect { send_template(headers: {}) }.to raise_error(ArgumentError, /unknown keyword: :headers/)
         expect(a_request(:any, %r{/messaging/})).not_to have_been_made
       end
     end
