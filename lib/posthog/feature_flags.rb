@@ -1804,14 +1804,10 @@ module PostHog
             next
           end
           if condition_aggregation != flag_aggregation
-            unless group_properties.key?(group_name.to_sym)
-              inconclusive_reason = FeatureFlagsPoller.pick_unresolved_reason(
-                inconclusive_reason, UnresolvedFlagReason::MISSING_CONTEXT
-              )
-              next
-            end
-            effective_properties = group_properties[group_name.to_sym]
-            effective_bucketing = groups[group_name.to_sym]
+            # Missing group properties don't skip the condition: each filter decides, as on the flags service.
+            group_key = groups[group_name.to_sym]
+            effective_properties = { '$group_key': group_key }.merge(group_properties[group_name.to_sym] || {})
+            effective_bucketing = group_key
             effective_known_absent_scope = known_absent&.group_scope(group_name, condition_aggregation)
           end
         end
