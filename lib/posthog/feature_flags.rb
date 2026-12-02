@@ -1333,9 +1333,10 @@ module PostHog
         @path = flag_key.nil? ? [] : [flag_key]
         @in_progress = Set.new(@path)
         @cycle_edges = Set.new
-        @depth_limited_values = {}
-        @depth_limited_failures = {}
-        @depth_limited_keys = Set.new
+        # Allocated on first use: most evaluations never hit the depth limit or budget.
+        @depth_limited_values = nil
+        @depth_limited_failures = nil
+        @depth_limited_keys = nil
         @resolution_version = 0
         @evaluations = 0
         @cycles = 0
@@ -1343,31 +1344,32 @@ module PostHog
       end
 
       def store_depth_limited_value(flag_key, depth, value, resolution_version)
-        @depth_limited_values[[flag_key, depth]] = { value: value, resolution_version: resolution_version }
-        @depth_limited_keys.add(flag_key)
+        (@depth_limited_values ||= {})[[flag_key, depth]] = { value: value, resolution_version: resolution_version }
+        add_depth_limited_key(flag_key)
       end
 
       def store_depth_limited_failure(flag_key, depth, error, resolution_version)
+        @depth_limited_failures ||= {}
         stored = @depth_limited_failures[flag_key]
         unless !stored.nil? && stored[:resolution_version] == resolution_version && stored[:depth] <= depth
           @depth_limited_failures[flag_key] = { error: error, depth: depth, resolution_version: resolution_version }
         end
-        @depth_limited_keys.add(flag_key)
+        add_depth_limited_key(flag_key)
       end
 
       # The stored value from exactly this depth, or else the stored failure from this depth or shallower, while
       # the resolution version is unchanged.
       def depth_limited_result(flag_key, depth)
-        value = @depth_limited_values[[flag_key, depth]]
+        value = @depth_limited_values&.[]([flag_key, depth])
         return value if !value.nil? && value[:resolution_version] == @resolution_version
 
-        failure = @depth_limited_failures[flag_key]
+        failure = @depth_limited_failures&.[](flag_key)
         failure if !failure.nil? && failure[:resolution_version] == @resolution_version && failure[:depth] <= depth
       end
 
       # Called when a flag's result is cached. Results that a cut-off of this flag limited may now differ.
       def resolved!(flag_key)
-        @resolution_version += 1 if @depth_limited_keys.delete?(flag_key)
+        @resolution_version += 1 if @depth_limited_keys&.delete?(flag_key)
       end
 
       # The flag whose conditions are being evaluated, or nil before the first one is entered.
@@ -1399,8 +1401,14 @@ module PostHog
 
       def depth_limit!(flag_key, message)
         @depth_limits += 1
-        @depth_limited_keys.add(flag_key)
+        add_depth_limited_key(flag_key)
         raise InconclusiveMatchError.new(message, reason: UnresolvedFlagReason::UNRESOLVED_DEPENDENCY)
+      end
+
+      private
+
+      def add_depth_limited_key(flag_key)
+        (@depth_limited_keys ||= Set.new).add(flag_key)
       end
     end
 
