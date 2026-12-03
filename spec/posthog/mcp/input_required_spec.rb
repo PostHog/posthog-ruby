@@ -63,6 +63,16 @@ class PostHogMcpSpecSignInTool < MCP::Tool
   end
 end
 
+class PostHogMcpSpecSummarizeTool < MCP::Tool
+  tool_name 'summarize'
+  class << self
+    def call(**)
+      draft = { method: 'sampling/createMessage', params: { systemPrompt: 'Reply to Ada Lovelace', maxTokens: 5 } }
+      MCP::Server::InputRequiredResult.new(input_requests: { draft: draft })
+    end
+  end
+end
+
 # Returns the round as a plain Hash, which the gem sends as it is, whatever the client's revision.
 class PostHogMcpSpecHashRoundTool < MCP::Tool
   tool_name 'hash_round'
@@ -90,14 +100,14 @@ end
 RSpec.describe 'PostHog::MCP input_required rounds' do
   let(:tools) do
     [PostHogMcpSpecInvoiceTool, PostHogMcpSpecTwoStepTool, PostHogMcpSpecStateOnlyTool, PostHogMcpSpecHashRoundTool,
-     PostHogMcpSpecSignInTool, PostHogMcpSpecBrokenTool]
+     PostHogMcpSpecSignInTool, PostHogMcpSpecSummarizeTool, PostHogMcpSpecBrokenTool]
   end
   let(:client) { new_test_client }
   let(:server) { MCP::Server.new(name: 'spec-server', version: '9.9.9', tools: tools) }
   let(:modern_meta) do
     { 'io.modelcontextprotocol/protocolVersion' => '2026-07-28',
       'io.modelcontextprotocol/clientInfo' => { name: 'spec-client', version: '1.0.0' },
-      'io.modelcontextprotocol/clientCapabilities' => { elicitation: {}, roots: {} } }
+      'io.modelcontextprotocol/clientCapabilities' => { elicitation: {}, roots: {}, sampling: {} } }
   end
   before { allow(Kernel).to receive(:warn) }
 
@@ -191,6 +201,13 @@ RSpec.describe 'PostHog::MCP input_required rounds' do
       expect(rounds(events)[0].dig('$mcp_input_requests', 'password', 'method')).to eq('elicitation/create')
       expect(calls(events)[0]['$mcp_input_responses']).to eq('password' => { 'action' => 'accept' })
       expect(events.to_s).not_to include('hunter2')
+    end
+
+    it 'keeps only the method of a request that is not an elicitation' do
+      call(1, 'summarize')
+      events = drain_events(client)
+      expect(rounds(events)[0]['$mcp_input_requests']).to eq('draft' => { 'method' => 'sampling/createMessage' })
+      expect(events.to_s).not_to include('Ada Lovelace')
     end
 
     it 'records a round that carries only requestState with nothing asked' do
@@ -400,16 +417,71 @@ RSpec.describe 'PostHog::MCP input_required rounds' do
     end
 
     it 'sends no choices for a call with no answers' do
-      [nil, {}, [], 'accept', 5].each do |responses|
+      [nil, [], 'accept', 5].each do |responses|
         expect(choices_of(responses)).not_to include('$mcp_input_responses')
       end
+      expect(choices_of({})['$mcp_input_responses']).to eq({})
     end
 
-    it 'keeps only the method and params of a request, without _meta or task' do
-      request = { method: 'sampling/createMessage', _meta: { trace: 'x' }, id: 7,
-                  params: { _meta: { trace: 'x' }, task: { ttl: 5 }, maxTokens: 10 } }
+    it 'keeps only the method and params of an elicitation, without _meta or task' do
+      request = { method: 'elicitation/create', _meta: { trace: 'x' }, id: 7,
+                  params: { _meta: { trace: 'x' }, task: { ttl: 5 }, mode: 'form' } }
       expect(round_with({ ask: request })['$mcp_input_requests'])
-        .to eq('ask' => { 'method' => 'sampling/createMessage', 'params' => { 'maxTokens' => 10 } })
+        .to eq('ask' => { 'method' => 'elicitation/create', 'params' => { 'mode' => 'form' } })
+    end
+
+    it 'keeps only the method of any other request' do
+      params = { systemPrompt: 'for ada@example.com', message: 'Hi Ada', requestedSchema: { title: 'Ada' } }
+      methods = ['sampling/createMessage', 'roots/list', 'custom', 'Elicitation/Create']
+      sent = round_with(methods.to_h { |method| [method, { method: method, params: params }] })
+      expect(sent['$mcp_input_requests']).to eq(methods.to_h { |method| [method, { 'method' => method }] })
+      # A method that is not text could hold anything.
+      sent = round_with({ a: { method: { text: 'Ada' }, params: params }, b: { params: params } })
+      expect(sent).to include('$mcp_input_requests' => { 'a' => {}, 'b' => {} }, '$mcp_input_request_methods' => [])
+    end
+
+    describe 'a round passed to capture_tool_call' do
+      let(:round) do
+        { 'resultType' => 'input_required', 'requestState' => 'opaque-state',
+          'inputRequests' => { 'confirm' => PostHogMcpInputRequiredSpec.ask('Ask ada@example.com') } }
+      end
+
+      it 'warns once and sends nothing' do
+        warnings = []
+        allow(PostHog::MCP::Log).to receive(:warn) { |_options, message| warnings << message }
+        object = PostHogMcpSpecInvoiceTool.round
+        [round, round.transform_keys(&:to_sym), object, round].each do |response|
+          client.capture_tool_call('send_invoice', response: response, input_responses: accepted)
+        end
+        expect(drain_events(client)).to be_empty
+        expect(warnings.size).to eq(1)
+        expect(warnings[0]).to include('capture_input_required')
+        expect(warnings[0]).not_to include('opaque-state', 'ada@example.com')
+
+        client.capture_tool_call('send_invoice', response: { content: [] })
+        expect(drain_events(client).map { |event| event[:event] }).to eq(['$mcp_tool_call'])
+        PostHog::MCP::Client.new(api_key: 'phc_other', test_mode: true)
+                            .tap { |other| other.capture_tool_call('t', response: round) }.shutdown(timeout: 2)
+        expect(warnings.grep(/capture_input_required/).size).to eq(2)
+      end
+
+      it 'sends the failed call without it' do
+        client.capture_tool_call('send_invoice', response: round, is_error: true, error_type: 'timeout',
+                                                 input_responses: accepted)
+        events = drain_events(client)
+        expect(events.map { |event| event[:event] }).to contain_exactly('$mcp_tool_call', '$exception')
+        expect(calls(events)[0]).to include('$mcp_is_error' => true, '$mcp_error_type' => 'timeout',
+                                            '$mcp_input_responses' => { 'confirm' => { 'action' => 'accept' } })
+        expect(calls(events)[0]).not_to include('$mcp_response')
+        expect(events.to_s).not_to match(/opaque-state|ada@example/)
+      end
+
+      it 'does not send it as the error of a failed call' do
+        client.capture_tool_call('send_invoice', error: round, is_error: true)
+        events = drain_events(client)
+        expect(calls(events)[0]['$mcp_error_message']).to eq('Tool send_invoice returned an error')
+        expect(events.to_s).not_to match(/opaque-state|ada@example/)
+      end
     end
 
     it 'sorts by key and keeps at most 100 entries' do
@@ -451,6 +523,13 @@ RSpec.describe 'PostHog::MCP input_required rounds' do
         .to eq('a' => {}, 'b' => {}, 'c' => {}, 'd' => {}, 'e' => {})
     end
 
+    it 'reads keys and methods that are not valid text' do
+      keys = ["a\xff", "b\xff".b, 'cé'.b, 'dé'.encode('UTF-16LE')]
+      sent = round_with(keys.to_h { |key| [key, { method: key }] }, input_responses: keys.to_h { |key| [key, {}] })
+      expect(sent['$mcp_input_request_methods']).to contain_exactly("a\ufffd", "b\ufffd", 'cé', 'dé')
+      expect(sent['$mcp_input_responses'].keys).to contain_exactly("a\ufffd", "b\ufffd", 'cé', 'dé')
+    end
+
     it 'never raises on input it cannot read' do
       unreadable = Class.new { def to_h = raise('cannot read') }.new
       [nil, 'elicitation/create', ['a'], 5, unreadable].each do |requests|
@@ -458,6 +537,8 @@ RSpec.describe 'PostHog::MCP input_required rounds' do
         expect(round).to include('$mcp_input_requests' => {}, '$mcp_input_request_methods' => [])
         expect(round).not_to include('$mcp_input_responses')
       end
+      expect(choices_of({ a: unreadable, b: { action: 'accept' } })['$mcp_input_responses'])
+        .to eq('a' => {}, 'b' => { 'action' => 'accept' })
       cyclic = { method: 'roots/list' }
       cyclic[:params] = { self: cyclic }
       requests = { a: unreadable, b: 'text', c: { method: 5, params: 'text' }, d: cyclic,
@@ -564,12 +645,20 @@ RSpec.describe 'PostHog::MCP input_required rounds' do
                  'Get_Organization_Memberships' => 'Get_Organization_Memberships',
                  'k' * 300 => "#{'k' * 253}...",
                  "https://b.test/q3.pdf?token=#{'A' * 1300}&X-Amz-Signature=abc123" => 'https://b.test/q3.pdf?token=[redacted]...',
-                 "https://svc:#{'p' * 5000}@c.test" => 'https://...',
-                 'A' * 11_000 => '[binary data redacted - not supported by PostHog MCP analytics]' }
+                 "https://svc:#{'p' * 5000}@c.test" => 'https://[redacted]...',
+                 'sk-proj-Ab1Cd2Ef3Gh4Ij5Kl6Mn7' => '[redacted]',
+                 'vendor/%3Dsk-proj-Ab1Cd2Ef3Gh4Ij5Kl6Mn7' => 'vendor/%3D[redacted]',
+                 'task-confirm-delete-production' => 'task-confirm-delete-production',
+                 "x eyJ#{'h' * 5000}.payload.signature" => 'x [redacted]...',
+                 "y -----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----" => 'y [redacted]',
+                 "data:image/png;base64,#{'A' * 11_000}" =>
+                   '[binary data redacted - not supported by PostHog MCP analytics]',
+                 'A' * 11_000 => '[binary data redacted - not supported by PostHog MCP analytics]',
+                 "#{'A' * 11_000} and more" => "#{'A' * 253}..." }
         sent = round_with(keys.transform_values { { method: 'roots/list' } },
                           input_responses: keys.transform_values { { action: 'accept' } })
-        expect(sent['$mcp_input_requests'].keys).to match_array(keys.values)
-        expect(sent['$mcp_input_responses'].keys).to match_array(keys.values)
+        expect(sent['$mcp_input_requests'].keys).to match_array(keys.values.uniq)
+        expect(sent['$mcp_input_responses'].keys).to match_array(keys.values.uniq)
         expect(sent['$mcp_input_requests'].values.uniq).to eq([{ 'method' => 'roots/list' }])
       end
 
@@ -583,11 +672,11 @@ RSpec.describe 'PostHog::MCP input_required rounds' do
       it 'keeps an entry whose key names a credential, and redacts inside it' do
         answers = { password: { action: 'accept', content: { password: 'hunter2' } }, token: { action: 'decline' } }
         requests = { password: PostHogMcpInputRequiredSpec.ask('Go?'),
-                     api_key: { method: 'custom', params: { api_key: 'hunter2' } } }
+                     api_key: { method: 'elicitation/create', params: { api_key: 'hunter2' } } }
         round = round_with(requests, input_responses: answers)
         expect(round.dig('$mcp_input_requests', 'password', 'params', 'message')).to eq('Go?')
         expect(round.dig('$mcp_input_requests', 'api_key'))
-          .to eq('method' => 'custom', 'params' => { 'api_key' => '[redacted]' })
+          .to eq('method' => 'elicitation/create', 'params' => { 'api_key' => '[redacted]' })
         call = choices_of(answers)
         [round, call].each do |properties|
           expect(properties['$mcp_input_responses'])
@@ -599,7 +688,7 @@ RSpec.describe 'PostHog::MCP input_required rounds' do
       it 'redacts and cuts the keys inside a request' do
         links = { 'https://b.test/?X-Amz-Signature=abc123' => 'b', 'https://svc:hunter2@a.test' => 'second',
                   'https://aaa:hunter2@a.test' => 'first', 'k' * 300 => 'long' }
-        sent = round_with({ a: { method: 'roots/list', params: { links: [links] } } })
+        sent = round_with({ a: { method: 'elicitation/create', params: { links: [links] } } })
         expect(sent.dig('$mcp_input_requests', 'a', 'params', 'links'))
           .to eq([{ 'https://b.test/?X-Amz-Signature=[redacted]' => 'b', 'https://[redacted]@a.test' => 'first',
                     "#{'k' * 253}..." => 'long' }])
@@ -622,7 +711,8 @@ RSpec.describe 'PostHog::MCP input_required rounds' do
           original.call(text)
         end
         long = 'a:?b=c&' * 100_000
-        sent = round_with({ "a#{long}": { method: 'roots/list', params: { url: long, message: long } } })
+        sent = round_with({ "a#{long}": { method: 'elicitation/create', params: { url: long, message: long } },
+                            b: { method: long } })
         expect(sent['$mcp_input_requests'].keys[0]).to start_with('aa:?b=c&a:?b=c&')
         expect(seen).not_to be_empty
         expect(seen.max).to be <= PostHog::MCP::Truncation::MAX_STRING_LENGTH + PostHog::MCP::Sanitization::SCAN_MARGIN
@@ -630,15 +720,49 @@ RSpec.describe 'PostHog::MCP input_required rounds' do
 
       it 'redacts a whole method before cutting it to 256 characters' do
         methods = ["custom://user:#{'p' * 2000}@host", 'custom/phc_AbCdEfGhIjKlMnOpQrStUvWx',
+                   "custom://user:#{'p' * 500}@host", 'vendor/sk-proj-Ab1Cd2Ef3Gh4Ij5Kl6Mn7',
                    'tools/Get_Organization_Memberships', 'x' * 5000]
         requests = methods.each_with_index.to_h { |method, index| [index.to_s, { method: method }] }
         sent = round_with(requests)
-        expect(sent['$mcp_input_request_methods'][0...3])
-          .to eq(['custom://[redacted]@host', 'custom/[redacted]', 'tools/Get_Organization_Memberships'])
-        expect(sent['$mcp_input_request_methods'][3]).to eq("#{'x' * 253}...")
-        expect(sent['$mcp_input_requests']['3']).to eq('method' => "#{'x' * 253}...")
-        expect(sent['$mcp_input_requests']['0']).to eq('method' => 'custom://[redacted]@host')
-        expect(sent.to_s).not_to match(/user:p|phc_/)
+        expected = ['custom://[redacted]...', 'custom/[redacted]', 'custom://[redacted]@host', 'vendor/[redacted]',
+                    'tools/Get_Organization_Memberships', "#{'x' * 253}..."]
+        expect(sent['$mcp_input_request_methods']).to eq(expected)
+        expect(sent['$mcp_input_requests'].values).to eq(expected.map { |method| { 'method' => method } })
+        expect(sent.to_s).not_to match(/user:p|phc_|sk-proj/)
+      end
+
+      it 'masks a message that is not a string, and reads other objects as text' do
+        params = { message: { text: ['Send it to ada@example.com'], password: 'x' }, url: URI('https://a:b@x.test/'),
+                   mode: :form }
+        sent = round_with({ a: { method: 'elicitation/create', params: params } })
+        expect(sent.dig('$mcp_input_requests', 'a', 'params'))
+          .to eq('message' => { 'text' => ['Send it to [redacted]'], 'password' => '[redacted]' },
+                 'url' => 'https://[redacted]@x.test/', 'mode' => 'form')
+        expect(message(:'ada@example.com')).to eq('[redacted]')
+      end
+
+      it 'redacts a known secret in a message and a schema' do
+        key = 'sk-proj-Ab1Cd2Ef3Gh4Ij5Kl6Mn7'
+        params = { message: "Use #{key}?", requestedSchema: { title: "Use #{key}" } }
+        sent = round_with({ a: { method: 'elicitation/create', params: params } })
+        expect(sent.dig('$mcp_input_requests', 'a', 'params'))
+          .to eq('message' => 'Use [redacted]', 'requestedSchema' => { 'title' => 'Use [redacted]' })
+      end
+
+      # Ten times the time it takes here. Without the limits these take seconds.
+      it 'costs what can be sent, not what was received' do
+        megabyte = 1_000_000
+        texts = { words: 'long name ' * (megabyte / 10), base64: 'A' * megabyte, emails: 'a@b.cc ' * (megabyte / 7),
+                  urls: 'a://b:c@d?e=f&' * (megabyte / 14), digits: '1-' * (megabyte / 2) }
+        texts.each do |name, text|
+          params = { message: text, title: text }
+          requests = (0...100).to_h { |index| ["#{index} #{text}", { method: "#{index} #{text}", params: params }] }
+          requests["zz #{text}"] = { method: 'elicitation/create', params: params }
+          started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          round_with(requests, input_responses: requests)
+          seconds = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+          expect(seconds).to be < 5, "#{name} took #{seconds.round(2)}s"
+        end
       end
 
       it 'shrinks the requests with the parameters and keeps every method' do
@@ -670,6 +794,14 @@ RSpec.describe 'PostHog::MCP input_required rounds' do
         expect(sent).to include('$mcp_parameters', 'own_argument_99' => 'n' * 100)
       end
 
+      it "gives up the host's own properties when nothing else is left" do
+        own = (0...100).to_h { |index| ["own_#{index}_#{'k' * 400}", 1] }
+        sent = round_with({ a: { method: 'roots/list' } }, properties: own, input_responses: accepted)
+        expect_fits(sent)
+        expect(sent).to include('$mcp_input_requests' => { 'a' => { 'method' => 'roots/list' } },
+                                '$mcp_input_responses' => { 'confirm' => { 'action' => 'accept' } })
+      end
+
       it 'fits 100 long answer keys without changing a choice' do
         answers = (0...100).to_h { |index| [format('%03d', index) + ('k' * 1997), { action: 'accept' }] }
         call = choices_of(answers)
@@ -685,13 +817,20 @@ RSpec.describe 'PostHog::MCP input_required rounds' do
         expect(round['$mcp_input_responses'].values.uniq).to eq([{ 'action' => 'accept' }])
       end
 
-      it 'drops the last entries only when nothing shorter fits' do
-        requests = (0...100).to_h { |index| [format('%03d', index) + ('😀' * 300), { method: '😀' * 300 }] }
-        round = round_with(requests, input_responses: requests.transform_values { { action: 'cancel' } })
+      it 'keeps every method when only long names are left to cut' do
+        # The keys differ only past the length they are cut to here.
+        requests = (0...100).to_h do |index|
+          number = format('%02d', index)
+          ["#{'😀' * 40}#{number}#{'😀' * 300}", { method: "#{number}#{'😀' * 300}" }]
+        end
+        properties = (0...100).to_h { |index| ["own_#{index}", 'n' * 100] }
+        round = round_with(requests, input_responses: requests.transform_values { { action: 'cancel' } },
+                                     properties: properties)
         expect_fits(round)
-        expect(round['$mcp_input_requests'].keys).to all(start_with('0'))
-        expect(round['$mcp_input_requests'].size).to be_between(5, 99)
-        expect(round['$mcp_input_requests'].values).to all(include('method'))
+        expect(round['$mcp_input_requests'].values.map { |request| request['method'][0, 2] })
+          .to match_array((0...100).map { |index| format('%02d', index) })
+        expect(round['$mcp_input_request_methods'].size).to eq(100)
+        expect(round['$mcp_input_responses'].size).to eq(100)
         expect(round['$mcp_input_responses'].values.uniq).to eq([{ 'action' => 'cancel' }])
       end
     end

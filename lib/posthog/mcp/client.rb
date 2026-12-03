@@ -35,6 +35,9 @@ module PostHog
       # @param input_responses [Hash, nil] the request's `inputResponses`, as the
       #   client sent them, when it answers an `input_required` round. Only each
       #   answer's `action` is captured, never its content.
+      # @param response [Object, nil] the tool's result. A round is not a tool call,
+      #   so use {#capture_input_required} for it. Passed here, it logs one warning
+      #   and sends nothing, or the failed call without it when `is_error` is set.
       # @return [void]
       def capture_tool_call(tool_name, intent: nil, intent_source: nil, parameters: nil, response: nil,
                             duration_ms: nil, is_error: false, error: nil, error_type: nil, category: nil,
@@ -42,6 +45,13 @@ module PostHog
                             client_user_agent: nil, vendor_client: nil, set_properties: nil, groups: nil,
                             properties: nil, timestamp: nil, llm_model: nil, llm_model_source: nil,
                             input_responses: nil)
+        if InputRequired.requests(response)
+          warn_round_as_tool_call
+          return unless is_error
+
+          response = nil
+        end
+        error = nil if InputRequired.requests(error)
         event = base_event(EventType::MCP_TOOLS_CALL, distinct_id, session_id, set_properties, groups, properties,
                            timestamp, client_user_agent, vendor_client)
         event['resource_name'] = tool_name
@@ -219,6 +229,14 @@ module PostHog
       end
 
       private
+
+      def warn_round_as_tool_call
+        return if @warned_round_as_tool_call
+
+        @warned_round_as_tool_call = true
+        Log.warn(@mcp_options, 'capture_tool_call was given a result that asks the user for input, which is not a ' \
+                               'tool call, so the result was not sent. Use capture_input_required for it instead.')
+      end
 
       def base_event(event_type, distinct_id, session_id, set_properties, groups, properties, timestamp,
                      client_user_agent, vendor_client)

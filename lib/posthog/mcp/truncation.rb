@@ -31,7 +31,7 @@ module PostHog
       MAX_ERROR_MESSAGE_LENGTH = 2048
       MAX_RESOURCE_NAME_LENGTH = 256
       MAX_METADATA_LENGTH = 256
-      MAX_KEY_LENGTH = 256
+      MAX_NAME_LENGTH = 256
       MAX_REQUEST_MESSAGE_LENGTH = 2048
       MAX_STACK_FRAMES = 50
       MAX_CONTENT_TEXT_LENGTH = 32_768
@@ -59,8 +59,9 @@ module PostHog
                              properties].freeze
       # Depth reduction stops where each request still shows its method and each answer its action.
       MIN_DEPTHS = { 'input_requests' => 2, 'input_responses' => 2 }.freeze
-      # Key length and entry count, when the keys alone are too big. Entries go last.
-      ENTRY_LIMITS = [[64, MAX_BREADTH], [32, MAX_BREADTH], [32, 25], [32, 5]].freeze
+      # What the keys and methods of a round are cut to, when they alone are too big.
+      # Below 32 the standard method names are cut too, so the host's own properties go first.
+      ROUND_SHRINK_STEPS = [64, 32, :properties, 16, 8].freeze
 
       module_function
 
@@ -139,7 +140,7 @@ module PostHog
       end
 
       # At most `max_length` characters, the suffix included.
-      def truncate_text(value, max_length = MAX_METADATA_LENGTH)
+      def truncate_text(value, max_length)
         return value unless value.is_a?(String) && value.length > max_length
 
         value[0, max_length - TRUNCATION_SUFFIX.length] + TRUNCATION_SUFFIX
@@ -301,37 +302,39 @@ module PostHog
         fields.each do |field|
           minimal[field] = normalize(minimal[field], MIN_DEPTHS.fetch(field, 1)) unless minimal[field].nil?
         end
-        shrink_entries(truncate_largest_fields(minimal, MAX_EVENT_BYTES))
+        shrink_round(truncate_largest_fields(minimal, MAX_EVENT_BYTES))
       end
 
-      # The last resort: an event that is still too big would be lost whole. The
-      # parameters and the response go first, so that each request keeps its method.
-      # Then the keys are cut, because a client picks the keys of its answers.
-      def shrink_entries(event)
+      # The last resort, because an event that is still too big would be lost whole.
+      # The parameters and the response go first. Each request keeps its method.
+      def shrink_round(event)
         return event if json_byte_size(event) <= MAX_EVENT_BYTES
 
-        payloads = event.slice('parameters', 'response').compact.transform_values { |value| normalize(value, 0) }
-        ENTRY_LIMITS.reduce(event.merge(payloads)) do |shrunk, (key_length, count)|
-          break shrunk if json_byte_size(shrunk) <= MAX_EVENT_BYTES
+        shrunk = event.merge(event.slice('parameters', 'response').compact.transform_values { |v| normalize(v, 0) })
+        ROUND_SHRINK_STEPS.each do |step|
+          return shrunk if json_byte_size(shrunk) <= MAX_EVENT_BYTES
 
-          fields = %w[input_requests input_responses input_request_methods].filter_map do |field|
-            [field, shrink_field(shrunk[field], key_length, count)] unless shrunk[field].nil?
-          end
-          shrunk.merge(fields.to_h)
+          shrunk = step == :properties ? shrunk.except('properties') : shrunk.merge(shorten_names(shrunk, step))
         end
+        shrunk
       end
 
-      def shrink_field(value, key_length, count)
-        return value.first(count) unless value.is_a?(Hash)
-
-        rename_keys(value.first(count)) { |key| truncate_text(key, key_length) }
+      def shorten_names(event, length)
+        fields = {}
+        methods = event['input_request_methods']
+        fields['input_request_methods'] = methods.map { |method| truncate_text(method, length) } if methods
+        requests = event['input_requests']&.transform_values do |request|
+          request.key?('method') ? request.merge('method' => truncate_text(request['method'], length)) : request
+        end
+        fields['input_requests'] = shorten_keys(requests, length) if requests
+        fields['input_responses'] = shorten_keys(event['input_responses'], length) if event['input_responses']
+        fields
       end
 
-      # Of keys that become equal, the first is kept.
-      def rename_keys(entries)
-        entries.each_with_object({}) do |(key, entry), renamed|
-          name = yield(key)
-          renamed[name] = entry unless renamed.key?(name)
+      # A cut key ends in its position, so that no two become equal.
+      def shorten_keys(entries, length)
+        entries.each_with_index.to_h do |(key, entry), index|
+          [key.length > length ? "#{key[0, length - 3]}~#{index}" : key, entry]
         end
       end
 
@@ -358,9 +361,6 @@ module PostHog
           result[key] = truncate_string(result[key], max_length) if result[key].is_a?(String)
         end
 
-        if result['input_request_methods'].is_a?(Array)
-          result['input_request_methods'] = result['input_request_methods'].map { |method| truncate_text(method) }
-        end
         result['error'] = truncate_exception_list(result['error']) if result['error'].is_a?(Hash)
         result['response'] = truncate_response_content(result['response']) unless result['response'].nil?
 

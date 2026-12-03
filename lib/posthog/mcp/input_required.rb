@@ -15,6 +15,9 @@ module PostHog
                        '2026-07-28 cannot receive'
       # `$mcp_input_requests` and `$mcp_input_responses` hold at most this many entries.
       MAX_ENTRIES = 100
+      # The only request that is a question to the user. A sampling request is a
+      # prompt built from the conversation, so it keeps no more than its method.
+      ELICITATION_METHOD = 'elicitation/create'
       # What an elicitation answer can say. Anything else is not a choice, so it is not kept.
       ACTIONS = %w[accept decline cancel].freeze
       # A task changes how the client runs the request. It is not part of the question.
@@ -33,27 +36,29 @@ module PostHog
         normalize_requests(value(result, :inputRequests))
       end
 
-      # Each request as `{'method', 'params'}`, without `_meta` or `task`.
+      # Each request as `{'method', 'params'}`, with `params` on an elicitation only
+      # and without its `_meta` or `task`.
       #
       # @return [Hash]
       def normalize_requests(requests)
         entries(requests).transform_values { |request| wire_request(request) }
       end
 
-      # What the user chose for each request, or nil when there are no answers.
+      # What the user chose for each request, or nil when the client sent no answers.
       # Only an elicitation's `action` is kept: the rest of an answer is what the
       # user typed, and no redaction can make that safe.
       #
       # @return [Hash, nil]
       def choices(responses)
-        choices = entries(responses).transform_values { |response| choice(response) }
-        choices unless choices.empty?
+        entries(hash_of(responses)).transform_values { |response| choice(response) } if map?(responses)
+      rescue StandardError
+        nil
       end
 
       # @param requests [Hash] from {requests} or {normalize_requests}
       # @return [Array<String>]
       def methods_of(requests)
-        requests.values.map { |request| request['method'] }.grep(String)
+        requests.values.filter_map { |request| request['method'] }
       end
 
       def round_object?(result)
@@ -68,8 +73,11 @@ module PostHog
 
       def wire_request(request)
         request = hash_of(request)
-        params = value(request, :params)
-        { 'method' => value(request, :method), 'params' => params.nil? ? nil : wire_params(params) }.compact
+        method = value(request, :method)
+        return {} unless method.is_a?(String)
+
+        params = value(request, :params) if method == ELICITATION_METHOD
+        { 'method' => method, 'params' => params.nil? ? nil : wire_params(params) }.compact
       rescue StandardError
         {}
       end
@@ -95,8 +103,12 @@ module PostHog
         return object if object.is_a?(Hash)
         return object.to_unsafe_h if object.respond_to?(:to_unsafe_h)
 
-        hash = object.respond_to?(:to_h) && !object.is_a?(Array) ? object.to_h : {}
+        hash = map?(object) ? object.to_h : {}
         hash.is_a?(Hash) ? hash : {}
+      end
+
+      def map?(object)
+        object.respond_to?(:to_h) && !object.is_a?(Array) && !object.nil?
       end
 
       def value(hash, key)
