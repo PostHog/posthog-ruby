@@ -147,7 +147,8 @@ module PostHog
     #   The release must already exist in the project, because this option does not create it. Values are
     #   strings, and surrounding whitespace is trimmed. An option that matches neither form is ignored with a
     #   warning. A release that the exception or the request context already sets has precedence over this
-    #   option, and this option has precedence over +POSTHOG_RELEASE_ID+. Other events do not get it.
+    #   option. A +$release_id+ key set to +nil+ also has precedence, so the exception gets no release from
+    #   this option. This option has precedence over +POSTHOG_RELEASE_ID+. Other events do not get it.
     #   e.g. `error_tracking: { release: { name: 'my-app', version: ENV.fetch('GIT_SHA') } }`.
     def initialize(opts = {})
       symbolize_keys!(opts)

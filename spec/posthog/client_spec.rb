@@ -2551,6 +2551,23 @@ module PostHog
       end
 
       [
+        ['string', { '$app_namespace' => 'com.example.app', '$app_version' => '1.2.3' }],
+        ['symbol', { '$app_namespace': 'com.example.app', '$app_build': '7' }]
+      ].each do |description, properties|
+        it "leaves $release_id off an exception that carries app properties with #{description} keys" do
+          client.capture_exception(StandardError.new('boom'), 'user', properties)
+
+          expect(client.dequeue_last_message[:properties].keys.map(&:to_s)).not_to include('$release_id')
+        end
+      end
+
+      it 'sends $release_id on an exception that carries only $app_namespace' do
+        client.capture_exception(StandardError.new('boom'), 'user', { '$app_namespace' => 'com.example.app' })
+
+        expect(client.dequeue_last_message[:properties]['$release_id']).to eq(release_id)
+      end
+
+      [
         ['a non-exception event', ->(c, props) { c.capture(distinct_id: 'user', event: 'Save', properties: props) }],
         ['an exception', ->(c, props) { c.capture_exception(StandardError.new('boom'), 'user', props) }]
       ].each do |description, call|
@@ -2700,6 +2717,10 @@ module PostHog
         it "keeps a release the exception sets with #{description}" do
           expect(release_properties_of(exception_properties(properties))).to eq(properties)
         end
+      end
+
+      it 'keeps a nil $release_id the exception sets instead of the option' do
+        expect(release_properties_of(exception_properties('$release_id' => nil))).to eq('$release_id' => nil)
       end
 
       it 'replaces an incomplete release the exception sets with only $app_namespace' do
