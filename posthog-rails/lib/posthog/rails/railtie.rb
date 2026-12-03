@@ -421,6 +421,15 @@ module PostHog
         @base_options[:flag_definition_cache_provider] = value
       end
 
+      # Error tracking configuration, such as `{ release: { name: 'my-app', version: git_sha } }`. See the
+      # +:error_tracking+ option of {PostHog::Client#initialize}.
+      #
+      # @param value [Hash, nil]
+      # @return [Hash, nil]
+      def error_tracking=(value)
+        @base_options[:error_tracking] = value
+      end
+
       # @return [Hash] Core SDK options suitable for {PostHog::Client.new}.
       def to_client_options
         @base_options

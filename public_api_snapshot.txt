@@ -415,6 +415,7 @@ class PostHog::Rails::InitConfig
 instance_method PostHog::Rails::InitConfig#api_key=(value)
 instance_method PostHog::Rails::InitConfig#before_send=(value)
 instance_method PostHog::Rails::InitConfig#compress_request=(value)
+instance_method PostHog::Rails::InitConfig#error_tracking=(value)
 instance_method PostHog::Rails::InitConfig#feature_flag_request_timeout_seconds=(value)
 instance_method PostHog::Rails::InitConfig#feature_flags_polling_interval=(value)
 instance_method PostHog::Rails::InitConfig#flag_definition_cache_provider=(value)

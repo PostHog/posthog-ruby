@@ -139,6 +139,17 @@ module PostHog
     # @option opts [Boolean] :is_server +true+ to stamp captured events with `$is_server => true` so PostHog
     #   attributes them as server-side. Defaults to +true+. Set to +false+ when running posthog-ruby as a
     #   client/CLI so the device OS is attributed normally and `$is_server` is omitted.
+    # @option opts [Hash] :error_tracking Error tracking configuration. +:release+ is the release that
+    #   `$exception` events report, as one of two forms:
+    #   - +{ id: release_id }+, the id that `posthog-cli release resolve` prints.
+    #   - +{ name: name, version: version, build: build }+, the `--release-name`, `--release-version`
+    #     and optional `--build` that the release was created with. A Git commit SHA can be the version.
+    #   The release must already exist in the project, because this option does not create it. Values are
+    #   strings, and surrounding whitespace is trimmed. An option that matches neither form is ignored with a
+    #   warning. A release that the exception or the request context already sets has precedence over this
+    #   option. A +$release_id+ key set to +nil+ also has precedence, so the exception gets no release from
+    #   this option. This option has precedence over +POSTHOG_RELEASE_ID+. Other events do not get it.
+    #   e.g. `error_tracking: { release: { name: 'my-app', version: ENV.fetch('GIT_SHA') } }`.
     def initialize(opts = {})
       symbolize_keys!(opts)
 
@@ -251,7 +262,9 @@ module PostHog
 
       @before_send = opts[:before_send]
       @is_server = opts.fetch(:is_server, true) != false
-      @release_id = normalize_string_option(ENV.fetch(RELEASE_ID_ENV_VAR, nil), blank_as_nil: true)
+      release_id = normalize_string_option(ENV.fetch(RELEASE_ID_ENV_VAR, nil), blank_as_nil: true)
+      @env_release_properties = ({ '$release_id' => release_id }.freeze if release_id)
+      @error_tracking_release_properties = error_tracking_release_properties(opts[:error_tracking])
       @deprecation_emitted_for = Concurrent::Set.new
     end
 
@@ -1304,8 +1317,8 @@ module PostHog
     def enqueue(action)
       return false if @disabled || shutdown?
 
-      # Every event type passes through here, and before_send still sees the id.
-      action = add_release_id(action)
+      # Every event type passes through here, and before_send still sees the release.
+      action = add_release(action)
       action = process_before_send(action)
       return false if action.nil? || action.empty?
 
@@ -1334,15 +1347,71 @@ module PostHog
       end
     end
 
-    # A `$release_id` the caller or the request context already set wins.
-    def add_release_id(action)
-      return action if @release_id.nil?
-
+    # A `$release_id` key that the caller or the request context set wins on every event, even with a nil
+    # value. An exception also keeps app properties that name a release. Otherwise an exception gets the
+    # `error_tracking` release, and any event gets the POSTHOG_RELEASE_ID release. An exception with an
+    # `error_tracking` name and version does not also get the env id, because Cymbal reads `$release_id`
+    # before the app properties.
+    def add_release(action)
       properties = action[:properties]
       return action unless properties.is_a?(Hash)
-      return action if properties.key?('$release_id') || properties.key?(:$release_id)
 
-      action.merge(properties: properties.merge('$release_id' => @release_id))
+      exception = action[:event] == '$exception'
+      release = (@error_tracking_release_properties if exception) || @env_release_properties
+      return action if release.nil?
+      return action if property_key?(properties, '$release_id')
+      return action if exception && app_release_set?(properties)
+
+      # Replaces a symbol key with the string key, because json 3 refuses to serialize both.
+      action.merge(properties: Internal::Context.merge_properties(properties, release))
+    end
+
+    # Without `$release_id`, Cymbal finds the release from `$app_namespace` with `$app_version` or `$app_build`.
+    def app_release_set?(properties)
+      property_set?(properties, '$app_namespace') &&
+        (property_set?(properties, '$app_version') || property_set?(properties, '$app_build'))
+    end
+
+    def property_set?(properties, key)
+      !properties[key].nil? || !properties[key.to_sym].nil?
+    end
+
+    # Returns the properties that the `error_tracking` release adds to an exception, or nil.
+    def error_tracking_release_properties(error_tracking)
+      release = error_tracking.is_a?(Hash) ? symbolize_keys(error_tracking)[:release] : error_tracking
+      return nil if release.nil?
+
+      properties = release_properties(release) if release.is_a?(Hash)
+      if properties.nil?
+        logger.warn(
+          'Ignoring the error_tracking option: give it as { release: { id: release_id } } or as ' \
+          '{ release: { name: name, version: version } } with an optional build, with non-blank string values.'
+        )
+      end
+      properties
+    end
+
+    def release_properties(release)
+      id, name, version, build = symbolize_keys(release).values_at(:id, :name, :version, :build)
+      if id.nil?
+        name = release_value(name)
+        version = release_value(version)
+        return nil if name.nil? || version.nil? || !(build.nil? || build.is_a?(String))
+
+        properties = { '$app_namespace' => name, '$app_version' => version }
+        build = release_value(build)
+        properties['$app_build'] = build if build
+        properties.freeze
+      else
+        id = release_value(id)
+        return nil if id.nil? || !name.nil? || !version.nil? || !build.nil?
+
+        { '$release_id' => id }.freeze
+      end
+    end
+
+    def release_value(value)
+      normalize_string_option(value, blank_as_nil: true) if value.is_a?(String)
     end
 
     def normalize_string_option(value, blank_as_nil: false)
