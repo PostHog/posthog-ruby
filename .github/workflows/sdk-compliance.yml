@@ -22,7 +22,7 @@ jobs:
             dockerfile: sdk_compliance_adapter/Dockerfile
           - mode: sync
             dockerfile: sdk_compliance_adapter/Dockerfile.sync
-    uses: PostHog/posthog-sdk-test-harness/.github/workflows/test-sdk-action.yml@574c029da75e96d55c11a54d942a6df983a58ea2
+    uses: PostHog/posthog-sdk-test-harness/.github/workflows/test-sdk-action.yml@ea3dcfd57608d619d67e87404901823424f431d7
     with:
       adapter-dockerfile: ${{ matrix.dockerfile }}
       adapter-context: "."
