@@ -152,9 +152,30 @@ module PostHog
         results = batch_template([ada, alan], max_retries: 1).results
 
         expect(results.map(&:status)).to eq(%w[queued unconfirmed])
-        expect([results.last.error.code, resend_with_key(results.last)])
-          .to eq(['recipient_suppressed', ['unconfirmed', 'welcome:alan', true]])
+        expect([results.last.error.code, results.last.error.status_code, resend_with_key(results.last)])
+          .to eq(['network_error', nil, ['unconfirmed', 'welcome:alan', true]])
         expect_unconfirmed_message(results.last)
+      end
+
+      [false, true].each do |lost_answer|
+        it "fails a key conflict#{' after a lost answer' if lost_answer}, naming the ID as the earlier request's" do
+          conflict = { message_id: 'msg_earlier',
+                       error: { code: 'idempotency_key_reused', status: 422,
+                                detail: 'This key was already used. Use a new key for a new email.' } }
+          stub = stub_request(:post, batch_url)
+          stub = stub.to_raise(Errno::ECONNRESET).then if lost_answer
+          stub.to_return(answer(conflict, conflict.merge(message_id: 42)))
+
+          results = batch_template([ada, alan], max_retries: 1).results
+
+          expect(results.map { |result| [result.status, result.message_id, result.error.code] })
+            .to eq([%w[failed msg_earlier idempotency_key_reused], ['failed', nil, 'idempotency_key_reused']])
+          expect(results.first.error.message)
+            .to include('msg_earlier belongs to that earlier request, not to this email')
+          expect(results.last.error.message).not_to include('Message ID')
+          said = results.flat_map { |result| [result.error.message, result.error.fix] }
+          expect(said).to all(satisfy { |text| !text.match?(/new key|same idempotency_key|was sent|wasn't sent/i) })
+        end
       end
 
       it 'leaves an unconfirmed email PostHog answered without an ID to be sent again with its key' do
@@ -327,8 +348,10 @@ module PostHog
           stub_request(:post, batch_url).to_return(refuse(409, 'batch_unavailable', detail: 'Not yet.'))
 
           expect { batch_template([ada]) }.to raise_error(EmailBatchError) { |error|
-            expect([error.code, error.name, error.status_code]).to eq(['batch_unavailable', 'validation_error', 409])
-            expect(error.fix).to include('send', 'idempotency_key')
+            expect([error.code, error.name, error.status_code]).to eq(['batch_unavailable', 'application_error', 409])
+            expect(error.message).to include("Batch sends aren't available for this project")
+            expect(error.fix).to include('emails.send', 'idempotency_key',
+                                         "template_data merged over the batch's template_data at the top level")
             expect(error.results.map(&:status)).to eq(['failed'])
           }
           expect(a_request(:post, batch_url)).to have_been_made.once
@@ -437,7 +460,25 @@ module PostHog
             expect { batch_template([ada, alan], max_retries: 1) }.to raise_error(EmailBatchError) { |error|
               expect(error.code).to eq(code)
               expect(error.message).to include('some of its emails may have gone out', "read each recipient's result")
-              expect(error.fix).to start_with('Send each recipient again with the same idempotency_key within 24 hours')
+              send_each = %w[not_found batch_unavailable].include?(code)
+              expect(error.fix).to start_with(
+                if code == 'not_found'
+                  "Check template_id first: the template may be gone. If it's right, send each recipient again on " \
+                    'its own with emails.send, not another batch, with the same idempotency_key within 24 hours'
+                elsif send_each
+                  'Send each recipient again on its own with emails.send, not another batch, with the same ' \
+                    'idempotency_key within 24 hours'
+                else
+                  'Send each recipient again with the same idempotency_key within 24 hours'
+                end
+              )
+              if send_each
+                expect(error.fix).to include("template_data merged over the batch's template_data at the top level")
+                expect(error.results.map { |result| result.error.fix })
+                  .to all(include('emails.send, not another batch'))
+              end
+              expect(error.results.map { |result| [result.error.code, result.error.status_code] })
+                .to all(eq(['network_error', nil]))
               said = [error.message, error.fix, error.why, *error.results.map { |result| result.error.why }].compact
               expect(said).to all(satisfy { |text| !text.match?(nothing_sent) })
               error.results.each { |result| expect_unconfirmed_message(result) }
@@ -471,7 +512,8 @@ module PostHog
 
             expect { batch_template([ada], max_retries: 1) }.to raise_error(EmailBatchError) { |error|
               result = error.results.first
-              expect([error.code, result.status, result.error.code]).to eq([code, status, code])
+              cause = statuses.first == 503 ? 'delivery_unavailable' : code
+              expect([error.code, result.status, result.error.code]).to eq([code, status, cause])
             }
             expect(a_request(:post, batch_url)).to have_been_made.twice
           end
@@ -483,10 +525,10 @@ module PostHog
           'a 503 with client_closed' => [{ status: 503, body: JSON.generate(code: 'client_closed') }, 'unconfirmed'],
           'a 409 without a readable body' => [{ status: 409, body: '<html>Conflict</html>' }, 'unconfirmed'],
           'a 409 with another code' => [{ status: 409, body: JSON.generate(code: 'conflict') }, 'unconfirmed'],
-          "a 503 with PostHog's detail" => [
+          "a 503 whose detail and why say the emails weren't sent" => [
             { status: 503,
-              body: JSON.generate(code: 'delivery_unavailable', detail: 'The email pipeline is unavailable.',
-                                  why: "PostHog's email pipeline didn't confirm that the email was queued.") },
+              body: JSON.generate(code: 'delivery_unavailable', detail: "These emails weren't sent.",
+                                  why: 'Send them again with new idempotency keys.') },
             'unconfirmed'
           ],
           'a 403 without a code' => [{ status: 403, body: '<html>Forbidden</html>' }, 'failed'],
@@ -500,9 +542,11 @@ module PostHog
             expect { batch_template([ada], max_retries: 0) }.to raise_error(EmailBatchError) { |error|
               expect(error.status_code).to eq(reply[:status])
               expect(resend_with_key(error.results.first)).to eq([status, 'welcome:ada', status == 'unconfirmed'])
-              expect(error.results.first.error.why).to eq(reply[:body][/"why":"([^"]*)"/, 1])
               if status == 'unconfirmed'
                 expect_unconfirmed_message(error.results.first)
+                said = [error.message, error.why, error.results.first.error.why].compact
+                expect(said).to all(satisfy { |text| !text.match?(/weren't sent|new idempotency keys/i) })
+                expect(error.message).to include("PostHog didn't confirm the emails of this batch", 'may still go out')
               else
                 expect(error.results.first.error.message).to eq(error.message)
               end
