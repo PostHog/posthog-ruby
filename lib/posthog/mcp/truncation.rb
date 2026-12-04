@@ -331,11 +331,22 @@ module PostHog
         fields
       end
 
-      # A cut key ends in its position, so that no two become equal.
+      # A cut key ends in a number no other key has, so no entry is lost.
       def shorten_keys(entries, length)
+        taken = entries.keys.reject { |key| key.length > length }
         entries.each_with_index.to_h do |(key, entry), index|
-          [key.length > length ? "#{key[0, length - 3]}~#{index}" : key, entry]
+          next [key, entry] if key.length <= length
+
+          number = index
+          number += entries.size while taken.include?(cut_key(key, length, number))
+          taken << cut_key(key, length, number)
+          [taken.last, entry]
         end
+      end
+
+      def cut_key(key, length, number)
+        suffix = "~#{number}"
+        key[0, length - suffix.length] + suffix
       end
 
       # Re-apply the byte budget to a built payload a `before_send` hook returned.
