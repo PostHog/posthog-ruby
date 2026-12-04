@@ -47,11 +47,14 @@ module PostHog
         end
         processed['id'] = Ids.new_prefixed_id('evt') unless processed['id'].is_a?(String) && !processed['id'].empty?
 
-        payloads = EventBuilder.build(
-          processed,
-          enable_exception_autocapture: options.nil? || options.enable_exception_autocapture,
-          capture_error_messages: options.nil? || options.capture_error_messages
-        )
+        # The placeholder names the tool as the limits left it, and is then
+        # held to the same limits.
+        if options && !options.capture_error_messages && processed['error'].is_a?(Hash)
+          processed = Truncation.truncate_event(EventBuilder.without_error_text(processed))
+        end
+
+        autocapture = options.nil? || options.enable_exception_autocapture
+        payloads = EventBuilder.build(processed, enable_exception_autocapture: autocapture)
         apply_before_send(payloads, options)
       end
 

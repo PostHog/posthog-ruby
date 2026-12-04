@@ -173,6 +173,19 @@ RSpec.describe 'MCP payload capture options' do
     expect(failed.map { |e| e[:properties]['$mcp_error_message'] }).to eq(['prompts/get returned an error'])
   end
 
+  it 'holds a failure to the size limit after its messages are replaced' do
+    event = {
+      'event_type' => PostHog::MCP::EventType::MCP_TOOLS_CALL, 'resource_name' => 'n' * 256, 'session_id' => 's',
+      'is_error' => true, 'properties' => { 'padding' => 'p' * 26_000 },
+      'error' => { '$exception_list' => Array.new(30) { { 'type' => 'E', 'value' => 'x' } } }
+    }
+    payloads = PostHog::MCP::Sink.new(client).process(event, PostHog::MCP::Options.new(capture_error_messages: false))
+
+    expect(payloads.map { |payload| payload['event'] }).to eq(%w[$mcp_tool_call $exception])
+    expect(payloads.map { |payload| JSON.generate(payload).bytesize })
+      .to all(be <= PostHog::Defaults::Message::MAX_BYTES)
+  end
+
   describe PostHog::MCP::Client do
     it 'withholds error text and keeps the type when capture_error_messages is false' do
       posthog = described_class.new(api_key: 'phc_test', test_mode: true, capture_error_messages: false)

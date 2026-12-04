@@ -13,8 +13,7 @@ module PostHog
       module_function
 
       # @return [Array<Hash>] payloads `{'event', 'distinct_id', 'properties', 'timestamp'}`
-      def build(event, enable_exception_autocapture: true, capture_error_messages: true)
-        event = without_error_text(event) unless capture_error_messages || !truthy?(event['error'])
+      def build(event, enable_exception_autocapture: true)
         batch = [build_capture_event(event)]
         if event['is_error'] && truthy?(event['error']) && enable_exception_autocapture != false
           batch << build_exception_event(event)
@@ -29,9 +28,8 @@ module PostHog
         error = event['error']
         subject = tool_call?(event) ? "Tool #{event['resource_name']}" : event['event_type'].to_s.delete_prefix('mcp:')
         placeholder = "#{subject} returned an error"
-        list = Array(error['$exception_list']).map do |entry|
-          entry.is_a?(Hash) ? entry.merge('value' => placeholder) : entry
-        end
+        list = error['$exception_list']
+        list = list.map { |entry| entry.is_a?(Hash) ? entry.merge('value' => placeholder) : entry } if list.is_a?(Array)
         error_type = present(event['error_type']) || present(Exceptions.primary_exception(error)['type'])
         event.merge('error_type' => error_type, 'error' => error.merge('$exception_list' => list))
       end
