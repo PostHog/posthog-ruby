@@ -15,27 +15,22 @@ module PostHog
                  'it goes out once.'
     BATCH_RESEND_FIX = 'Send each recipient again with the same idempotency_key within 24 hours of the first request ' \
                        'that used it, so each email goes out once.'
-    # The email the batch would have sent to one recipient, as emails.send takes it.
-    TEMPLATE_EMAIL = "the same template_id, to and distinct_id, and its template_data merged over the batch's " \
-                     'template_data at the top level'
-    CODE_EMAIL = "the batch's content and the same to and distinct_id"
-    UNAVAILABLE_DETAIL = "Batch sends aren't available for this project, so PostHog sent no email of this request."
+    UNAVAILABLE_FIX = "Until batch sends are on for the project, send each email the batch didn't queue with " \
+                      "emails.send and its recipient's idempotency_key."
     NO_TEMPLATE = {
       'code' => 'not_found',
       'detail' => "PostHog found no template with this ID, or batch sends aren't available for this project, so it " \
                   'sent no email of this request.',
-      'fix' => "Check template_id. If it's right, send each recipient on its own with emails.send until batch sends " \
-               "are available, with its idempotency_key and #{TEMPLATE_EMAIL}."
+      'fix' => "Check template_id. If it's right, send each recipient on its own with emails.send and its " \
+               'idempotency_key until batch sends are available.'
     }.freeze
     NO_CODE_BATCH = {
       'code' => 'not_found',
       'detail' => "Batch sends, or sends from code, aren't available for this project, so PostHog sent no email of " \
                   'this request.',
-      'fix' => 'If this project can send email from code, send each recipient on its own with emails.send until ' \
-               "batch sends are available, with its idempotency_key and #{CODE_EMAIL}."
+      'fix' => 'If this project can send email from code, send each recipient on its own with emails.send and its ' \
+               'idempotency_key until batch sends are available.'
     }.freeze
-    KEY_CONFLICT_FIX = 'An earlier request holds this idempotency_key. Check what it sent before you send this email ' \
-                       'again, and read its message ID with emails.get if it has one.'
     TOO_LARGE = {
       'code' => 'content_too_large',
       'detail' => 'PostHog refused the batch as too large, so no email was sent.',
@@ -47,12 +42,11 @@ module PostHog
                       "#{MAY_HAVE_GONE_OUT}".freeze
     EARLIER_CLOSED = 'The PostHog client shut down before a retry of this batch. An earlier attempt may have queued ' \
                      "it, #{MAY_HAVE_GONE_OUT}".freeze
-    UNCONFIRMED_BATCH = "PostHog didn't confirm the emails of this batch (%s), so they may still go out: read each " \
-                        "recipient's result."
     RESULT_DEFAULTS = { message_id: nil, replayed: false, error: nil }.freeze
     private_constant :UNCONFIRMED_CODES, :RESEND_FIX, :BATCH_RESEND_FIX, :MAY_HAVE_GONE_OUT, :EARLIER_REFUSED,
-                     :EARLIER_CLOSED, :UNCONFIRMED_BATCH, :TEMPLATE_EMAIL, :CODE_EMAIL, :UNAVAILABLE_DETAIL,
-                     :NO_TEMPLATE, :NO_CODE_BATCH, :KEY_CONFLICT_FIX, :TOO_LARGE, :SMALLER_FIX, :RESULT_DEFAULTS
+                     :EARLIER_CLOSED, :UNAVAILABLE_FIX, :NO_TEMPLATE, :NO_CODE_BATCH,
+                     :TOO_LARGE,
+                     :SMALLER_FIX, :RESULT_DEFAULTS
 
     Member = Struct.new(:index, :to, :idempotency_key, :wire, keyword_init: true)
 
@@ -70,7 +64,6 @@ module PostHog
       @warnings = []
       @maybe_queued = false
       @attempt_error = nil
-      @first_cause = nil
       @template_form = shared.key?(:template_id)
       head = JSON.generate(shared.merge(recipients: [])).delete_suffix(']}')
       # A buffer of the exact size, and each recipient's JSON dropped once copied, so the request body is the only copy
@@ -105,23 +98,17 @@ module PostHog
     # Remembers an attempt that failed, so a later attempt's refusal can't confirm what this one may have queued.
     def attempt_failed(error)
       @attempt_error = error
-      return unless maybe_queued?(error)
-
-      @maybe_queued = true
-      @first_cause = error if @first_cause.nil?
+      @maybe_queued = true if maybe_queued?(error)
     end
 
     # Every recipient of a request that failed as a whole is `unconfirmed` when any attempt may have queued it, and
     # `failed` otherwise.
     def failure(error)
       if @maybe_queued
-        # PostHog's detail and why speak for one attempt, and can say nothing was sent or advise new keys. Each
-        # recipient keeps the first attempt that may have queued it as its cause.
-        send_each = unavailable?(error)
-        recipient_error = restate(@first_cause, unconfirmed_message(@first_cause.code),
-                                  send_each ? send_each_again(error, 'it', 'it goes out') : RESEND_FIX, nil)
-        fix = send_each ? send_each_again(error, 'each recipient', 'each email goes out') : BATCH_RESEND_FIX
-        error = restate(error, earlier_message(error), fix, nil)
+        # A refusal's why speaks for its own attempt, and can say nothing was sent.
+        why = error.why if maybe_queued?(error)
+        recipient_error = restate(error, unconfirmed_message(error.code), RESEND_FIX, why)
+        error = restate(error, earlier_message(error), BATCH_RESEND_FIX, why)
       end
       status = @maybe_queued ? 'unconfirmed' : 'failed'
       results = @members.map { |member| result(member, status, error: recipient_error || error) }
@@ -149,13 +136,11 @@ module PostHog
       answer = slot_error(slot['error'], message_id)
       if UNCONFIRMED_CODES.include?(answer.code)
         return result(member, 'unconfirmed', message_id: message_id, error: answer)
-      elsif @maybe_queued && answer.code != 'idempotency_key_reused'
-        # A refusal can't confirm an email that an earlier attempt of the request may have queued. The same key can't
-        # succeed after a key conflict, so only that refusal fails the recipient.
-        message = "PostHog didn't confirm this email (#{@first_cause.code}): it refused a retry with #{answer.code}, " \
-                  'but an earlier attempt of this batch may have queued it, so it may still go out.'
-        error = restate(@first_cause, message, RESEND_FIX, nil)
-        return result(member, 'unconfirmed', message_id: message_id, error: error)
+      elsif @maybe_queued
+        # A refusal can't confirm an email that an earlier attempt of the request may have queued.
+        message = "PostHog didn't confirm this email: it refused a retry with #{answer.code}, but an earlier attempt " \
+                  'of this batch may have queued it, so it may still go out.'
+        return result(member, 'unconfirmed', message_id: message_id, error: restate(answer, message, RESEND_FIX, nil))
       end
 
       result(member, 'failed', message_id: message_id, error: answer)
@@ -172,26 +157,7 @@ module PostHog
       # The client raises client_closed itself, without a request.
       return EARLIER_CLOSED unless @attempt_error.equal?(error)
 
-      format(maybe_queued?(error) ? UNCONFIRMED_BATCH : EARLIER_REFUSED, error.code)
-    end
-
-    # A refusal that says batch sends aren't available, after which another batch would be refused too.
-    def unavailable?(error)
-      return false unless @attempt_error.equal?(error)
-
-      error.code == 'batch_unavailable' || (error.status_code == 404 && error.code == 'not_found' && error.field.nil?)
-    end
-
-    def send_each_again(error, whom, outcome)
-      how = "end #{whom} again on its own with emails.send, not another batch, with the same idempotency_key within " \
-            "24 hours of the first request that used it, so #{outcome} once, and #{email}."
-      return "S#{how}" unless @template_form && error.status_code == 404
-
-      "Check template_id first: the template may be gone. If it's right, s#{how}"
-    end
-
-    def email
-      @template_form ? TEMPLATE_EMAIL : CODE_EMAIL
+      maybe_queued?(error) ? error.message : format(EARLIER_REFUSED, error.code)
     end
 
     def unconfirmed_message(code)
@@ -215,12 +181,7 @@ module PostHog
                else
                  answered
                end
-      if fields['code'] == 'batch_unavailable'
-        fields = fields.merge('detail' => UNAVAILABLE_DETAIL,
-                              'fix' => 'Until batch sends are available, send each recipient on its own with ' \
-                                       "emails.send, with its idempotency_key and #{email}: the email the batch " \
-                                       'would have sent.')
-      end
+      fields = fields.merge('fix' => UNAVAILABLE_FIX) if fields['code'] == 'batch_unavailable'
       @reply_error.call(fields, status, retry_after)
     end
 
@@ -243,8 +204,6 @@ module PostHog
 
       code = text(error['code']) || 'api_error'
       status = error['status'].is_a?(Integer) ? error['status'] : nil
-      return key_conflict(status, message_id) if code == 'idempotency_key_reused'
-
       # EmailError#message_id means PostHog may have accepted the email, so a refusal leaves it on the result only.
       unconfirmed = UNCONFIRMED_CODES.include?(code)
       # PostHog's detail for these codes can read as a refusal or advise a retry, while the email may still go out.
@@ -255,13 +214,6 @@ module PostHog
                 end
       EmailError.new(code: code, status_code: status, message_id: (message_id if unconfirmed),
                      fix: (RESEND_FIX if unconfirmed), message: message)
-    end
-
-    # PostHog names the email it keeps for the key, which can be another request's, so the ID is never this email's.
-    def key_conflict(status, message_id)
-      message = 'PostHog refused this email with idempotency_key_reused: an earlier request used its idempotency_key.'
-      message += " Message ID #{message_id} belongs to that earlier request, not to this email." if message_id
-      EmailError.new(code: 'idempotency_key_reused', status_code: status, message: message, fix: KEY_CONFLICT_FIX)
     end
 
     # A blank string, or one that isn't valid UTF-8, names nothing.
