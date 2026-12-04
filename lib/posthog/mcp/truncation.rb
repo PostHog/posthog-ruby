@@ -31,6 +31,8 @@ module PostHog
       MAX_ERROR_MESSAGE_LENGTH = 2048
       MAX_RESOURCE_NAME_LENGTH = 256
       MAX_METADATA_LENGTH = 256
+      MAX_NAME_LENGTH = 256
+      MAX_REQUEST_MESSAGE_LENGTH = 2048
       MAX_STACK_FRAMES = 50
       MAX_CONTENT_TEXT_LENGTH = 32_768
 
@@ -53,7 +55,13 @@ module PostHog
       # `capture_tool_call`): a large numeric array cannot be shrunk by string
       # trimming, so it must take part in depth/breadth reduction or the core
       # client drops the whole message at batch time.
-      NORMALIZED_FIELDS = %w[parameters response identify_actor_data error properties].freeze
+      NORMALIZED_FIELDS = %w[parameters response input_requests input_responses identify_actor_data error
+                             properties].freeze
+      # Depth reduction stops where each request still shows its method and each answer its action.
+      MIN_DEPTHS = { 'input_requests' => 2, 'input_responses' => 2 }.freeze
+      # What the keys and methods of a round are cut to, when they alone are too big.
+      # Below 32 the standard method names are cut too, so the host's own properties go first.
+      ROUND_SHRINK_STEPS = [64, 32, :properties, 16, 8].freeze
 
       module_function
 
@@ -129,6 +137,13 @@ module PostHog
         return value unless value.is_a?(String) && value.length > max_length
 
         value[0, max_length] + TRUNCATION_SUFFIX
+      end
+
+      # At most `max_length` characters, the suffix included.
+      def truncate_text(value, max_length)
+        return value unless value.is_a?(String) && value.length > max_length
+
+        value[0, max_length - TRUNCATION_SUFFIX.length] + TRUNCATION_SUFFIX
       end
 
       def truncate_stack_frames(frames)
@@ -277,16 +292,61 @@ module PostHog
         (MAX_DEPTH - 1).downto(1) do |depth|
           reduced = event.dup
           fields.each do |field|
-            reduced[field] = normalize(reduced[field], depth) unless reduced[field].nil?
+            floor = MIN_DEPTHS.fetch(field, 1)
+            reduced[field] = normalize(reduced[field], [depth, floor].max) unless reduced[field].nil?
           end
           return reduced if json_byte_size(reduced) <= MAX_EVENT_BYTES
         end
 
         minimal = event.dup
         fields.each do |field|
-          minimal[field] = normalize(minimal[field], 1) unless minimal[field].nil?
+          minimal[field] = normalize(minimal[field], MIN_DEPTHS.fetch(field, 1)) unless minimal[field].nil?
         end
-        truncate_largest_fields(minimal, MAX_EVENT_BYTES)
+        shrink_round(truncate_largest_fields(minimal, MAX_EVENT_BYTES))
+      end
+
+      # The last resort, because an event that is still too big would be lost whole.
+      # The parameters and the response go first. Each request keeps its method.
+      def shrink_round(event)
+        return event if json_byte_size(event) <= MAX_EVENT_BYTES
+
+        shrunk = event.merge(event.slice('parameters', 'response').compact.transform_values { |v| normalize(v, 0) })
+        ROUND_SHRINK_STEPS.each do |step|
+          return shrunk if json_byte_size(shrunk) <= MAX_EVENT_BYTES
+
+          shrunk = step == :properties ? shrunk.except('properties') : shrunk.merge(shorten_names(shrunk, step))
+        end
+        shrunk
+      end
+
+      def shorten_names(event, length)
+        fields = {}
+        methods = event['input_request_methods']
+        fields['input_request_methods'] = methods.map { |method| truncate_text(method, length) } if methods
+        requests = event['input_requests']&.transform_values do |request|
+          request.key?('method') ? request.merge('method' => truncate_text(request['method'], length)) : request
+        end
+        fields['input_requests'] = shorten_keys(requests, length) if requests
+        fields['input_responses'] = shorten_keys(event['input_responses'], length) if event['input_responses']
+        fields
+      end
+
+      # A cut key ends in a number no other key has, so no entry is lost.
+      def shorten_keys(entries, length)
+        taken = entries.keys.reject { |key| key.length > length }
+        entries.each_with_index.to_h do |(key, entry), index|
+          next [key, entry] if key.length <= length
+
+          number = index
+          number += entries.size while taken.include?(cut_key(key, length, number))
+          taken << cut_key(key, length, number)
+          [taken.last, entry]
+        end
+      end
+
+      def cut_key(key, length, number)
+        suffix = "~#{number}"
+        key[0, length - suffix.length] + suffix
       end
 
       # Re-apply the byte budget to a built payload a `before_send` hook returned.

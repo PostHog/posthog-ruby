@@ -201,9 +201,26 @@ module PostHog
           safely do
             cid = minted ? nil : conversation_id
             session_id = prepare_request(request, conversation_id: cid)
-            record_tool_call(session_id, name, request, error: e, conversation_id: cid, stripped: stripped)
+            record_tool_call(session_id, name, request, error: e, conversation_id: cid, stripped: stripped,
+                                                        error_type: refused_round_error_type)
           end
           raise
+        end
+
+        input_requests = safely { InputRequired.requests(result) }
+        unless input_requests.nil?
+          # A round cannot carry a minted handle, and the retry that ends the call is the tool call.
+          safely do
+            cid = minted ? nil : conversation_id
+            session_id = prepare_request(request, conversation_id: cid)
+            if legacy_revision?
+              record_tool_call(session_id, name, request, error: InputRequired::LEGACY_MESSAGE, conversation_id: cid,
+                                                          stripped: stripped, error_type: InputRequired::ERROR_TYPE)
+            else
+              record_input_required(session_id, name, request, input_requests, cid)
+            end
+          end
+          return result
         end
 
         delivered = false
@@ -311,12 +328,13 @@ module PostHog
       # --- recording ---------------------------------------------------------
 
       def record_tool_call(session_id, name, request, result: nil, error: nil, conversation_id: nil, stripped: {},
-                           error_source: nil)
+                           error_source: nil, error_type: nil)
         event = base_event(EventType::MCP_TOOLS_CALL, session_id, request)
         event['resource_name'] = name
         event['tool_description'] = @data.tool_descriptions[name]
         event['tool_category'] = @data.tool_categories[name]
         event['parameters'] = Sanitization.build_captured_mcp_parameters(request)
+        event['input_responses'] = input_choices
         event['conversation_id'] = conversation_id
         event['is_error'] = false
 
@@ -336,6 +354,7 @@ module PostHog
         if error
           event['is_error'] = true
           event['error'] = Exceptions.capture_exception(error)
+          event['error_type'] = error_type
         elsif !result.nil? && !no_response?(result)
           event['response'] = result
           source = error_source.nil? ? result : error_source
@@ -376,6 +395,22 @@ module PostHog
         event.delete('duration')
         event['resource_name'] = Sanitization.redact_pii(Sanitization.sanitize_captured_value(name))
         finish_event(event, request)
+      end
+
+      def record_input_required(session_id, name, request, input_requests, conversation_id)
+        event = base_event(EventType::MCP_INPUT_REQUIRED, session_id, request)
+        event['resource_name'] = name
+        event['conversation_id'] = conversation_id
+        event['parameters'] = Sanitization.build_captured_mcp_parameters(request)
+        event['input_requests'] = input_requests
+        event['input_request_methods'] = InputRequired.methods_of(input_requests)
+        event['input_responses'] = input_choices
+        finish_event(event, request)
+      end
+
+      # What the user chose in the round before, when this request is its retry.
+      def input_choices
+        InputRequired.choices(fetch(@params, :inputResponses))
       end
 
       # The virtual tool declares `llm_model` itself, so the argument is never
@@ -419,7 +454,9 @@ module PostHog
         event = base_event(GENERIC_EVENT_TYPES.fetch(@kind), session_id, @request)
         event['resource_name'] = generic_resource_name
         event['parameters'] = Sanitization.build_captured_mcp_parameters(@request)
-        event['response'] = result unless result.nil? || no_response?(result)
+        # A prompt or a resource can ask for input too. Its round is not sent as a
+        # response, which would carry `requestState`.
+        event['response'] = result unless result.nil? || no_response?(result) || InputRequired.requests(result)
         event['is_error'] = !error.nil?
         event['error'] = Exceptions.capture_exception(error) if error
         finish_event(event, @request)
@@ -646,6 +683,19 @@ module PostHog
         end
 
         @headers['mcp-protocol-version'] || @token&.protocol_version
+      end
+
+      # True only for a declared version. A client that declares none is not assumed
+      # to be old.
+      def legacy_revision?
+        version = protocol_version
+        version.is_a?(String) && !version.empty? && self.class.legacy_era?(version)
+      end
+
+      # Set when the tool returned a round and the gem then failed the call,
+      # because a client on an older revision cannot receive one.
+      def refused_round_error_type
+        InputRequired::ERROR_TYPE if @scope[:unsent_round]
       end
 
       def extra

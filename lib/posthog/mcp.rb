@@ -11,10 +11,12 @@ require 'posthog/mcp/session'
 require 'posthog/mcp/identity'
 require 'posthog/mcp/tools'
 require 'posthog/mcp/exceptions'
+require 'posthog/mcp/url_credentials'
 require 'posthog/mcp/sanitization'
 require 'posthog/mcp/truncation'
 require 'posthog/mcp/conversation_id'
 require 'posthog/mcp/client_conversation'
+require 'posthog/mcp/input_required'
 require 'posthog/mcp/intent'
 require 'posthog/mcp/schema_mutation'
 require 'posthog/mcp/event_builder'
@@ -124,6 +126,17 @@ module PostHog
       # @return [String]
       def derive_session_id_from_conversation(conversation_id)
         Session.derive_session_id_from_conversation(conversation_id)
+      end
+
+      # What an `input_required` round asks for, to pass to
+      # {PostHog::MCP::Client#capture_input_required}; nil when the result is not
+      # a round, so it also tells a custom dispatcher which event to capture.
+      #
+      # @param result [Hash, MCP::Server::InputRequiredResult] a tool's result
+      # @return [Hash, nil] the round's `inputRequests`, ordered by key; empty
+      #   when the round carries only `requestState`
+      def input_requests(result)
+        InputRequired.requests(result)
       end
 
       # The canned `get_more_tools` result for custom dispatchers.
