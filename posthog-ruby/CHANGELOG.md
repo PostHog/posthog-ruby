@@ -1,5 +1,11 @@
 # posthog-ruby
 
+## 3.43.1
+
+### Patch Changes
+
+- 4965c2c: Percent-encode the flag key in `get_remote_config_payload` so it stays one URL path segment. An empty, `.` or `..` flag key is logged and returns `nil` without sending a request.
+
 ## 3.43.0
 
 ### Minor Changes
