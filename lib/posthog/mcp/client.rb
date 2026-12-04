@@ -15,18 +15,21 @@ module PostHog
       # @param opts [Hash] {PostHog::Client} options plus:
       # @option opts [String] :missing_capability_tool_name name of the virtual tool (default `get_more_tools`)
       # @option opts [Boolean] :mcp_exception_autocapture emit a sibling `$exception` for failed calls (default true)
+      # @option opts [Boolean] :capture_error_messages send the failure's text (default true)
       # @option opts [Boolean, ModelOptions] :capture_model capture the calling model (default true)
       def initialize(opts = {})
         opts = opts.transform_keys(&:to_sym)
         @missing_capability_tool_name = opts.delete(:missing_capability_tool_name) || Tools::GET_MORE_TOOLS_NAME
         @mcp_exception_autocapture = opts.delete(:mcp_exception_autocapture) != false
+        capture_error_messages = opts.delete(:capture_error_messages)
         capture_model = opts.key?(:capture_model) ? opts.delete(:capture_model) : true
         @capture_model_option = Options.new(capture_model: capture_model).capture_model
         super
         @mcp_sink = Sink.new(self)
         @mcp_options = Options.new(
           enable_exception_autocapture: @mcp_exception_autocapture,
-          missing_capability_tool_name: @missing_capability_tool_name
+          missing_capability_tool_name: @missing_capability_tool_name,
+          capture_error_messages: capture_error_messages
         )
       end
 

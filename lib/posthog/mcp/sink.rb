@@ -47,8 +47,11 @@ module PostHog
         end
         processed['id'] = Ids.new_prefixed_id('evt') unless processed['id'].is_a?(String) && !processed['id'].empty?
 
-        autocapture = options.nil? || options.enable_exception_autocapture
-        payloads = EventBuilder.build(processed, enable_exception_autocapture: autocapture)
+        payloads = EventBuilder.build(
+          processed,
+          enable_exception_autocapture: options.nil? || options.enable_exception_autocapture,
+          capture_error_messages: options.nil? || options.capture_error_messages
+        )
         apply_before_send(payloads, options)
       end
 
