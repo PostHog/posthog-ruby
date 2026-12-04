@@ -2491,12 +2491,13 @@ module PostHog
     end
 
     def _request_remote_config_payload(flag_key)
-      if ['', '.', '..'].include?(flag_key)
+      flag_key_bytes = flag_key.b
+      if ['', '.', '..'].include?(flag_key_bytes)
         logger.error("[FEATURE FLAGS] Remote config requires a non-empty, non-dot flag key, got #{flag_key.inspect}")
         return nil
       end
 
-      segment = flag_key.b.gsub(/[^A-Za-z0-9\-._~]/n) { |byte| format('%%%02X', byte.ord) }
+      segment = flag_key_bytes.gsub(/[^A-Za-z0-9\-._~]/n) { |byte| format('%%%02X', byte.ord) }
       uri = URI("#{@host}/api/projects/@current/feature_flags/#{segment}/remote_config")
       uri.query = URI.encode_www_form([['token', @project_api_key]])
       req = Net::HTTP::Get.new(uri)

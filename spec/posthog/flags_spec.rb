@@ -610,7 +610,7 @@ module PostHog
       end
     end
 
-    ['', '.', '..'].each do |flag_key|
+    ['', '.', '..', "\u2E2E".encode('UTF-16LE')].each do |flag_key|
       it "refuses flag key #{flag_key.inspect} without sending a request" do
         stub_request(:get, %r{/remote_config}).to_return(status: 200, body: { test: 'payload' }.to_json)
 
