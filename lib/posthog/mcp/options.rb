@@ -66,11 +66,19 @@ module PostHog
       attr_reader :before_send
       # @return [#call, nil] `(request, extra) -> Hash | nil`, spread flat onto every auto-captured event.
       attr_reader :event_properties
+      # @return [Boolean] Send `$mcp_parameters`. Default true.
+      attr_reader :capture_parameters
+      # @return [Boolean] Send `$mcp_response`. Default true.
+      attr_reader :capture_responses
+      # @return [Boolean] Send the failure's text. When false, `$mcp_error_message` and the `$exception`
+      #   value say only which tool failed; the type is kept. Default true.
+      attr_reader :capture_error_messages
 
       def initialize(logger: nil, report_missing: false, missing_capability_tool_name: nil,
                      enable_conversation_id: true, enable_exception_autocapture: true, context: true,
                      capture_model: true, identify: nil, intent_fallback: nil, before_send: nil,
-                     event_properties: nil)
+                     event_properties: nil, capture_parameters: true, capture_responses: true,
+                     capture_error_messages: true)
         @logger = logger
         @report_missing = report_missing == true
         @missing_capability_tool_name = missing_capability_tool_name
@@ -82,6 +90,9 @@ module PostHog
         @intent_fallback = intent_fallback
         @before_send = before_send
         @event_properties = event_properties
+        @capture_parameters = capture_parameters != false
+        @capture_responses = capture_responses != false
+        @capture_error_messages = capture_error_messages != false
       end
 
       # @return [Boolean]

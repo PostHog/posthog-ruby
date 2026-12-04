@@ -21,6 +21,19 @@ module PostHog
         batch
       end
 
+      # Runs after sanitizing and truncating, so the name in the message is the
+      # one the event sends. The type is pinned first because a dispatch wrapper
+      # is recognised by its text.
+      def without_error_text(event)
+        error = event['error']
+        subject = tool_call?(event) ? "Tool #{event['resource_name']}" : event['event_type'].to_s.delete_prefix('mcp:')
+        placeholder = "#{subject} returned an error"
+        list = error['$exception_list']
+        list = list.map { |entry| entry.is_a?(Hash) ? entry.merge('value' => placeholder) : entry } if list.is_a?(Array)
+        error_type = present(event['error_type']) || present(Exceptions.primary_exception(error)['type'])
+        event.merge('error_type' => error_type, 'error' => error.merge('$exception_list' => list))
+      end
+
       def distinct_id(event)
         present(event['identify_actor_given_id']) || present(event['session_id']) || 'anonymous'
       end
