@@ -549,7 +549,7 @@ module PostHog
       end
     end
 
-    describe 'Phase 2 deprecation warnings' do
+    describe 'Phase 2 deprecation warnings', :deprecation_warnings do
       it 'is_feature_enabled emits a deprecation warning pointing at evaluate_flags' do
         stub_flags(flags_response)
         out = capture_stderr { client.is_feature_enabled('boolean-flag', 'user-1') }
@@ -737,7 +737,17 @@ module PostHog
         expect(snapshot.get_flag('beta-ui')).to be(true)
       end
 
-      # The spec's device-id row does not apply: this SDK has no device-id bucketing.
+      it 'reports missing_context for a device-bucketed flag without a device id' do
+        definition = flag_definition('checkout', bucketing_identifier: 'device_id')
+        definition[:filters][:groups][0][:rollout_percentage] = 50
+        c = local_client(definition)
+
+        snapshot = c.evaluate_flags('user-123', only_evaluate_locally: true)
+
+        expect(snapshot.keys).not_to include('checkout')
+        expect(snapshot.unresolved_flags).to eq('checkout' => UnresolvedFlagReason::MISSING_CONTEXT)
+      end
+
       [
         ['a missing person property', :plan_only, {}, UnresolvedFlagReason::MISSING_CONTEXT],
         ['an operator this SDK does not recognize', :unknown_operator, { plan: 'enterprise' },

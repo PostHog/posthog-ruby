@@ -1,5 +1,129 @@
 # posthog-ruby
 
+## 3.43.1
+
+### Patch Changes
+
+- 4965c2c: Percent-encode the flag key in `get_remote_config_payload` so it stays one URL path segment. An empty, `.` or `..` flag key is logged and returns `nil` without sending a request.
+
+## 3.43.0
+
+### Minor Changes
+
+- 548e33d: feat(error-tracking): add the `error_tracking: { release: }` option, which gives the release of captured exceptions as a name and version, such as a Git commit SHA, or as a PostHog release id. In Rails, set it with `config.error_tracking`. On `$exception` events, `POSTHOG_RELEASE_ID` is no longer added when the event already carries `$app_namespace` with `$app_version` or `$app_build`, or when the `error_tracking` release uses a name and version. Other events still get `POSTHOG_RELEASE_ID` as before.
+
+## 3.42.0
+
+### Minor Changes
+
+- adf6291: feat(emails): a code send takes `headers`, email headers PostHog puts on the email, and `tags`, names and values PostHog adds to the email's events
+
+### Patch Changes
+
+- 5c555c7: Local flag evaluation now reads each property filter from the properties of its own type, as `/flags` does. A `type: "person"` filter in a condition aggregated on a group reads the person properties and the person known-absent keys instead of the group's. A `group` filter whose `group_type_index` names another group type reads that group type's properties and known-absent keys. Without a key for that group type, the supplied properties for it count as complete, and an unmapped index resolves without context and doesn't match with it. A `group` filter without `group_type_index` in a person condition is now unresolved with `unsupported_definition` and falls back to `/flags`. Group properties passed without a group key are kept for local evaluation and sent to `/flags`. A filter without a `type` still reads the condition's properties.
+
+## 3.41.0
+
+### Minor Changes
+
+- 4de6ae3: Add `person_property_keys_known_absent:` and `group_property_keys_known_absent:` to flag evaluation methods and `SendFeatureFlagsOptions`. A listed key is treated as absent during local evaluation, even when a value for it is passed, so `is_not_set` and the negated operators match and other operators the SDK evaluates locally don't, without a remote request. An operator the SDK can't evaluate locally, or a missing condition value on an operator that needs one, still falls back to `/flags`. A listed `$feature_enrollment/<flag key>` means not enrolled, so the flag's release conditions decide it. Fallback `/flags` requests carry the same keys. Each list allows at most 1000 keys, per group type for groups. A longer list raises `ArgumentError`, except on `capture(send_feature_flags:)`, which logs a warning and captures the event without flags.
+
+### Patch Changes
+
+- 4de6ae3: Local evaluation now evaluates a flag dependency like a standalone flag, with its own aggregation, properties and bucketing identifier. A group-aggregated dependency reads its group's properties, and its conditions on a group that isn't passed are skipped, matching `/flags`.
+- 4de6ae3: Local flag evaluation now skips a group condition without a usable group key one condition at a time, as the server does. A group flag with a person condition (`aggregation_group_type_index: null`) is no longer `false` without the group key: the person condition still decides, also when the flag is a dependency. A group flag with a holdout that excludes anyone and no usable group key is now unresolved with `missing_context` and falls back to `/flags`.
+- 4de6ae3: Treat an empty, `nil`, boolean, array, hash, or non-finite number group key as no group key during local flag evaluation, as the server does. A condition aggregated on that group type is skipped, and a flag whose conditions are all skipped resolves to `false` locally instead of bucketing on the key's string form. A non-empty Symbol group key stays usable.
+- 3d6193c: Feature flag payloads that aren't valid JSON now read as no payload instead of being returned as a raw string. `evaluate_flags(...).get_flag_payload`, `get_feature_flag_result(...).payload` and the deprecated `get_feature_flag_payload` return `nil` and log a warning when a flag's stored payload can't be parsed, including empty and whitespace-only payloads. The flag's value and other flags' payloads are unaffected.
+
+## 3.40.0
+
+### Minor Changes
+
+- 4afdc89: Local feature flag evaluation supports flags that bucket on device id. Pass `device_id:` to `evaluate_flags` and the other flag methods, or set the `$device_id` person property. Person conditions of these flags hash the device id, and so does the holdout of a person-level flag; group conditions and a group flag's holdout keep the group key. Without a device id, every person condition of such a flag whose filters match is inconclusive, whatever its rollout or variants, and so is a person-level holdout above 0%. The flag falls back to `/flags` (or is reported as `missing_context` in local-only evaluation) instead of bucketing on the distinct id; a later group condition can still decide it. An explicit `device_id:` is sent to `/flags` as `device_id`.
+
+### Patch Changes
+
+- bdeb5a9: Fix local evaluation of flag dependencies that hit the dependency depth limit or evaluation budget. A dependency's fallback value computed while the limit cut off part of its chain is now reused only at the same depth, never deeper or past the limit. It is evaluated again once a flag that was cut off resolves, including through its own later conditions or a static cohort that requires the server. Caching unrelated flags no longer makes a too-deep chain be evaluated again until the budget runs out, so other dependencies of the same flag still resolve.
+
+## 3.39.0
+
+### Minor Changes
+
+- 81dccb6: Evaluate early-access feature enrollment locally, so local flag results match /flags. A flag with `feature_enrollment` resolves from the person property `$feature_enrollment/<flag key>` before its holdout and release conditions, and without that property it falls back to /flags (or stays unresolved with `missing_context` in local-only evaluation).
+
+## 3.38.0
+
+### Minor Changes
+
+- 13468cb: `PostHog::MCP` is now supported. It no longer prints an experimental warning to stderr when you require it or call `instrument`, and `PostHog::MCP::EXPERIMENTAL_NOTICE` is removed.
+
+## 3.37.1
+
+### Patch Changes
+
+- 8d096fb: Local flag evaluation now treats a `flag_evaluates_to` leaf inside a cohort as a non-match, as the flags service does, instead of falling back to the server. A negated leaf matches. A cohort flag leaf whose key isn't a string or number makes the cohort fall back to the server, wherever the leaf sits in the cohort, and a numeric key matches person properties.
+
+## 3.37.0
+
+### Minor Changes
+
+- 4b319f5: `PostHog::MCP` no longer sends a standalone `$identify` event. Every event already carries the identity your `identify` option resolves, as its `distinct_id`, `$set`, and `$groups`, and `$exception` now carries `$set` too.
+
+## 3.36.0
+
+### Minor Changes
+
+- 3abe395: `PostHog::MCP` groups Claude, Cursor, and OpenAI hosted connector calls by the conversation id each client sends in `_meta` (`com.anthropic/session`, `gen_ai.conversation.id`, and `openai/session`), so their sessions survive with the injected `conversation_id` turned off. These clients still get a conversation handle when they send no id.
+- fbbe32c: `PostHog::MCP` groups ChatGPT, Codex, and VS Code calls by the conversation id each client sends in `_meta`, and every event now carries `$mcp_session_source`. The id is never sent itself, not even in `$mcp_parameters`, so the request your `identify` and `event_properties` callbacks receive no longer has that `_meta` key. ChatGPT is no longer advertised or minted a `conversation_id`, and neither is a call whose session the transport already carries. On HTTP, a request that carries no session, including every 2026-07-28 request, gets a `$session_id` of its own instead of the server's or the per-request session the `mcp` gem assigns, and is no longer named after another client's handshake. A custom event captured during a tool call carries the session and identity that call records, including a conversation handle the call delivers.
+
+### Patch Changes
+
+- 2e4a46f: On stdio, `PostHog::MCP` rolls the connection's `$session_id` over for the first tool call that arrives 30 minutes or more after the previous tool call ended. Listings no longer keep the session alive, and every event of a call keeps the session the call arrived with, however long it runs. A custom event captured before the first request now carries the connection's session.
+
+## 3.35.5
+
+### Patch Changes
+
+- 9532ddc: `PostHog::Client.new` no longer raises `NoMethodError` when `Rails` is defined but has no usable logger: before the app boots (`Rails.logger` is `nil`), or when a gem such as `rails-html-sanitizer` defines `Rails` without railties. The default logger now looks up `Rails.logger` on every log call. It writes to `$stderr` until `Rails.logger` is set, then switches to it.
+
+## 3.35.4
+
+### Patch Changes
+
+- 7351215: The default logger (used outside Rails when `PostHog::Logging.logger` isn't set) now writes to `$stderr` instead of `$stdout`, so failed sends can't corrupt a program's stdout, such as a stdio MCP server's JSON-RPC stream. To keep logs on stdout, set `PostHog::Logging.logger = Logger.new($stdout)`.
+- 867628c: In `sync_mode`, `flush(timeout:)` and `shutdown(timeout:)` now honor the timeout. If a request is still in flight when it elapses, they return `false` instead of waiting for the request and its retries to finish. `shutdown` then closes the connection once that request completes. A timed call from an `on_error` callback returns `false` right away instead of raising `ThreadError`. Calls without a timeout behave as before.
+
+## 3.35.3
+
+### Patch Changes
+
+- cc4ca9d: `PostHog::MCP::Analytics#flush` no longer raises into host code or blocks without limit. It waits at most 10 seconds for the client to send its queue, and a failed or timed-out flush is logged instead of raised.
+
+## 3.35.2
+
+### Patch Changes
+
+- 0586335: Local flag evaluation treats a filter type it cannot evaluate, such as a cohort's `person_metadata` filter on first seen, as inconclusive instead of matching it against a person property with the same key. A later condition can still decide the flag, and otherwise it falls back to `/flags`.
+
+## 3.35.1
+
+### Patch Changes
+
+- b0a7eab: Set the gem author to PostHog. The gemspec listed an empty author.
+- b1135df: `Time`, `ActiveSupport::TimeWithZone` and `DateTime` values in event, identify and group properties and in transactional email `template_data` are now sent in UTC with a `Z` suffix, for example `2026-11-23T05:00:15.123Z` instead of `2026-11-23T10:30:15.123+05:30`. The moment in time doesn't change, and PostHog filters and breakdowns behave the same, but a `before_send` hook or downstream export that compares the raw string, or an email template that prints the raw variable (for example `{{ variables.renews_at }}`), sees a different value. `DateTime` values no longer go through ActiveSupport's `to_time`, so Rails 7.x no longer prints its `to_time_preserves_timezone` deprecation warning, and the result no longer depends on the Rails version, that setting or the server's `TZ`. `Date` values are unchanged.
+
+## 3.35.0
+
+### Minor Changes
+
+- fa5f566: Require Ruby 3.2 or later. Ruby 3.0 and 3.1 are end-of-life and CI hasn't tested them. The changelog for 3.0.0 already listed Ruby 3.2 as the minimum, but the gemspec still allowed 3.0. Apps on Ruby 3.0 or 3.1 will keep resolving to the last posthog-ruby release that allowed them.
+
+## 3.34.4
+
+### Patch Changes
+
+- e8568ce: `PostHog::MCP` capture no longer slows down on large agent input. The intent card check is linear in the length of a digit run; a long `context` argument made it quadratic. The intent is scanned only as far as truncation keeps it. Tool parameters are cut to the depth and breadth limits before sanitizing, and a sensitive key is redacted without reading what it holds. What counts as a card, SSN or phone number is unchanged.
+
 ## 3.34.3
 
 ### Patch Changes

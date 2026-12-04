@@ -122,9 +122,7 @@ RSpec.describe PostHog::MCP do
   end
 
   describe '.instrument' do
-    it 'returns a handle, is idempotent, and warns about being experimental' do
-      expect(PostHog::MCP).to receive(:experimental_notice!).at_least(:once).and_call_original
-      expect(Kernel).to receive(:warn).with(a_string_including('experimental')).once
+    it 'returns a handle and is idempotent' do
       handle = described_class.instrument(server, client)
       expect(handle).to be_a(PostHog::MCP::Analytics)
       data = described_class.tracking_data(server)
@@ -210,8 +208,20 @@ RSpec.describe PostHog::MCP do
       expect(stdout.lines.last).to eq("[PostHog::MCP::Analytics, true, 1]\n")
     end
 
+    it 'writes nothing to stderr when required and when instrumenting a server' do
+      script = <<~RUBY
+        require 'posthog/mcp'
+        client = PostHog::Client.new(api_key: 'phc_test', test_mode: true)
+        server = MCP::Server.new(name: 'spec-server', version: '1.0.0', tools: [])
+        PostHog::MCP.instrument(server, client)
+      RUBY
+
+      stdout, stderr, status = Open3.capture3(RbConfig.ruby, '-Ilib', '-e', script)
+      expect(status.success?).to be(true), stderr
+      expect([stdout, stderr]).to eq(['', ''])
+    end
+
     it 'falls back to the posthog-rails facade client when present' do
-      allow(Kernel).to receive(:warn)
       facade_client = PostHog::Client.new(api_key: 'phc_facade', test_mode: true)
       # posthog-rails installs `PostHog.client`; emulate it without disturbing a real facade loaded by other specs.
       had_facade = PostHog.respond_to?(:client)
@@ -242,8 +252,6 @@ RSpec.describe PostHog::MCP do
   end
 
   describe 'end to end over Server#handle' do
-    before { allow(Kernel).to receive(:warn) }
-
     it 'captures initialize, tools/list and a successful tool call with $lib override' do
       described_class.instrument(server, client, capture_model: false, enable_conversation_id: false)
       response = server.handle(initialize_request)
@@ -466,9 +474,7 @@ RSpec.describe PostHog::MCP do
   end
 
   describe 'identify, event_properties and before_send' do
-    before { allow(Kernel).to receive(:warn) }
-
-    it 'identifies once per session, sets $set/$groups and turns person processing on' do
+    it 'sets $set/$groups from identify and turns person processing on' do
       calls = 0
       identify = lambda do |_request, _extra|
         calls += 1
@@ -480,15 +486,12 @@ RSpec.describe PostHog::MCP do
       server.handle(initialize_request)
       3.times { |i| server.handle(rpc(i + 2, 'tools/call', { name: 'echo', arguments: { message: 'x' } })) }
       events = drain_events(client)
-      expect(events.count { |e| e[:event] == '$identify' }).to eq(1)
       expect(calls).to eq(4)
       call = events.find { |e| e[:event] == '$mcp_tool_call' }
       expect(call[:distinct_id]).to eq('user-1')
       expect(call[:properties]).to include('$set' => { 'name' => 'Alice' }, '$groups' => { 'organization' => 'org_123' },
                                            'env' => 'production')
       expect(call[:properties]).not_to have_key('$process_person_profile')
-      identify_event = events.find { |e| e[:event] == '$identify' }
-      expect(identify_event[:properties]['$mcp_resource_name']).to eq('Unknown')
     end
 
     it 'runs before_send per payload, dropping and mutating' do
@@ -614,8 +617,6 @@ RSpec.describe PostHog::MCP do
   end
 
   describe 'conversation ids, get_more_tools and llm_model' do
-    before { allow(Kernel).to receive(:warn) }
-
     it 'mints, prompts back, mirrors into structuredContent and anchors the session on an echo by default' do
       described_class.instrument(server, client)
       list = server.handle(rpc(1, 'tools/list'))
@@ -832,7 +833,6 @@ RSpec.describe PostHog::MCP do
 
   describe 'payload size' do
     it 'keeps every captured message under the core client per-message limit so it is not dropped' do
-      allow(Kernel).to receive(:warn)
       server.define_tool(name: 'huge', input_schema: { properties: {} }) do |**|
         MCP::Tool::Response.new([{ type: 'text', text: 'lorem ipsum ' * 5000 }])
       end
@@ -849,7 +849,6 @@ RSpec.describe PostHog::MCP do
 
   describe 'custom events' do
     it 'anchors an in-tool event on the echoed conversation and the identified person' do
-      allow(Kernel).to receive(:warn)
       capture_server = MCP::Server.new(name: 'spec-server', version: '9.9.9', tools: [PostHogMcpSpecCaptureTool])
       PostHogMcpSpecCaptureTool.analytics = described_class.instrument(
         capture_server, client, enable_conversation_id: true, identify: { distinct_id: 'user-1' }
@@ -882,7 +881,6 @@ RSpec.describe PostHog::MCP do
     end
 
     it 'sends custom events verbatim on the current session' do
-      allow(Kernel).to receive(:warn)
       handle = described_class.instrument(server, client)
       server.handle(initialize_request)
       handle.capture('feedback_submitted', { rating: 5 })
@@ -897,7 +895,6 @@ RSpec.describe PostHog::MCP do
 
   describe 'concurrency' do
     it 'does not cross-attribute concurrent requests' do
-      allow(Kernel).to receive(:warn)
       described_class.instrument(server, client)
       threads = 8.times.map do |i|
         Thread.new do
