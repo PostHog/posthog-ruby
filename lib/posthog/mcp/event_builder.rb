@@ -13,12 +13,27 @@ module PostHog
       module_function
 
       # @return [Array<Hash>] payloads `{'event', 'distinct_id', 'properties', 'timestamp'}`
-      def build(event, enable_exception_autocapture: true)
+      def build(event, enable_exception_autocapture: true, capture_error_messages: true)
+        event = without_error_text(event) unless capture_error_messages || !truthy?(event['error'])
         batch = [build_capture_event(event)]
         if event['is_error'] && truthy?(event['error']) && enable_exception_autocapture != false
           batch << build_exception_event(event)
         end
         batch
+      end
+
+      # Runs after sanitizing and truncating, so the name in the message is the
+      # one the event sends. The type is pinned first because a dispatch wrapper
+      # is recognised by its text.
+      def without_error_text(event)
+        error = event['error']
+        subject = tool_call?(event) ? "Tool #{event['resource_name']}" : event['event_type'].to_s.delete_prefix('mcp:')
+        placeholder = "#{subject} returned an error"
+        list = Array(error['$exception_list']).map do |entry|
+          entry.is_a?(Hash) ? entry.merge('value' => placeholder) : entry
+        end
+        error_type = present(event['error_type']) || present(Exceptions.primary_exception(error)['type'])
+        event.merge('error_type' => error_type, 'error' => error.merge('$exception_list' => list))
       end
 
       def distinct_id(event)

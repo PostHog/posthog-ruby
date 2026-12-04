@@ -48,6 +48,38 @@ These are the few things that differ from what the docs describe for the other S
   to stderr. Under Rails, warnings and SDK errors go to `Rails.logger`, so keep it (and any custom
   `PostHog::Logging.logger`) off stdout.
 
+## Turn off payload capture
+
+Tool arguments, results and error messages are captured by default. A server
+whose tools carry data it must not send turns each one off:
+
+```ruby
+PostHog::MCP.instrument(
+  server,
+  posthog,
+  capture_parameters: false,
+  capture_responses: false,
+  capture_error_messages: false
+)
+```
+
+| Option | When `false` |
+|--------|--------------|
+| `capture_parameters` | No event carries `$mcp_parameters`. Argument names, intent, model and conversation id are still captured. |
+| `capture_responses` | No event carries `$mcp_response`, including the content of an `isError` result. |
+| `capture_error_messages` | `$mcp_error_message` and the `$exception` value are `Tool <name> returned an error`, or `tools/list returned an error` and the like for a failed listing or resource read. The failure and `$mcp_error_type` are still captured. |
+
+An option that is off skips the work, not only the property: the SDK does not
+copy, sanitize or truncate that payload, so a large result adds nothing to the
+call. `before_send` runs after that work, so use it to edit a payload you still
+want and these options to leave one out. When a raised error is captured, the
+exception object is still read for its type and stack, but its message is not sent.
+
+A tool error often repeats its arguments, and an `isError` result's content is
+part of `$mcp_response`. To keep argument values out of failures, turn all three
+off. `PostHog::MCP::Client` takes `capture_error_messages: false` too; it sends
+the parameters and response you pass, so leave those out of the capture calls.
+
 ## Layout
 
 | File | What it does |

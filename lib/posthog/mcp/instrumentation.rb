@@ -333,7 +333,7 @@ module PostHog
         event['resource_name'] = name
         event['tool_description'] = @data.tool_descriptions[name]
         event['tool_category'] = @data.tool_categories[name]
-        event['parameters'] = Sanitization.build_captured_mcp_parameters(request)
+        event['parameters'] = captured_parameters(request)
         event['input_responses'] = input_choices
         event['conversation_id'] = conversation_id
         event['is_error'] = false
@@ -353,14 +353,14 @@ module PostHog
 
         if error
           event['is_error'] = true
-          event['error'] = Exceptions.capture_exception(error)
+          event['error'] = captured_error(error)
           event['error_type'] = error_type
         elsif !result.nil? && !no_response?(result)
-          event['response'] = result
+          event['response'] = captured_response(result)
           source = error_source.nil? ? result : error_source
           if tool_result_error?(source)
             event['is_error'] = true
-            event['error'] = Exceptions.capture_exception(Sanitization.stringify_keys(source))
+            event['error'] = captured_error(source)
           end
         end
 
@@ -372,7 +372,7 @@ module PostHog
         event = base_event(EventType::MCP_MISSING_CAPABILITY, session_id, request)
         event.delete('duration')
         event['resource_name'] = name
-        event['parameters'] = Sanitization.build_captured_mcp_parameters(request)
+        event['parameters'] = captured_parameters(request)
         context = arguments.is_a?(Hash) ? (arguments[:context] || arguments['context']) : nil
         if context.is_a?(String) && !context.strip.empty?
           event['user_intent'] = context.strip
@@ -401,7 +401,7 @@ module PostHog
         event = base_event(EventType::MCP_INPUT_REQUIRED, session_id, request)
         event['resource_name'] = name
         event['conversation_id'] = conversation_id
-        event['parameters'] = Sanitization.build_captured_mcp_parameters(request)
+        event['parameters'] = captured_parameters(request)
         event['input_requests'] = input_requests
         event['input_request_methods'] = InputRequired.methods_of(input_requests)
         event['input_responses'] = input_choices
@@ -424,14 +424,14 @@ module PostHog
       def record_tools_list(session_id, names:, response: nil, empty: false, error: nil)
         event = base_event(EventType::MCP_TOOLS_LIST, session_id, @request)
         event['listed_tool_names'] = names
-        event['parameters'] = Sanitization.build_captured_mcp_parameters(@request)
-        event['response'] = response unless response.nil? || no_response?(response)
+        event['parameters'] = captured_parameters(@request)
+        event['response'] = captured_response(response)
         event['is_error'] = !error.nil? || empty
         event['timestamp'] = Time.now.utc
         if error
-          event['error'] = Exceptions.capture_exception(error)
+          event['error'] = captured_error(error)
         elsif empty
-          event['error'] = Exceptions.capture_exception('tools/list returned no tools')
+          event['error'] = captured_error('tools/list returned no tools')
         end
         finish_event(event, @request)
       end
@@ -441,11 +441,11 @@ module PostHog
         event['client_name'] = client_name
         event['client_version'] = client_version
         event['protocol_version'] = protocol_version
-        event['parameters'] = Sanitization.build_captured_mcp_parameters(@request)
-        event['response'] = response unless response.nil? || no_response?(response)
+        event['parameters'] = captured_parameters(@request)
+        event['response'] = captured_response(response)
         if error
           event['is_error'] = true
-          event['error'] = Exceptions.capture_exception(error)
+          event['error'] = captured_error(error)
         end
         finish_event(event, @request)
       end
@@ -453,13 +453,29 @@ module PostHog
       def record_generic(session_id, result: nil, error: nil)
         event = base_event(GENERIC_EVENT_TYPES.fetch(@kind), session_id, @request)
         event['resource_name'] = generic_resource_name
-        event['parameters'] = Sanitization.build_captured_mcp_parameters(@request)
+        event['parameters'] = captured_parameters(@request)
         # A prompt or a resource can ask for input too. Its round is not sent as a
         # response, which would carry `requestState`.
-        event['response'] = result unless result.nil? || no_response?(result) || InputRequired.requests(result)
+        event['response'] = captured_response(result) unless InputRequired.requests(result)
         event['is_error'] = !error.nil?
-        event['error'] = Exceptions.capture_exception(error) if error
+        event['error'] = captured_error(error) if error
         finish_event(event, @request)
+      end
+
+      def captured_parameters(request)
+        Sanitization.build_captured_mcp_parameters(request) if @options.capture_parameters
+      end
+
+      def captured_response(result)
+        result if @options.capture_responses && !result.nil? && !no_response?(result)
+      end
+
+      # Only an exception has a type worth keeping without its text. The
+      # placeholder is made after sanitizing, by {EventBuilder}.
+      def captured_error(error)
+        return Exceptions.capture_exception(error) if error.is_a?(Exception)
+
+        Exceptions.capture_exception(@options.capture_error_messages ? Sanitization.stringify_keys(error) : '')
       end
 
       def base_event(event_type, session_id, request)

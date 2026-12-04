@@ -1,0 +1,166 @@
+# frozen_string_literal: true
+
+require_relative 'spec_helper'
+
+# Counts every walk over its contents, so a test can tell a payload that was
+# built from it from one that was skipped.
+module PostHogMcpSpecWalkCounter
+  WALKS = %i[each each_pair to_h map filter_map except slice].freeze
+
+  def walks
+    @walks ||= 0
+  end
+
+  WALKS.each do |name|
+    define_method(name) do |*args, &block|
+      @walks = walks + 1
+      super(*args, &block)
+    end
+  end
+end
+
+class PostHogMcpSpecCountedHash < Hash
+  include PostHogMcpSpecWalkCounter
+end
+
+class PostHogMcpSpecCountedArray < Array
+  include PostHogMcpSpecWalkCounter
+end
+
+class PostHogMcpSpecLookupTool < MCP::Tool
+  tool_name 'Get_Organization_Memberships'
+  input_schema(properties: { query: {} })
+  class << self
+    attr_accessor :content, :error
+
+    def call(**)
+      MCP::Tool::Response.new(content, error: error)
+    end
+  end
+end
+
+RSpec.describe 'MCP payload capture options' do
+  let(:client) { new_test_client }
+  let(:server) { MCP::Server.new(name: 'spec-server', version: '1', tools: [PostHogMcpSpecLookupTool]) }
+  let(:payload) { PostHogMcpSpecCountedHash.new.merge!('secret' => 'jane@example.com') }
+  let(:content) { PostHogMcpSpecCountedArray.new([{ type: 'text', text: 'ok' }]) }
+
+  before do
+    PostHogMcpSpecLookupTool.content = content
+    PostHogMcpSpecLookupTool.error = false
+  end
+
+  def instrument(**options)
+    PostHog::MCP.instrument(server, client, enable_conversation_id: false, capture_model: false, **options)
+  end
+
+  def call_tool(arguments: { query: payload })
+    server.handle(rpc(1, 'initialize', { protocolVersion: '2025-06-18', capabilities: {},
+                                         clientInfo: { name: 'c', version: '1' } }))
+    server.handle(rpc(2, 'tools/list'))
+    server.handle(rpc(3, 'tools/call', { name: 'Get_Organization_Memberships', arguments: arguments }))
+    drain_events(client)
+  end
+
+  # What the `mcp` gem itself does with the arguments and the result, which no
+  # option can skip. Walks beyond this are the SDK building a payload.
+  def gem_walks
+    gem_server = MCP::Server.new(name: 'plain', version: '1', tools: [PostHogMcpSpecLookupTool])
+    arguments = { query: PostHogMcpSpecCountedHash.new.merge!('secret' => 'x') }
+    PostHogMcpSpecLookupTool.content = PostHogMcpSpecCountedArray.new([{ type: 'text', text: 'ok' }])
+    gem_server.handle(rpc(1, 'tools/call', { name: 'Get_Organization_Memberships', arguments: arguments }))
+    { capture_parameters: arguments[:query].walks, capture_responses: PostHogMcpSpecLookupTool.content.walks }
+  ensure
+    PostHogMcpSpecLookupTool.content = content
+  end
+
+  def walks(option)
+    { capture_parameters: payload, capture_responses: content }.fetch(option).walks
+  end
+
+  describe PostHog::MCP::Options do
+    it 'captures every payload by default and only an explicit false turns one off' do
+      defaults = described_class.new
+      expect([defaults.capture_parameters, defaults.capture_responses, defaults.capture_error_messages])
+        .to eq([true, true, true])
+
+      off = described_class.new(capture_parameters: false, capture_responses: false, capture_error_messages: false)
+      expect([off.capture_parameters, off.capture_responses, off.capture_error_messages]).to eq([false] * 3)
+    end
+  end
+
+  {
+    capture_parameters: '$mcp_parameters',
+    capture_responses: '$mcp_response'
+  }.each do |option, property|
+    describe option.to_s do
+      it "sends #{property} by default and walks the payload to build it" do
+        events = instrument && call_tool
+        expect(events.last[:properties]).to have_key(property)
+        expect(walks(option)).to be > gem_walks.fetch(option)
+      end
+
+      it "sends no #{property} on any event and never walks the payload" do
+        events = instrument(option => false) && call_tool
+        expect(events.map { |e| e[:event] }).to eq(%w[$mcp_initialize $mcp_tools_list $mcp_tool_call])
+        expect(events.flat_map { |e| e[:properties].keys }).not_to include(property)
+        expect(walks(option)).to eq(gem_walks.fetch(option))
+        expect(events.last[:properties]['$mcp_tool_name']).to eq('Get_Organization_Memberships')
+      end
+    end
+  end
+
+  describe 'capture_error_messages' do
+    let(:error_content) { PostHogMcpSpecCountedArray.new([{ type: 'text', text: 'no row for jane@example.com' }]) }
+    let(:placeholder) { 'Tool Get_Organization_Memberships returned an error' }
+
+    def exception_values(events)
+      events.find { |e| e[:event] == '$exception' }[:properties]['$exception_list'].map { |entry| entry['value'] }
+    end
+
+    context 'with an isError result' do
+      before do
+        PostHogMcpSpecLookupTool.content = error_content
+        PostHogMcpSpecLookupTool.error = true
+      end
+
+      it 'sends the result text by default' do
+        events = instrument && call_tool
+        expect(events.first(3).last[:properties]['$mcp_error_message']).to eq('no row for jane@example.com')
+        expect(error_content.walks).to be_positive
+      end
+
+      it 'sends a placeholder, keeps type and the failure, and never reads the content' do
+        events = instrument(capture_error_messages: false, capture_responses: false) && call_tool
+        properties = events.find { |e| e[:event] == '$mcp_tool_call' }[:properties]
+        expect(properties).to include('$mcp_is_error' => true, '$mcp_error_type' => 'Error',
+                                      '$mcp_error_message' => placeholder)
+        expect(exception_values(events)).to eq([placeholder])
+        expect(error_content.walks).to eq(0)
+        expect(JSON.generate(events.map { |e| e[:properties] })).not_to include('jane')
+      end
+    end
+
+    context 'with a raised error' do
+      it 'keeps the original type through the dispatch wrapper' do
+        PostHogMcpSpecLookupTool.singleton_class.send(:define_method, :call) { |**| raise ArgumentError, 'for jane' }
+        events = instrument(capture_error_messages: false) && call_tool
+        properties = events.find { |e| e[:event] == '$mcp_tool_call' }[:properties]
+        expect(properties).to include('$mcp_error_type' => 'ArgumentError', '$mcp_error_message' => placeholder)
+        entries = events.find { |e| e[:event] == '$exception' }[:properties]['$exception_list']
+        expect(entries.map { |e| e['type'] }).to eq(%w[MCP::Server::RequestHandlerError ArgumentError])
+        expect(exception_values(events)).to all(eq(placeholder))
+      end
+    end
+  end
+
+  describe PostHog::MCP::Client do
+    it 'withholds error text and keeps the type when capture_error_messages is false' do
+      posthog = described_class.new(api_key: 'phc_test', test_mode: true, capture_error_messages: false)
+      posthog.capture_tool_call('lookup', distinct_id: 'u', is_error: true, error: ArgumentError.new('for jane'))
+      properties = drain_events(posthog).first[:properties]
+      expect(properties).to include('$mcp_error_type' => 'ArgumentError',
+                                    '$mcp_error_message' => 'Tool lookup returned an error')
+    end
+  end
+end
