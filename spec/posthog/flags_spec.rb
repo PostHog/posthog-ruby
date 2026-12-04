@@ -581,6 +581,46 @@ module PostHog
       expect(result[:test]).to eq('payload')
       expect(WebMock).to have_requested(:get, remote_config_endpoint)
     end
+
+    [
+      ['a/b?c#d e', 'a%2Fb%3Fc%23d%20e'],
+      ['50%', '50%25'],
+      ['a%2Fb', 'a%252Fb'],
+      ['café', 'caf%C3%A9'],
+      ['a-b.c_d~e', 'a-b.c_d~e'],
+      ['../../../users/@me/#', '..%2F..%2F..%2Fusers%2F%40me%2F%23']
+    ].each do |flag_key, segment|
+      ['', '/posthog'].each do |host_path|
+        it "keeps flag key #{flag_key.inspect} in one path segment for host path #{host_path.inspect}" do
+          endpoint = "https://us.i.posthog.com#{host_path}/api/projects/@current/feature_flags/#{segment}" \
+                     '/remote_config?token=testsecret'
+          stub_request(:get, endpoint).to_return(status: 200, body: { test: 'payload' }.to_json)
+          stub_request(:get, "https://us.i.posthog.com#{host_path}/flags/definitions?token=testsecret&send_cohorts=true")
+            .to_return(status: 200, body: { flags: [] }.to_json)
+          host_client = Client.new(
+            api_key: 'testsecret', secret_key: 'personal_key', host: "https://us.i.posthog.com#{host_path}",
+            test_mode: true
+          )
+
+          result = host_client.get_remote_config_payload(flag_key)
+
+          expect(result[:test]).to eq('payload')
+          expect(WebMock).to have_requested(:get, endpoint).once
+        end
+      end
+    end
+
+    ['', '.', '..'].each do |flag_key|
+      it "refuses flag key #{flag_key.inspect} without sending a request" do
+        stub_request(:get, %r{/remote_config}).to_return(status: 200, body: { test: 'payload' }.to_json)
+
+        expect(poller.get_remote_config_payload(flag_key)).to be_nil
+        expect(WebMock).not_to have_requested(:get, %r{/remote_config})
+
+        expect(poller.get_remote_config_payload('test-flag')[:test]).to eq('payload')
+        expect(WebMock).to have_requested(:get, remote_config_endpoint).once
+      end
+    end
   end
 
   describe 'Cohort evaluation' do
