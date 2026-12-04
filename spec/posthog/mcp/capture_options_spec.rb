@@ -31,9 +31,11 @@ class PostHogMcpSpecLookupTool < MCP::Tool
   tool_name 'Get_Organization_Memberships'
   input_schema(properties: { query: {} })
   class << self
-    attr_accessor :content, :error
+    attr_accessor :content, :error, :raises
 
     def call(**)
+      raise raises if raises
+
       MCP::Tool::Response.new(content, error: error)
     end
   end
@@ -48,6 +50,7 @@ RSpec.describe 'MCP payload capture options' do
   before do
     PostHogMcpSpecLookupTool.content = content
     PostHogMcpSpecLookupTool.error = false
+    PostHogMcpSpecLookupTool.raises = nil
   end
 
   def instrument(**options)
@@ -143,7 +146,7 @@ RSpec.describe 'MCP payload capture options' do
 
     context 'with a raised error' do
       it 'keeps the original type through the dispatch wrapper' do
-        PostHogMcpSpecLookupTool.singleton_class.send(:define_method, :call) { |**| raise ArgumentError, 'for jane' }
+        PostHogMcpSpecLookupTool.raises = ArgumentError.new('for jane')
         events = instrument(capture_error_messages: false) && call_tool
         properties = events.find { |e| e[:event] == '$mcp_tool_call' }[:properties]
         expect(properties).to include('$mcp_error_type' => 'ArgumentError', '$mcp_error_message' => placeholder)
@@ -152,6 +155,22 @@ RSpec.describe 'MCP payload capture options' do
         expect(exception_values(events)).to all(eq(placeholder))
       end
     end
+  end
+
+  it 'with every option off, requests other than a tool call carry no payload and no error text' do
+    instrument(capture_parameters: false, capture_responses: false, capture_error_messages: false,
+               report_missing: true)
+    server.handle(rpc(1, 'resources/list'))
+    server.handle(rpc(2, 'resources/read', { uri: 'file:///jane.txt' }))
+    server.handle(rpc(3, 'prompts/get', { name: 'jane' }))
+    server.handle(rpc(4, 'tools/call', { name: 'get_more_tools', arguments: { context: 'a tool for jane' } }))
+    events = drain_events(client)
+
+    expect(events.map { |e| e[:event] }).to include('$mcp_resources_list', '$mcp_resource_read', '$mcp_prompt_get',
+                                                    '$mcp_missing_capability')
+    expect(events.flat_map { |e| e[:properties].keys }).not_to include('$mcp_parameters', '$mcp_response')
+    failed = events.select { |e| e[:properties]['$mcp_is_error'] }
+    expect(failed.map { |e| e[:properties]['$mcp_error_message'] }).to eq(['prompts/get returned an error'])
   end
 
   describe PostHog::MCP::Client do
