@@ -8,6 +8,8 @@ module PostHog
     #
     # @api private
     module EventBuilder
+      WIRE_SESSION_SOURCES = { 'token' => 'transport', 'mcp' => 'transport' }.freeze
+
       module_function
 
       # @return [Array<Hash>] payloads `{'event', 'distinct_id', 'properties', 'timestamp'}`
@@ -44,6 +46,8 @@ module PostHog
       def add_session_id(event, properties)
         session_id = event['session_id']
         properties[Property::SESSION_ID] = session_id if session_id.is_a?(String) && !session_id.empty?
+        source = event['session_source']
+        properties[Property::SESSION_SOURCE] = WIRE_SESSION_SOURCES.fetch(source, source) if source
       end
 
       def add_conversation_id(event, properties)
@@ -102,6 +106,10 @@ module PostHog
         add_error_details(event, properties) if event['is_error']
         properties[Property::PARAMETERS] = event['parameters'] unless event['parameters'].nil?
         properties[Property::RESPONSE] = event['response'] unless event['response'].nil?
+        add_person_properties(event, properties)
+      end
+
+      def add_person_properties(event, properties)
         actor_data = event['identify_actor_data']
         properties['$set'] = actor_data.dup if actor_data.is_a?(Hash) && !actor_data.empty?
       end
@@ -128,6 +136,7 @@ module PostHog
         add_session_id(event, properties)
         add_conversation_id(event, properties)
         add_person_processing(event, properties)
+        add_person_properties(event, properties)
         add_groups(event, properties)
 
         error = event['error']

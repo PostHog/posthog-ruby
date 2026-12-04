@@ -222,6 +222,38 @@ module PostHog
         expect(sent_bodies.first.keys).to contain_exactly('template_key', 'subject', 'text', 'to')
       end
 
+      it 'sends headers and tags as given' do
+        stub_request(:post, send_url).to_return(accept)
+
+        send_code(headers: { 'X-Entity-Ref-ID' => 'order-1234' }, tags: { 'plan' => 'pro', 'flow' => 'order-shipped' })
+
+        expect(sent_bodies.first).to include('headers' => { 'X-Entity-Ref-ID' => 'order-1234' },
+                                             'tags' => { 'plan' => 'pro', 'flow' => 'order-shipped' })
+      end
+
+      it 'leaves out empty headers and tags' do
+        stub_request(:post, send_url).to_return(accept)
+
+        send_code(headers: {}, tags: {})
+
+        expect(sent_bodies.first.keys).not_to include('headers', 'tags')
+      end
+
+      it 'refuses headers or tags that are not a Hash', :aggregate_failures do
+        expect { send_code(headers: 'X-Entity-Ref-ID: order-1234') }
+          .to raise_error(ArgumentError, /headers must be a Hash/)
+        expect { send_code(tags: 'plan=pro') }.to raise_error(ArgumentError, /tags must be a Hash/)
+        expect(a_request(:any, %r{/messaging/})).not_to have_been_made
+      end
+
+      it 'refuses headers and tags on a template send' do
+        %i[headers tags].each do |field|
+          expect { send_template(field => { 'plan' => 'pro' }) }
+            .to raise_error(ArgumentError, /template_id doesn't take #{field}.*send with template_key/)
+        end
+        expect(a_request(:any, %r{/messaging/})).not_to have_been_made
+      end
+
       it 'refuses template_data, because local templates are not supported' do
         expect { send_code(template_data: { name: 'Ada' }) }
           .to raise_error(ArgumentError, /template_key doesn't take template_data/)
@@ -793,7 +825,6 @@ module PostHog
         expect { send_code(tracking: 'no') }.to raise_error(ArgumentError, /tracking must be/)
         expect { send_code(tracking: { clicks: 'yes' }) }.to raise_error(ArgumentError, /tracking\[:clicks\]/)
         expect { send_code(reply_to: [1]) }.to raise_error(ArgumentError, /reply_to/)
-        expect { send_template(headers: {}) }.to raise_error(ArgumentError, /unknown keyword: :headers/)
         expect(a_request(:any, %r{/messaging/})).not_to have_been_made
       end
     end
@@ -1113,13 +1144,16 @@ module PostHog
         stub_request(:post, send_url).to_return(schedule, schedule('2026-12-01T08:00:00.123000+00:00'))
 
         template = send_template(scheduled_at: Time.new(2026, 12, 1, 9, 0, 0.123r, '+01:00'))
-        code = send_code(scheduled_at: '2026-12-01T10:00:00.123+02:00')
+        code = send_code(scheduled_at: '2026-12-01T10:00:00.123+02:00',
+                         headers: { 'X-Entity-Ref-ID' => 'order-1234' }, tags: { 'plan' => 'pro' })
 
         [template, code].each do |result|
           expect(result).to have_attributes(id: message_id, status: 'scheduled',
                                             scheduled_at: Time.utc(2026, 12, 1, 8, 0, 0.123r))
         end
         expect(sent_bodies.map { |body| body['scheduled_at'] }).to eq([due, due])
+        expect(sent_bodies.last).to include('headers' => { 'X-Entity-Ref-ID' => 'order-1234' },
+                                            'tags' => { 'plan' => 'pro' })
       end
 
       it 'takes a Rails time with zone and a DateTime' do
@@ -1223,6 +1257,22 @@ module PostHog
           expect { send_template(scheduled_at: now + 61) }.to raise_error(EmailError) { |error|
             expect([error.code, error.message_id]).to eq(['schedule_not_confirmed', message_id])
           }
+        end
+
+        it 'measures the minute from the first request to the send route, not from the attachment upload' do
+          clock = now
+          allow(Time).to receive(:now) { clock }
+          sha256 = Digest::SHA256.hexdigest('hi')
+          stub_request(:post, 'https://us.posthog.com/api/messaging/attachments/uploads/').to_return do
+            clock = now + 2
+            { status: 200, body: JSON.generate(files: [{ sha256: sha256, status: 'present',
+                                                         expires_at: '2026-12-16T12:00:00Z' }]) }
+          end
+
+          result = send_code(scheduled_at: now + 61, attachments: [{ filename: 'a.txt', content: 'hi'.b }])
+
+          expect(result).to have_attributes(id: message_id, status: 'queued', scheduled_at: nil)
+          expect(sent_bodies.first['attachments']).to eq([{ 'sha256' => sha256, 'filename' => 'a.txt' }])
         end
 
         it 'measures the minute from the first attempt, not from a retry' do

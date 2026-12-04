@@ -43,8 +43,6 @@ module PostHog
                                   :is_missing_capability, keyword_init: true)
 
     # Configuration for {PostHog::MCP.instrument}.
-    #
-    # @note Experimental: option names may change in a future minor release.
     class Options
       # @return [#call, nil] STDIO-safe log sink receiving single String messages. Default: no-op.
       attr_reader :logger
