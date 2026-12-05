@@ -2491,6 +2491,16 @@ module PostHog
     end
 
     def _request_remote_config_payload(flag_key)
+      # The project token is checked before the secret key, so a client that can't send anything
+      # doesn't also complain about a credential it would never have used.
+      return nil if _blank_credential?(@project_api_key)
+
+      if _blank_credential?(@secret_key)
+        logger.warn('[FEATURE FLAGS] You have to specify a secret_key or personal_api_key to read a remote ' \
+                    'config payload.')
+        return nil
+      end
+
       flag_key_bytes = flag_key.b
       if ['', '.', '..'].include?(flag_key_bytes)
         logger.error("[FEATURE FLAGS] Remote config requires a non-empty, non-dot flag key, got #{flag_key.inspect}")
@@ -2503,8 +2513,62 @@ module PostHog
       req = Net::HTTP::Get.new(uri)
       req['Content-Type'] = 'application/json'
       req['Authorization'] = "Bearer #{@secret_key}"
+      req['User-Agent'] = @user_agent
 
-      _request(uri, req, @feature_flag_request_timeout_seconds)
+      # This capability has its own request path rather than sharing `_request`, whose status merging,
+      # retries and re-raising are shaped for the flags endpoints: a remote config read sends exactly one
+      # request, returns the payload as PostHog holds it, and never raises at the caller.
+      _remote_config_payload_response(uri, req)
+    end
+
+    # A credential that is missing, empty or only whitespace counts as not set.
+    def _blank_credential?(value)
+      value.nil? || value.to_s.strip.empty?
+    end
+
+    def _remote_config_payload_response(uri, req)
+      request_timeout = @feature_flag_request_timeout_seconds || 10
+
+      Net::HTTP.start(
+        uri.hostname,
+        uri.port,
+        use_ssl: uri.scheme == 'https',
+        open_timeout: request_timeout,
+        read_timeout: request_timeout,
+        write_timeout: request_timeout
+      ) do |http|
+        res = http.request(req)
+        status_code = res.code.to_i
+        unless (200..299).cover?(status_code)
+          logger.error(
+            "[FEATURE FLAGS] Unable to read remote config payload from #{_mask_tokens_in_url(uri.to_s)}: " \
+            "HTTP #{status_code}"
+          )
+          return nil
+        end
+
+        # A flag with no payload answers 200 with an empty body. That is no payload, not a failure.
+        body = res.body.to_s
+        return nil if body.strip.empty?
+
+        return _decode_remote_config_payload(body)
+      end
+    rescue StandardError => e
+      logger.error("[FEATURE FLAGS] Unable to read remote config payload from #{_mask_tokens_in_url(uri.to_s)}: #{e}")
+      nil
+    end
+
+    # The endpoint answers with a JSON string holding the payload's JSON text, so a decoded String is
+    # parsed once more. A string that isn't JSON is the payload itself and comes back unchanged.
+    def _decode_remote_config_payload(body)
+      decoded = JSON.parse(body, symbolize_names: true)
+      return decoded unless decoded.is_a?(String)
+
+      begin
+        JSON.parse(decoded, symbolize_names: true)
+      rescue JSON::ParserError
+        decoded
+      end
     end
 
     # Transient network errors that are safe to retry. Flag requests are
