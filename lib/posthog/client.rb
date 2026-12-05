@@ -564,7 +564,8 @@ module PostHog
     end
 
     # @param flag_key [String, Symbol] The unique flag key of the remote config feature flag.
-    # @return [Hash] The parsed remote config payload response.
+    # @return [Object, nil] The decoded remote config payload, or nil when the flag has no payload,
+    #   the client is disabled, no secret key is set, or the request did not complete.
     def get_remote_config_payload(flag_key)
       return nil if @disabled
 
