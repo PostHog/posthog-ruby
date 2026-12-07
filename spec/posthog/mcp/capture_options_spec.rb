@@ -197,6 +197,27 @@ RSpec.describe 'MCP payload capture options' do
     expect(failed.map { |e| e[:properties]['$mcp_error_message'] }).to eq(['prompts/get returned an error'])
   end
 
+  describe 'a credential in a name' do
+    let(:token) { "ghp_#{'a1B2c3D4e5' * 4}" }
+
+    it 'is redacted from a resource uri, whichever options are on' do
+      instrument(capture_parameters: false)
+      server.handle(rpc(1, 'resources/read', { uri: 'https://jane:hunter2@files.example.com/a?token=abc123&page=2' }))
+      name = drain_events(client).first[:properties]['$mcp_resource_name']
+      expect(name).to include('files.example.com', 'page=2')
+      expect(name).not_to include('hunter2', 'abc123')
+    end
+
+    it 'is redacted from the placeholder that replaces an error message' do
+      event = { 'event_type' => PostHog::MCP::EventType::MCP_TOOLS_CALL, 'resource_name' => "lookup_#{token}",
+                'session_id' => 's', 'is_error' => true,
+                'error' => PostHog::MCP::Exceptions.capture_exception(ArgumentError.new('for jane')) }
+      payloads = PostHog::MCP::Sink.new(client).process(event, PostHog::MCP::Options.new(capture_error_messages: false))
+
+      expect(JSON.generate(payloads)).not_to include(token)
+    end
+  end
+
   it 'holds a failure to the size limit after its messages are replaced' do
     event = {
       'event_type' => PostHog::MCP::EventType::MCP_TOOLS_CALL, 'resource_name' => 'n' * 256, 'session_id' => 's',
