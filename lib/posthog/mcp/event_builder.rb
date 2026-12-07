@@ -74,10 +74,18 @@ module PostHog
         event['event_type'] == EventType::MCP_UNKNOWN_TOOL
       end
 
+      def input_required?(event)
+        event['event_type'] == EventType::MCP_INPUT_REQUIRED
+      end
+
       def add_common_properties(event, properties)
+        add_input_required_properties(event, properties)
         if present(event['resource_name'])
-          properties[Property::RESOURCE_NAME] = event['resource_name']
-          properties[Property::TOOL_NAME] = event['resource_name'] if tool_call?(event) || unknown_tool?(event)
+          # A round is not a tool call, so it names the tool without `$mcp_resource_name`.
+          properties[Property::RESOURCE_NAME] = event['resource_name'] unless input_required?(event)
+          if tool_call?(event) || unknown_tool?(event) || input_required?(event)
+            properties[Property::TOOL_NAME] = event['resource_name']
+          end
         end
         if present(event['tool_description']) && tool_call?(event)
           properties[Property::TOOL_DESCRIPTION] =
@@ -107,6 +115,17 @@ module PostHog
         properties[Property::PARAMETERS] = event['parameters'] unless event['parameters'].nil?
         properties[Property::RESPONSE] = event['response'] unless event['response'].nil?
         add_person_properties(event, properties)
+      end
+
+      def add_input_required_properties(event, properties)
+        if input_required?(event)
+          properties[Property::INPUT_REQUEST_METHODS] = event['input_request_methods'] || []
+          properties[Property::INPUT_REQUESTS] = event['input_requests'] || {}
+        end
+        # A retry answers the round before it, whether it ends the call or asks again.
+        return if event['input_responses'].nil? || !(tool_call?(event) || input_required?(event))
+
+        properties[Property::INPUT_RESPONSES] = event['input_responses']
       end
 
       def add_person_properties(event, properties)

@@ -25,6 +25,24 @@ These are the few things that differ from what the docs describe for the other S
   event.
 * **Composed schemas are left alone.** A tool whose `input_schema` is `oneOf`/`allOf`/`anyOf` or a
   `$ref` has nothing injected into it and nothing stripped from its calls.
+* **A session answers an older client's round.** When a tool asks for input (`input_required`) and the
+  client is on a revision before 2026-07-28, the `mcp` gem asks through the session and runs the tool
+  again, so it stays one `$mcp_tool_call`. Without a session, or when the gem gives up, it is a failed
+  call with `$mcp_error_type: "input_required"`.
+* **A custom dispatcher picks the event.** `PostHog::MCP.input_requests(result)` returns a Hash for a
+  round and nil for anything else. Pass it, and the client's `inputResponses`, as you received them:
+  the SDK masks the questions, drops pre-filled form values, and keeps only what the user chose. A round
+  passed to `capture_tool_call` logs one warning and sends nothing, or the failed call without it when
+  `is_error` is set.
+
+  ```ruby
+  requests = PostHog::MCP.input_requests(result)
+  if requests
+    posthog.capture_input_required(name, input_requests: requests, input_responses: params[:inputResponses])
+  else
+    posthog.capture_tool_call(name, input_responses: params[:inputResponses])
+  end
+  ```
 * **stdio servers own `$stdout`.** The integration's own messages go only to the `logger:` you pass
   (default: nowhere). Outside Rails, misconfiguration warnings and the core SDK's default logger go
   to stderr. Under Rails, warnings and SDK errors go to `Rails.logger`, so keep it (and any custom
@@ -40,7 +58,8 @@ These are the few things that differ from what the docs describe for the other S
 | `session.rb`, `client_conversation.rb` | Session resolution and the clients whose `_meta` conversation ids it reads |
 | `client.rb` | `PostHog::MCP::Client` for custom dispatchers |
 | `rack_middleware.rb` | `Mcp-Session-Id` tokens for a custom Rack stack |
-| `sanitization.rb`, `truncation.rb` | Redaction and payload budgets |
+| `input_required.rb` | Reads what a round asks and what the user chose |
+| `sanitization.rb`, `url_credentials.rb`, `truncation.rb` | Redaction and payload budgets |
 
 Runnable example: [`examples/mcp_server.rb`](../../../examples/mcp_server.rb). Specs:
 `spec/posthog/mcp/`.

@@ -32,12 +32,26 @@ module PostHog
 
       # Capture a tool invocation. Emits `$mcp_tool_call` (+ `$exception` on error).
       #
+      # @param input_responses [Hash, nil] the request's `inputResponses`, as the
+      #   client sent them, when it answers an `input_required` round. Only each
+      #   answer's `action` is captured, never its content.
+      # @param response [Object, nil] the tool's result. A round is not a tool call,
+      #   so use {#capture_input_required} for it. Passed here, it logs one warning
+      #   and sends nothing, or the failed call without it when `is_error` is set.
       # @return [void]
       def capture_tool_call(tool_name, intent: nil, intent_source: nil, parameters: nil, response: nil,
                             duration_ms: nil, is_error: false, error: nil, error_type: nil, category: nil,
                             tool_description: nil, protocol_version: nil, distinct_id: nil, session_id: nil,
                             client_user_agent: nil, vendor_client: nil, set_properties: nil, groups: nil,
-                            properties: nil, timestamp: nil, llm_model: nil, llm_model_source: nil)
+                            properties: nil, timestamp: nil, llm_model: nil, llm_model_source: nil,
+                            input_responses: nil)
+        if InputRequired.requests(response)
+          warn_round_as_tool_call
+          return unless is_error
+
+          response = nil
+        end
+        error = nil if InputRequired.requests(error)
         event = base_event(EventType::MCP_TOOLS_CALL, distinct_id, session_id, set_properties, groups, properties,
                            timestamp, client_user_agent, vendor_client)
         event['resource_name'] = tool_name
@@ -49,6 +63,7 @@ module PostHog
         event['duration'] = duration_ms
         event['is_error'] = is_error == true
         event['error_type'] = error_type
+        event['input_responses'] = InputRequired.choices(input_responses)
         apply_intent(event, intent, intent_source)
         apply_model(event, llm_model, llm_model_source)
         if is_error
@@ -93,6 +108,34 @@ module PostHog
         event['is_error'] = is_error == true
         event['error_type'] = error_type
         event['error'] = Exceptions.capture_exception(error.nil? ? 'tools/list failed' : error) if is_error
+        emit(event)
+      end
+
+      # Capture an `input_required` round: the tool asked the client for more
+      # input instead of returning its result. Emits `$mcp_input_required`. Use
+      # it instead of {#capture_tool_call} when {PostHog::MCP.input_requests}
+      # returns a Hash; the retry that completes the call is the tool call.
+      #
+      # @param input_requests [Hash, nil] the round's `inputRequests`. Personal
+      #   data in each `message` is redacted, credentials are redacted everywhere,
+      #   and pre-filled form values are dropped.
+      # @param input_responses [Hash, nil] the request's `inputResponses`, as the
+      #   client sent them, when the request answers a round and the tool asks again
+      # @return [void]
+      def capture_input_required(tool_name, input_requests: nil, input_responses: nil, parameters: nil,
+                                 duration_ms: nil, protocol_version: nil, distinct_id: nil, session_id: nil,
+                                 client_user_agent: nil, vendor_client: nil, set_properties: nil, groups: nil,
+                                 properties: nil, timestamp: nil)
+        event = base_event(EventType::MCP_INPUT_REQUIRED, distinct_id, session_id, set_properties, groups,
+                           properties, timestamp, client_user_agent, vendor_client)
+        event['resource_name'] = tool_name
+        event['protocol_version'] = protocol_version
+        event['parameters'] = parameters
+        event['duration'] = duration_ms
+        requests = InputRequired.normalize_requests(input_requests)
+        event['input_requests'] = requests
+        event['input_request_methods'] = InputRequired.methods_of(requests)
+        event['input_responses'] = InputRequired.choices(input_responses)
         emit(event)
       end
 
@@ -186,6 +229,14 @@ module PostHog
       end
 
       private
+
+      def warn_round_as_tool_call
+        return if @warned_round_as_tool_call
+
+        @warned_round_as_tool_call = true
+        Log.warn(@mcp_options, 'capture_tool_call was given a result that asks the user for input, which is not a ' \
+                               'tool call, so the result was not sent. Use capture_input_required for it instead.')
+      end
 
       def base_event(event_type, distinct_id, session_id, set_properties, groups, properties, timestamp,
                      client_user_agent, vendor_client)
