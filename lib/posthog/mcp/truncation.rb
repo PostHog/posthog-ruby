@@ -60,8 +60,7 @@ module PostHog
       # Depth reduction stops where each request still shows its method and each answer its action.
       MIN_DEPTHS = { 'input_requests' => 2, 'input_responses' => 2 }.freeze
       # What the keys and methods of a round are cut to, when they alone are too big.
-      # Below 32 the standard method names are cut too, so the host's own properties go first.
-      ROUND_SHRINK_STEPS = [64, 32, :properties, 16, 8].freeze
+      ROUND_SHRINK_STEPS = [64, 32, 16, 8].freeze
 
       module_function
 
@@ -305,18 +304,20 @@ module PostHog
         truncate_largest_fields(minimal, MAX_EVENT_BYTES)
       end
 
-      # The last resort for the SDK's own event, because one that is still too big
-      # would be lost whole. Never for a payload `before_send` returned, whose
-      # `properties` is the whole event. The parameters and the response go first.
-      # Each request keeps its method.
+      # The last resort for an event that carries a round, because one that is still
+      # too big would be lost whole. Never for a payload `before_send` returned, whose
+      # `properties` is the whole event. The parameters and the response go first,
+      # then the round's names. Each request keeps its method. The host's own
+      # properties are never dropped: they can hold `$process_person_profile: false`.
       def shrink_round(event)
+        return event if event['input_requests'].nil? && event['input_responses'].nil?
         return event if json_byte_size(event) <= MAX_EVENT_BYTES
 
         shrunk = event.merge(event.slice('parameters', 'response').compact.transform_values { |v| normalize(v, 0) })
         ROUND_SHRINK_STEPS.each do |step|
           return shrunk if json_byte_size(shrunk) <= MAX_EVENT_BYTES
 
-          shrunk = step == :properties ? shrunk.except('properties') : shrunk.merge(shorten_names(shrunk, step))
+          shrunk = shrunk.merge(shorten_names(shrunk, step))
         end
         shrunk
       end

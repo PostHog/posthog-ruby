@@ -852,12 +852,27 @@ RSpec.describe 'PostHog::MCP input_required rounds' do
         expect(sent).to include('$mcp_parameters', 'own_argument_99' => 'n' * 100)
       end
 
-      it "gives up the host's own properties when nothing else is left" do
-        own = (0...100).to_h { |index| ["own_#{index}_#{'k' * 400}", 1] }
-        sent = round_with({ a: { method: 'roots/list' } }, properties: own, input_responses: accepted)
-        expect_fits(sent)
-        expect(sent).to include('$mcp_input_requests' => { 'a' => { 'method' => 'roots/list' } },
-                                '$mcp_input_responses' => { 'confirm' => { 'action' => 'accept' } })
+      # The opt-out matters most for an identified caller, whose event carries `$set`.
+      it "never drops the host's own properties, or their opt-out of person profiles" do
+        own = { '$process_person_profile' => false }.merge((0...99).to_h do |index|
+          [format('%02d', index) + ('n' * 300), 1]
+        end)
+        answers = (0...100).to_h { |index| ["#{'\u{1f600}' * 40}#{format('%02d', index)}", { action: 'accept' }] }
+        [nil, answers].each do |responses|
+          client.capture_tool_call('t', distinct_id: 'user_1', set_properties: { plan: 'pro' }, properties: own,
+                                        input_responses: responses)
+          sent = calls(drain_events(client))[0]
+          expect(sent).to include('$process_person_profile' => false, '$set' => { 'plan' => 'pro' })
+          expect(sent.keys & own.keys).to match_array(own.keys)
+        end
+      end
+
+      # Still too big after the usual cuts, because names cannot be cut. `main` sends
+      # this. The last resort for rounds would make the parameters `"[Object]"`.
+      it 'leaves the size of an event without a round as it was' do
+        own = (0...99).to_h { |index| [format('%02d', index) + ('n' * 300), 1] }
+        client.capture_tool_call('t', parameters: { arguments: { a: 1 } }, properties: own)
+        expect(calls(drain_events(client))[0]['$mcp_parameters']).to eq('arguments' => '[Object]')
       end
 
       it 'fits 100 long answer keys without changing a choice' do
