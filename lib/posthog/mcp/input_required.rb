@@ -31,7 +31,10 @@ module PostHog
       # @return [Hash, nil]
       def requests(result)
         result = result.to_h if round_object?(result)
-        return nil unless result.is_a?(Hash) && text(value(result, :resultType)) == RESULT_TYPE
+        # Either key counts: the `mcp` gem adds `resultType: 'complete'` beside a
+        # String-keyed round, so a result can carry both.
+        return nil unless result.is_a?(Hash) &&
+                          result.values_at(:resultType, 'resultType').any? { |type| text(type) == RESULT_TYPE }
 
         normalize_requests(value(result, :inputRequests))
       end
@@ -66,7 +69,8 @@ module PostHog
       end
 
       def entries(map)
-        hash_of(map).sort_by { |key, _| key.to_s }.first(MAX_ENTRIES).to_h { |key, entry| [key.to_s, entry] }
+        # The first entries by key, without sorting all of a map the client sent.
+        hash_of(map).min_by(MAX_ENTRIES) { |key, _| key.to_s }.to_h { |key, entry| [key.to_s, entry] }
       rescue StandardError
         {}
       end

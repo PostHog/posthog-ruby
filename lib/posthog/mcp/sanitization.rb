@@ -290,15 +290,19 @@ module PostHog
       end
 
       def sanitize_round_text(text)
-        sanitize_bounded(text, Truncation::MAX_STRING_LENGTH) { |head| UrlCredentials.redact(sanitize_string(head)) }
+        sanitize_bounded(text, Truncation::MAX_STRING_LENGTH) do |head|
+          UrlCredentials.redact(sanitize_string(SecretDetection.redact_known(head)))
+        end
       end
 
       # A server often writes the user's own details into its question, such as
       # the address an invoice goes to. Credentials, then personal data, then URLs:
-      # the URL pass must not hide an email from the personal data pass.
+      # the URL pass must not hide an email from the personal data pass. Known
+      # formats come first, because the word check skips a word over 200 characters
+      # and one in brackets, where a JWT often is.
       def sanitize_message(message)
         sanitize_bounded(message, Truncation::MAX_REQUEST_MESSAGE_LENGTH) do |head|
-          UrlCredentials.redact(redact_pii(sanitize_string(head)))
+          UrlCredentials.redact(redact_pii(sanitize_string(SecretDetection.redact_known(head))))
         end
       end
 

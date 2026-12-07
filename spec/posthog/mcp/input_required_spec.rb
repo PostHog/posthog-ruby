@@ -77,9 +77,13 @@ end
 class PostHogMcpSpecHashRoundTool < MCP::Tool
   tool_name 'hash_round'
   class << self
-    attr_accessor :symbols
+    attr_accessor :symbols, :strings
 
     def call(**)
+      if strings
+        return { 'resultType' => 'input_required', 'requestState' => 'opaque-state',
+                 'inputRequests' => { 'confirm' => PostHogMcpInputRequiredSpec.ask('Send it to ada@example.com?') } }
+      end
       unless symbols
         return { resultType: 'input_required', inputRequests: { confirm: PostHogMcpInputRequiredSpec.ask('Go?') },
                  requestState: 'opaque-state' }
@@ -228,6 +232,19 @@ RSpec.describe 'PostHog::MCP input_required rounds' do
     it 'reads a round a tool returns as a plain Hash' do
       call(1, 'hash_round')
       expect(rounds(drain_events(client))[0]['$mcp_input_requests']['confirm']['params']['message']).to eq('Go?')
+    end
+
+    # The gem adds `resultType: 'complete'` beside it, so the client reads it as complete.
+    it 'reads a round with String keys, and sends none of its private text' do
+      PostHogMcpSpecHashRoundTool.strings = true
+      call(1, 'hash_round')
+      events = drain_events(client)
+      expect(events.map { |event| event[:event] }).to eq(['$mcp_input_required'])
+      expect(rounds(events)[0].dig('$mcp_input_requests', 'confirm', 'params', 'message'))
+        .to eq('Send it to [redacted]?')
+      expect(events.to_s).not_to include('opaque-state', 'ada@example.com')
+    ensure
+      PostHogMcpSpecHashRoundTool.strings = false
     end
 
     it 'reads a round whose result type and method are Symbols, as they are sent' do
@@ -761,12 +778,21 @@ RSpec.describe 'PostHog::MCP input_required rounds' do
         expect(message(:'ada@example.com')).to eq('[redacted]')
       end
 
+      it 'redacts a long JWT in brackets in a message and a schema' do
+        jwt = "eyJhbGciOiJSUzI1NiJ9.#{'eyJzdWIiOiIxMjM0NTY3ODkwIn0' * 8}.#{'SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV' * 3}"
+        expect(jwt.length).to be > 200
+        params = { message: "Confirm (#{jwt})?", requestedSchema: { title: "Token [#{jwt}]" } }
+        sent = round_with({ a: { method: 'elicitation/create', params: params } })
+        expect(sent.dig('$mcp_input_requests', 'a', 'params'))
+          .to eq('message' => 'Confirm ([redacted])?', 'requestedSchema' => { 'title' => 'Token [[redacted]]' })
+      end
+
       it 'redacts a known secret in a message and a schema' do
         key = 'sk-proj-Ab1Cd2Ef3Gh4Ij5Kl6Mn7'
         params = { message: "Use #{key}?", requestedSchema: { title: "Use #{key}" } }
         sent = round_with({ a: { method: 'elicitation/create', params: params } })
         expect(sent.dig('$mcp_input_requests', 'a', 'params'))
-          .to eq('message' => 'Use [redacted]', 'requestedSchema' => { 'title' => 'Use [redacted]' })
+          .to eq('message' => 'Use [redacted]?', 'requestedSchema' => { 'title' => 'Use [redacted]' })
       end
 
       # Ten times the time it takes here. Without the limits these take seconds.
