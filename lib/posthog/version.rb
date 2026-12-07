@@ -1,5 +1,5 @@
 # frozen_string_literal: true
 
 module PostHog
-  VERSION = '3.44.0'
+  VERSION = '3.45.0'
 end
