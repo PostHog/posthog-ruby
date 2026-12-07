@@ -59,6 +59,11 @@ module PostHog
                              properties].freeze
       # Depth reduction stops where each request still shows its method and each answer its action.
       MIN_DEPTHS = { 'input_requests' => 2, 'input_responses' => 2 }.freeze
+      # Who and what an event belongs to. A shorter id would file it under someone else,
+      # so these are never cut: an event that cannot fit without them is dropped whole.
+      IDENTITY_FIELDS = %w[identify_actor_given_id session_id groups distinct_id].freeze
+      # The same, inside a built payload's properties.
+      IDENTITY_PROPERTIES = %w[$session_id $groups].freeze
       # What the keys and methods of a round are cut to, when they alone are too big.
       ROUND_SHRINK_STEPS = [64, 32, 16, 8].freeze
 
@@ -212,8 +217,16 @@ module PostHog
         when Array
           obj.each_with_index { |item, i| collect_string_paths(item, current_path + [i.to_s], results) }
         when Hash
-          obj.each { |key, value| collect_string_paths(value, current_path + [key.to_s], results) }
+          obj.each do |key, value|
+            next if identity?(current_path, key.to_s)
+
+            collect_string_paths(value, current_path + [key.to_s], results)
+          end
         end
+      end
+
+      def identity?(path, key)
+        (path.empty? && IDENTITY_FIELDS.include?(key)) || (path == ['properties'] && IDENTITY_PROPERTIES.include?(key))
       end
 
       def get_nested_value(obj, path)

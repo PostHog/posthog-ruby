@@ -603,6 +603,21 @@ RSpec.describe PostHog::MCP do
       expect(events[0][:properties].size).to be > 100
     end
 
+    it 'never shortens the distinct id or session when before_send grows a payload' do
+      id = "user_#{'x' * 115}"
+      before_send = lambda do |payload|
+        99.times { |index| payload['properties'][format('%02d', index) + ('n' * 400)] = index }
+        payload['properties']['$session_id'] = "ses_#{'s' * 150}"
+        payload
+      end
+      described_class.instrument(server, client, before_send: before_send, enable_conversation_id: false,
+                                                 identify: ->(_request, _extra) { { distinct_id: id } })
+      server.handle(rpc(1, 'tools/call', { name: 'echo', arguments: { message: 'hi' } }))
+      event = drain_events(client).find { |sent| sent[:event] == '$mcp_tool_call' }
+      expect(event[:distinct_id]).to eq(id)
+      expect(event[:properties]['$session_id']).to eq("ses_#{'s' * 150}")
+    end
+
     %i[identify event_properties intent_fallback].each do |callback|
       it "never lets #{callback} failures reach the tool" do
         calls = 0

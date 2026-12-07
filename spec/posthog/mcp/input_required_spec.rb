@@ -869,6 +869,21 @@ RSpec.describe 'PostHog::MCP input_required rounds' do
 
       # Still too big after the usual cuts, because names cannot be cut. `main` sends
       # this. The last resort for rounds would make the parameters `"[Object]"`.
+      it 'never shortens who or what the event belongs to' do
+        id = "user_#{'x' * 115}"
+        session = "ses_#{'s' * 150}"
+        group = "org_#{'g' * 150}"
+        answers = (0...100).to_h { |index| ["#{format('%02d', index)}#{'\u{1f600}' * 300}", { action: 'accept' }] }
+        own = (0...99).to_h { |index| [format('%02d', index) + ('n' * 300), 1] }
+        [{ input_responses: answers }, { properties: own }].each do |bulk|
+          client.capture_tool_call('t', distinct_id: id, session_id: session, groups: { company: group },
+                                        set_properties: { plan: 'pro' }, **bulk)
+          event = drain_events(client).find { |sent| sent[:event] == '$mcp_tool_call' }
+          expect(event[:distinct_id]).to eq(id)
+          expect(event[:properties]).to include('$session_id' => session, '$groups' => { 'company' => group })
+        end
+      end
+
       it 'leaves the size of an event without a round as it was' do
         own = (0...99).to_h { |index| [format('%02d', index) + ('n' * 300), 1] }
         client.capture_tool_call('t', parameters: { arguments: { a: 1 } }, properties: own)
