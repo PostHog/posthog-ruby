@@ -29,9 +29,23 @@ module PostHog
         subject = tool_call?(event) ? "Tool #{event['resource_name']}" : event['event_type'].to_s.delete_prefix('mcp:')
         placeholder = "#{subject} returned an error"
         list = error['$exception_list']
-        list = list.map { |entry| entry.is_a?(Hash) ? entry.merge('value' => placeholder) : entry } if list.is_a?(Array)
+        list = list.map { |entry| entry.is_a?(Hash) ? without_text(entry, placeholder) : entry } if list.is_a?(Array)
         error_type = present(event['error_type']) || present(Exceptions.primary_exception(error)['type'])
         event.merge('error_type' => error_type, 'error' => error.merge('$exception_list' => list))
+      end
+
+      # A frame's source lines can hold the literal text of a `raise`.
+      def without_text(entry, placeholder)
+        stacktrace = entry['stacktrace']
+        frames = stacktrace['frames'] if stacktrace.is_a?(Hash)
+        entry = entry.merge('value' => placeholder)
+        return entry unless frames.is_a?(Array)
+
+        entry.merge('stacktrace' => stacktrace.merge('frames' => frames.map { |frame| without_source(frame) }))
+      end
+
+      def without_source(frame)
+        frame.is_a?(Hash) ? frame.except(*Sanitization::SOURCE_CONTEXT_FIELDS) : frame
       end
 
       def distinct_id(event)

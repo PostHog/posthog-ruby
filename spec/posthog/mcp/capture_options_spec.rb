@@ -157,6 +157,30 @@ RSpec.describe 'MCP payload capture options' do
     end
   end
 
+  describe 'the error text a stack trace carries' do
+    let(:source_fields) { %w[pre_context context_line post_context] }
+
+    def frames(events)
+      events.find { |e| e[:event] == '$exception' }[:properties]['$exception_list']
+            .flat_map { |entry| entry.dig('stacktrace', 'frames') || [] }
+    end
+
+    before { PostHogMcpSpecLookupTool.raises = ArgumentError.new('for jane') }
+
+    it 'sends the source lines around the raise by default' do
+      events = instrument && call_tool
+      expect(frames(events).flat_map(&:keys)).to include('context_line')
+    end
+
+    it 'keeps each frame\'s location and not its source lines when capture_error_messages is false' do
+      events = instrument(capture_error_messages: false) && call_tool
+      kept = frames(events)
+      expect(kept).not_to be_empty
+      expect(kept.flat_map(&:keys)).to include('filename', 'lineno')
+      expect(kept.flat_map(&:keys) & source_fields).to be_empty
+    end
+  end
+
   it 'with every option off, requests other than a tool call carry no payload and no error text' do
     instrument(capture_parameters: false, capture_responses: false, capture_error_messages: false,
                report_missing: true)
@@ -186,7 +210,27 @@ RSpec.describe 'MCP payload capture options' do
       .to all(be <= PostHog::Defaults::Message::MAX_BYTES)
   end
 
+  describe PostHog::MCP::Options, 'with a value that is not a boolean' do
+    it 'warns and keeps capturing, as only false turns an option off' do
+      expect(Kernel).to receive(:warn).with(/capture_responses must be true or false, got "false"/)
+      options = described_class.new(capture_responses: 'false')
+      expect(options.capture_responses).to be(true)
+    end
+
+    it 'does not warn for true, false or nil' do
+      expect(Kernel).not_to receive(:warn)
+      described_class.new(capture_parameters: true, capture_responses: false, capture_error_messages: nil)
+    end
+  end
+
   describe PostHog::MCP::Client do
+    %i[capture_parameters capture_responses].each do |option|
+      it "raises for #{option}, as it sends only what you pass it" do
+        expect { described_class.new(api_key: 'phc_test', test_mode: true, option => false) }
+          .to raise_error(ArgumentError, /#{option}.*PostHog::MCP::Client/)
+      end
+    end
+
     it 'withholds error text and keeps the type when capture_error_messages is false' do
       posthog = described_class.new(api_key: 'phc_test', test_mode: true, capture_error_messages: false)
       posthog.capture_tool_call('lookup', distinct_id: 'u', is_error: true, error: ArgumentError.new('for jane'))

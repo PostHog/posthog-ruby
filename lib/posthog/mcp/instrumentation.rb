@@ -402,6 +402,7 @@ module PostHog
         event['resource_name'] = name
         event['conversation_id'] = conversation_id
         event['parameters'] = captured_parameters(request)
+        input_requests = InputRequired.without_content(input_requests) unless @options.capture_responses
         event['input_requests'] = input_requests
         event['input_request_methods'] = InputRequired.methods_of(input_requests)
         event['input_responses'] = input_choices

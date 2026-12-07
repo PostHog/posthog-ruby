@@ -47,6 +47,18 @@ module PostHog
         entries(requests).transform_values { |request| wire_request(request) }
       end
 
+      # What a round asks with the question left out: each request's method and an
+      # elicitation's mode.
+      #
+      # @param requests [Hash] from {requests}
+      # @return [Hash]
+      def without_content(requests)
+        requests.transform_values do |request|
+          mode = value(hash_of(request['params']), :mode)
+          { 'method' => request['method'], 'params' => mode.nil? ? nil : { 'mode' => mode } }.compact
+        end
+      end
+
       # What the user chose for each request, or nil when the client sent no answers.
       # Only an elicitation's `action` is kept: the rest of an answer is what the
       # user typed, and no redaction can make that safe.

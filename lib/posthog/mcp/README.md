@@ -65,9 +65,9 @@ PostHog::MCP.instrument(
 
 | Option | When `false` |
 |--------|--------------|
-| `capture_parameters` | No event carries `$mcp_parameters`. Argument names, intent, model and conversation id are still captured. |
-| `capture_responses` | No event carries `$mcp_response`, including the content of an `isError` result. |
-| `capture_error_messages` | `$mcp_error_message` and the `$exception` value are `Tool <name> returned an error`, or `tools/list returned an error` and the like for a failed listing or resource read. The failure and `$mcp_error_type` are still captured. |
+| `capture_parameters` | No event carries `$mcp_parameters`, so argument names go too. Intent, model and conversation id are still captured. |
+| `capture_responses` | No event carries `$mcp_response`, including the content of an `isError` result, and each request in `$mcp_input_requests` keeps only its `method` and, for an elicitation, its `mode`. |
+| `capture_error_messages` | `$mcp_error_message` and the `$exception` value are `Tool <name> returned an error`, or `tools/list returned an error` and the like for a failed listing or resource read. The failure, `$mcp_error_type` and each stack frame's location are still captured, but not its source lines. |
 
 An option that is off skips the work, not only the property: the SDK does not
 copy, sanitize or truncate that payload, so a large result adds nothing to the
@@ -77,8 +77,10 @@ exception object is still read for its type and stack, but its message is not se
 
 A tool error often repeats its arguments, and an `isError` result's content is
 part of `$mcp_response`. To keep argument values out of failures, turn all three
-off. `PostHog::MCP::Client` takes `capture_error_messages: false` too; it sends
-the parameters and response you pass, so leave those out of the capture calls.
+off. `PostHog::MCP::Client` takes `capture_error_messages: false` too. It sends
+the parameters and response you pass, so it raises `ArgumentError` for
+`capture_parameters` and `capture_responses`: leave those out of the capture calls.
+A value other than `true` or `false` logs a warning and counts as `true`.
 
 ## Layout
 

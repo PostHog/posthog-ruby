@@ -90,9 +90,9 @@ module PostHog
         @intent_fallback = intent_fallback
         @before_send = before_send
         @event_properties = event_properties
-        @capture_parameters = capture_parameters != false
-        @capture_responses = capture_responses != false
-        @capture_error_messages = capture_error_messages != false
+        @capture_parameters = capture?(:capture_parameters, capture_parameters)
+        @capture_responses = capture?(:capture_responses, capture_responses)
+        @capture_error_messages = capture?(:capture_error_messages, capture_error_messages)
       end
 
       # @return [Boolean]
@@ -116,6 +116,15 @@ module PostHog
       end
 
       private
+
+      # Only false turns a payload off, so a value that is neither true, false nor
+      # nil, such as `'false'` read from an environment variable, is flagged.
+      def capture?(name, value)
+        unless [true, false, nil].include?(value)
+          Log.warn(self, "#{name} must be true or false, got #{value.inspect}; it is treated as true")
+        end
+        value != false
+      end
 
       def normalize_context(context)
         case context

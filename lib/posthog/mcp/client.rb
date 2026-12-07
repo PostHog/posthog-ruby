@@ -12,6 +12,10 @@ module PostHog
     #   posthog = PostHog::MCP::Client.new(api_key: 'phc_...', host: 'https://us.i.posthog.com')
     #   posthog.capture_tool_call('search_docs', duration_ms: 42, distinct_id: 'user_123')
     class Client < PostHog::Client
+      # This client sends the parameters and response it is given, so it has no switch for them.
+      PAYLOAD_OPTIONS = %i[capture_parameters capture_responses].freeze
+      private_constant :PAYLOAD_OPTIONS
+
       # @param opts [Hash] {PostHog::Client} options plus:
       # @option opts [String] :missing_capability_tool_name name of the virtual tool (default `get_more_tools`)
       # @option opts [Boolean] :mcp_exception_autocapture emit a sibling `$exception` for failed calls (default true)
@@ -19,6 +23,7 @@ module PostHog
       # @option opts [Boolean, ModelOptions] :capture_model capture the calling model (default true)
       def initialize(opts = {})
         opts = opts.transform_keys(&:to_sym)
+        reject_payload_options(opts)
         @missing_capability_tool_name = opts.delete(:missing_capability_tool_name) || Tools::GET_MORE_TOOLS_NAME
         @mcp_exception_autocapture = opts.delete(:mcp_exception_autocapture) != false
         capture_error_messages = opts.delete(:capture_error_messages)
@@ -232,6 +237,13 @@ module PostHog
       end
 
       private
+
+      def reject_payload_options(opts)
+        option = PAYLOAD_OPTIONS.find { |name| opts.key?(name) }
+        return unless option
+
+        raise ArgumentError, "#{option} is not an option of PostHog::MCP::Client: leave out what it should not send"
+      end
 
       def warn_round_as_tool_call
         return if @warned_round_as_tool_call

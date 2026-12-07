@@ -181,6 +181,21 @@ RSpec.describe 'PostHog::MCP input_required rounds' do
       end
     end
 
+    context 'with capture_responses off' do
+      let(:options) { { capture_responses: false } }
+
+      it 'keeps each request\'s method and an elicitation\'s mode, and not what it asks' do
+        call(1, 'send_invoice', arguments: { invoice_id: 42 })
+        events = drain_events(client)
+        round = rounds(events)[0]
+        expect(round['$mcp_input_requests']).to eq('a_roots' => { 'method' => 'roots/list' },
+                                                   'confirm' => { 'method' => 'elicitation/create',
+                                                                  'params' => { 'mode' => 'form' } })
+        expect(round['$mcp_input_request_methods']).to eq(['roots/list', 'elicitation/create'])
+        expect(events.to_s).not_to include('Send the invoice', 'requestedSchema')
+      end
+    end
+
     it 'keeps the choice on a retry that fails' do
       call(1, 'send_invoice', inputResponses: { confirm: { action: 'accept', content: { fail: true } } })
       failed = calls(drain_events(client))[0]
