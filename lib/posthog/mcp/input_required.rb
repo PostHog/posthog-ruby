@@ -31,7 +31,7 @@ module PostHog
       # @return [Hash, nil]
       def requests(result)
         result = result.to_h if round_object?(result)
-        return nil unless result.is_a?(Hash) && value(result, :resultType) == RESULT_TYPE
+        return nil unless result.is_a?(Hash) && text(value(result, :resultType)) == RESULT_TYPE
 
         normalize_requests(value(result, :inputRequests))
       end
@@ -73,7 +73,7 @@ module PostHog
 
       def wire_request(request)
         request = hash_of(request)
-        method = value(request, :method)
+        method = text(value(request, :method))
         return {} unless method.is_a?(String)
 
         params = value(request, :params) if method == ELICITATION_METHOD
@@ -109,6 +109,11 @@ module PostHog
 
       def map?(object)
         object.respond_to?(:to_h) && !object.is_a?(Array) && !object.nil?
+      end
+
+      # A Symbol is sent as its text, so it is read as its text.
+      def text(value)
+        value.is_a?(Symbol) ? value.to_s : value
       end
 
       def value(hash, key)

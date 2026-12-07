@@ -302,11 +302,13 @@ module PostHog
         fields.each do |field|
           minimal[field] = normalize(minimal[field], MIN_DEPTHS.fetch(field, 1)) unless minimal[field].nil?
         end
-        shrink_round(truncate_largest_fields(minimal, MAX_EVENT_BYTES))
+        truncate_largest_fields(minimal, MAX_EVENT_BYTES)
       end
 
-      # The last resort, because an event that is still too big would be lost whole.
-      # The parameters and the response go first. Each request keeps its method.
+      # The last resort for the SDK's own event, because one that is still too big
+      # would be lost whole. Never for a payload `before_send` returned, whose
+      # `properties` is the whole event. The parameters and the response go first.
+      # Each request keeps its method.
       def shrink_round(event)
         return event if json_byte_size(event) <= MAX_EVENT_BYTES
 
@@ -379,7 +381,7 @@ module PostHog
           result[field] = normalize(result[field]) unless result[field].nil?
         end
 
-        truncate_to_size(result)
+        shrink_round(truncate_to_size(result))
       end
     end
   end

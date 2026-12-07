@@ -77,9 +77,16 @@ end
 class PostHogMcpSpecHashRoundTool < MCP::Tool
   tool_name 'hash_round'
   class << self
+    attr_accessor :symbols
+
     def call(**)
-      { resultType: 'input_required', inputRequests: { confirm: PostHogMcpInputRequiredSpec.ask('Go?') },
-        requestState: 'opaque-state' }
+      unless symbols
+        return { resultType: 'input_required', inputRequests: { confirm: PostHogMcpInputRequiredSpec.ask('Go?') },
+                 requestState: 'opaque-state' }
+      end
+
+      form = { method: :'elicitation/create', params: { message: 'Go?', requestedSchema: { default: 'Ada' } } }
+      { resultType: :input_required, inputRequests: { confirm: form }, requestState: 'opaque-state' }
     end
   end
 end
@@ -221,6 +228,19 @@ RSpec.describe 'PostHog::MCP input_required rounds' do
     it 'reads a round a tool returns as a plain Hash' do
       call(1, 'hash_round')
       expect(rounds(drain_events(client))[0]['$mcp_input_requests']['confirm']['params']['message']).to eq('Go?')
+    end
+
+    it 'reads a round whose result type and method are Symbols, as they are sent' do
+      PostHogMcpSpecHashRoundTool.symbols = true
+      expect(call(1, 'hash_round')['result']['resultType']).to eq('input_required')
+      events = drain_events(client)
+      expect(events.map { |event| event[:event] }).to eq(['$mcp_input_required'])
+      expect(rounds(events)[0]['$mcp_input_requests']).to eq('confirm' => { 'method' => 'elicitation/create',
+                                                                            'params' => { 'message' => 'Go?',
+                                                                                          'requestedSchema' => {} } })
+      expect(events.to_s).not_to include('opaque-state', 'Ada')
+    ensure
+      PostHogMcpSpecHashRoundTool.symbols = false
     end
 
     it 'leaves a round the client cannot answer as the failed call the gem makes it' do
@@ -750,6 +770,18 @@ RSpec.describe 'PostHog::MCP input_required rounds' do
       end
 
       # Ten times the time it takes here. Without the limits these take seconds.
+      it 'reads a JWT only where a word starts, so a name of eyJ costs no more than another' do
+        jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NSJ9.c2lnbmF0dXJlMTIz'
+        expect(PostHog::MCP::Sanitization.sanitize_name("token=#{jwt}")).to eq('token=[redacted]')
+        timed = lambda do |name|
+          started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          20.times { PostHog::MCP::Sanitization.sanitize_name(name) }
+          Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+        end
+        timed.call('eyJ' * 426)
+        expect(timed.call('eyJ' * 426)).to be < [timed.call('a' * 1278) * 3, 0.01].max
+      end
+
       it 'costs what can be sent, not what was received' do
         megabyte = 1_000_000
         texts = { words: 'long name ' * (megabyte / 10), base64: 'A' * megabyte, emails: 'a@b.cc ' * (megabyte / 7),

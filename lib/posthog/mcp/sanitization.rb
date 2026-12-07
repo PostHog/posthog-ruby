@@ -583,6 +583,7 @@ module PostHog
         /mx
         KNOWN_SECRET_MAX_SCAN_LENGTH = 200
         SK_KEYS = [/sk-ant-[A-Za-z0-9_-]{16,}/, /sk-(?:proj-)?[A-Za-z0-9_-]{20,}/].freeze
+        JWT = /eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}/
         OTHER_KEYS = [
           /hf_[A-Za-z0-9]{34}/,
           /AKIA[0-9A-Z]{16}/,
@@ -611,13 +612,16 @@ module PostHog
           /ntn_[A-Za-z0-9]{40,}/,
           /shp(?:at|ca|pa|ss)_[a-fA-F0-9]{32}/,
           /NR(?:AK|JS|II|MA|RA)-[A-Za-z0-9]{27}/,
-          /eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}/
+          JWT
         ].freeze
         KNOWN_SECRET_RE = Regexp.union(*SK_KEYS, *OTHER_KEYS)
         # `sk-` starts a key at the start of a word, or after an escape (`%3Dsk-`,
         # `\\nsk-`). In `task-confirm-delete-production` it starts nothing.
         SK_START = /(?:(?<![A-Za-z0-9])|(?<=%\h\h)|(?<=\\[a-z]))/
-        KNOWN_SECRET_IN_NAME_RE = Regexp.union(/#{SK_START}(?:#{Regexp.union(SK_KEYS)})/, *OTHER_KEYS)
+        # A JWT starts a word too. Read from inside one, `eyJeyJeyJ...` makes the pattern
+        # rescan the rest of the name from every `eyJ`.
+        KNOWN_SECRET_IN_NAME_RE = Regexp.union(/#{SK_START}(?:#{Regexp.union(SK_KEYS)})/, *(OTHER_KEYS - [JWT]),
+                                               /(?<![A-Za-z0-9_-])#{JWT}/)
 
         module_function
 

@@ -590,6 +590,19 @@ RSpec.describe PostHog::MCP do
       expect(batch.length).to eq(events.length)
     end
 
+    it 'keeps a tool call whole when before_send adds more names than fit' do
+      before_send = lambda do |payload|
+        100.times { |index| payload['properties'][format('%03d', index) + ('k' * 347)] = index }
+        payload
+      end
+      described_class.instrument(server, client, before_send: before_send, enable_conversation_id: false)
+      server.handle(rpc(1, 'tools/call', { name: 'echo', arguments: { message: 'hi' } }))
+      events = drain_events(client)
+      expect(events.map { |e| e[:event] }).to eq(['$mcp_tool_call'])
+      expect(events[0][:properties]).to include('$mcp_tool_name' => 'echo', '$session_id' => a_string_starting_with('ses_'))
+      expect(events[0][:properties].size).to be > 100
+    end
+
     %i[identify event_properties intent_fallback].each do |callback|
       it "never lets #{callback} failures reach the tool" do
         calls = 0
