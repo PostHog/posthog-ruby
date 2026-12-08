@@ -165,7 +165,13 @@ RSpec.describe 'MCP payload capture options' do
             .flat_map { |entry| entry.dig('stacktrace', 'frames') || [] }
     end
 
-    before { PostHogMcpSpecLookupTool.raises = ArgumentError.new('for jane') }
+    # A short stack of this file's own frames, so the event stays under the size
+    # limit on a runner whose gems all count as application code.
+    before do
+      error = ArgumentError.new('for jane')
+      error.set_backtrace(["#{__FILE__}:#{__LINE__}:in 'frames'", "#{__FILE__}:#{__LINE__}:in 'call_tool'"])
+      PostHogMcpSpecLookupTool.raises = error
+    end
 
     it 'sends the source lines around the raise by default' do
       events = instrument && call_tool
@@ -208,6 +214,17 @@ RSpec.describe 'MCP payload capture options' do
       expect(name).not_to include('hunter2', 'abc123')
     end
 
+    [{ 'password' => 'hunter2' }, ['https://jane:hunter2@files.example.com'], 42].each do |name|
+      it "is dropped from the event when the resource name is #{name.class}, not a string" do
+        event = { 'event_type' => PostHog::MCP::EventType::MCP_RESOURCES_READ, 'resource_name' => name,
+                  'session_id' => 's' }
+        payloads = PostHog::MCP::Sink.new(client).process(event, PostHog::MCP::Options.new)
+
+        expect(payloads.flat_map(&:to_a).to_s).not_to include('hunter2')
+        expect(payloads.first['properties']).not_to have_key('$mcp_resource_name')
+      end
+    end
+
     it 'is redacted from the placeholder that replaces an error message' do
       event = { 'event_type' => PostHog::MCP::EventType::MCP_TOOLS_CALL, 'resource_name' => "lookup_#{token}",
                 'session_id' => 's', 'is_error' => true,
@@ -232,15 +249,17 @@ RSpec.describe 'MCP payload capture options' do
   end
 
   describe PostHog::MCP::Options, 'with a value that is not a boolean' do
-    it 'warns and keeps capturing, as only false turns an option off' do
-      expect(Kernel).to receive(:warn).with(/capture_responses must be true or false, got "false"/)
-      options = described_class.new(capture_responses: 'false')
-      expect(options.capture_responses).to be(true)
+    ['false', 'true', 0, 'jane@example.com'].each do |value|
+      it "raises for #{value.inspect} rather than leaving the payload on, and does not repeat it" do
+        expect { described_class.new(capture_responses: value) }
+          .to raise_error(ArgumentError, 'capture_responses must be true or false')
+      end
     end
 
-    it 'does not warn for true, false or nil' do
-      expect(Kernel).not_to receive(:warn)
-      described_class.new(capture_parameters: true, capture_responses: false, capture_error_messages: nil)
+    it 'accepts true, false and nil' do
+      options = described_class.new(capture_parameters: true, capture_responses: false, capture_error_messages: nil)
+      expect([options.capture_parameters, options.capture_responses, options.capture_error_messages])
+        .to eq([true, false, true])
     end
   end
 

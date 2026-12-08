@@ -80,7 +80,7 @@ part of `$mcp_response`. To keep argument values out of failures, turn all three
 off. `PostHog::MCP::Client` takes `capture_error_messages: false` too. It sends
 the parameters and response you pass, so it raises `ArgumentError` for
 `capture_parameters` and `capture_responses`: leave those out of the capture calls.
-A value other than `true` or `false` logs a warning and counts as `true`.
+A value other than `true`, `false` or `nil` raises `ArgumentError`, so a setting read from an environment variable as `'false'` cannot leave a payload on.
 
 ## Layout
 

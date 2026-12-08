@@ -117,12 +117,12 @@ module PostHog
 
       private
 
-      # Only false turns a payload off, so a value that is neither true, false nor
-      # nil, such as `'false'` read from an environment variable, is flagged.
+      # A value such as `'false'` read from an environment variable is rejected,
+      # not treated as true, so a deployment that meant to turn a payload off never
+      # sends it. The value is left out of the message because it may be the payload.
       def capture?(name, value)
-        unless [true, false, nil].include?(value)
-          Log.warn(self, "#{name} must be true or false, got #{value.inspect}; it is treated as true")
-        end
+        raise ArgumentError, "#{name} must be true or false" unless [true, false, nil].include?(value)
+
         value != false
       end
 
