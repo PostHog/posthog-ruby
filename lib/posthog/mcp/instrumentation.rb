@@ -34,6 +34,7 @@ module PostHog
       MODERN_PROTOCOL_REVISION = '2026-07-28'
       REVISION_SHAPE = /\A\d{4}-\d{2}-\d{2}\z/
       DRAFT_REVISION = 'draft'
+      TOOLS_LIST_ENVELOPE_KEYS = %w[nextCursor ttlMs cacheScope].freeze
       META_CLIENT_INFO_KEY = 'io.modelcontextprotocol/clientInfo'
       META_PROTOCOL_VERSION_KEY = 'io.modelcontextprotocol/protocolVersion'
       INJECTED_PARAMS = ['context', ConversationId::PARAM_NAME, ModelCapture::PARAM_NAME].freeze
@@ -282,10 +283,14 @@ module PostHog
       end
 
       # `resultType` is a lifecycle discriminator the gem stamps on every modern-wire reply, not envelope data.
+      # With `capture_responses` off only the paging and cache members are kept, so custom members like `_meta` stay out.
       def tools_list_envelope(result)
         return nil unless result.is_a?(Hash)
 
-        envelope = result.reject { |key, value| %w[tools resultType].include?(key.to_s) || value.nil? }
+        envelope = result.reject do |key, value|
+          value.nil? || %w[tools resultType].include?(key.to_s) ||
+            (!@options.capture_responses && !TOOLS_LIST_ENVELOPE_KEYS.include?(key.to_s))
+        end
         envelope unless envelope.empty?
       end
 

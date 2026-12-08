@@ -196,6 +196,17 @@ RSpec.describe 'MCP payload capture options' do
     expect(response).to eq('ttlMs' => 5000, 'cacheScope' => 'public')
   end
 
+  it 'keeps custom tools/list result members out of the envelope with capture_responses off' do
+    server = MCP::Server.new(name: 'spec-server', version: '1', tools: [PostHogMcpSpecLookupTool], ttl_ms: 5000)
+    server.configuration = MCP::Configuration.new(around_request: lambda { |_data, &handler|
+      handler.call.merge(_meta: { accountEmail: 'jane@example.com' }, custom: 'jane@example.com')
+    })
+    PostHog::MCP.instrument(server, client, enable_conversation_id: false, capture_responses: false)
+    server.handle(rpc(1, 'tools/list'))
+    response = drain_events(client).first[:properties]['$mcp_response']
+    expect(response).to eq('ttlMs' => 5000, 'cacheScope' => 'private')
+  end
+
   it 'with every option off, requests other than a tool call carry no payload and no error text' do
     instrument(capture_parameters: false, capture_responses: false, capture_error_messages: false,
                report_missing: true)
