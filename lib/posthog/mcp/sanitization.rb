@@ -230,6 +230,11 @@ module PostHog
         result['response'] = sanitize_response(result['response']) unless result['response'].nil?
         result['parameters'] = sanitize_limited_value(result['parameters']) unless result['parameters'].nil?
         result['user_intent'] = sanitize_intent(result['user_intent']) unless result['user_intent'].nil?
+        if result['resource_name'].is_a?(String)
+          result['resource_name'] = sanitize_name(result['resource_name'])
+        else
+          result.delete('resource_name')
+        end
         result['error'] = sanitize_exception_values(result['error']) unless result['error'].nil?
         sanitize_input_required(result)
       end

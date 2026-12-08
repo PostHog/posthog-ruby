@@ -18,6 +18,7 @@ module PostHog
       # The only request that is a question to the user. A sampling request is a
       # prompt built from the conversation, so it keeps no more than its method.
       ELICITATION_METHOD = 'elicitation/create'
+      ELICITATION_MODES = %w[form url].freeze
       # What an elicitation answer can say. Anything else is not a choice, so it is not kept.
       ACTIONS = %w[accept decline cancel].freeze
       # A task changes how the client runs the request. It is not part of the question.
@@ -45,6 +46,19 @@ module PostHog
       # @return [Hash]
       def normalize_requests(requests)
         entries(requests).transform_values { |request| wire_request(request) }
+      end
+
+      # What a round asks with the question left out: each request's method and an
+      # elicitation's mode, when it is one the spec defines.
+      #
+      # @param requests [Hash] from {requests}
+      # @return [Hash]
+      def without_content(requests)
+        requests.transform_values do |request|
+          mode = value(hash_of(request['params']), :mode)
+          mode = nil unless ELICITATION_MODES.include?(mode)
+          { 'method' => request['method'], 'params' => mode.nil? ? nil : { 'mode' => mode } }.compact
+        end
       end
 
       # What the user chose for each request, or nil when the client sent no answers.
