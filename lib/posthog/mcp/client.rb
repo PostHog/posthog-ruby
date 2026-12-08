@@ -26,16 +26,15 @@ module PostHog
         reject_payload_options(opts)
         @missing_capability_tool_name = opts.delete(:missing_capability_tool_name) || Tools::GET_MORE_TOOLS_NAME
         @mcp_exception_autocapture = opts.delete(:mcp_exception_autocapture) != false
-        capture_error_messages = opts.delete(:capture_error_messages)
         capture_model = opts.key?(:capture_model) ? opts.delete(:capture_model) : true
         @capture_model_option = Options.new(capture_model: capture_model).capture_model
-        super
-        @mcp_sink = Sink.new(self)
         @mcp_options = Options.new(
           enable_exception_autocapture: @mcp_exception_autocapture,
           missing_capability_tool_name: @missing_capability_tool_name,
-          capture_error_messages: capture_error_messages
+          capture_error_messages: opts.delete(:capture_error_messages)
         )
+        super
+        @mcp_sink = Sink.new(self)
       end
 
       # Capture a tool invocation. Emits `$mcp_tool_call` (+ `$exception` on error).

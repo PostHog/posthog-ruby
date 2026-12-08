@@ -187,6 +187,15 @@ RSpec.describe 'MCP payload capture options' do
     end
   end
 
+  it 'keeps the tools/list result envelope with capture_responses off, and never the tools' do
+    server = MCP::Server.new(name: 'spec-server', version: '1', tools: [PostHogMcpSpecLookupTool],
+                             ttl_ms: 5000, cache_scope: 'public')
+    PostHog::MCP.instrument(server, client, enable_conversation_id: false, capture_responses: false)
+    server.handle(rpc(1, 'tools/list'))
+    response = drain_events(client).first[:properties]['$mcp_response']
+    expect(response).to eq('ttlMs' => 5000, 'cacheScope' => 'public')
+  end
+
   it 'with every option off, requests other than a tool call carry no payload and no error text' do
     instrument(capture_parameters: false, capture_responses: false, capture_error_messages: false,
                report_missing: true)
@@ -269,6 +278,12 @@ RSpec.describe 'MCP payload capture options' do
         expect { described_class.new(api_key: 'phc_test', test_mode: true, option => false) }
           .to raise_error(ArgumentError, /#{option}.*PostHog::MCP::Client/)
       end
+    end
+
+    it 'rejects a bad capture_error_messages before the parent client starts' do
+      expect(PostHog::Client).not_to receive(:_increment_instance_count)
+      expect { described_class.new(api_key: 'phc_test', capture_error_messages: 'false') }
+        .to raise_error(ArgumentError, 'capture_error_messages must be true or false')
     end
 
     it 'withholds error text and keeps the type when capture_error_messages is false' do

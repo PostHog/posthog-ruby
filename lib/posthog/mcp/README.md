@@ -66,7 +66,7 @@ PostHog::MCP.instrument(
 | Option | When `false` |
 |--------|--------------|
 | `capture_parameters` | No event carries `$mcp_parameters`, so argument names go too. Intent, model and conversation id are still captured. |
-| `capture_responses` | No event carries `$mcp_response`, including the content of an `isError` result, and each request in `$mcp_input_requests` keeps only its `method` and, for an elicitation, its `mode`. |
+| `capture_responses` | No event carries `$mcp_response`, including the content of an `isError` result, except `$mcp_tools_list`, which keeps its result envelope (`nextCursor`, `ttlMs`, `cacheScope`) and never the tools. Each request in `$mcp_input_requests` keeps only its `method` and, for an elicitation, its `mode`. |
 | `capture_error_messages` | `$mcp_error_message` and the `$exception` value are `Tool <name> returned an error`, or `tools/list returned an error` and the like for a failed listing or resource read. The failure, `$mcp_error_type` and each stack frame's location are still captured, but not its source lines. |
 
 An option that is off skips the work, not only the property: the SDK does not

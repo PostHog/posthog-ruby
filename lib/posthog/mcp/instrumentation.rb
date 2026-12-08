@@ -426,7 +426,7 @@ module PostHog
         event = base_event(EventType::MCP_TOOLS_LIST, session_id, @request)
         event['listed_tool_names'] = names
         event['parameters'] = captured_parameters(@request)
-        event['response'] = captured_response(response)
+        event['response'] = response unless response.nil? || no_response?(response)
         event['is_error'] = !error.nil? || empty
         event['timestamp'] = Time.now.utc
         if error
