@@ -283,7 +283,7 @@ module PostHog
       end
 
       # `resultType` is a lifecycle discriminator the gem stamps on every modern-wire reply, not envelope data.
-      # With `capture_responses` off only the paging and cache members are kept, so custom members like `_meta` stay out.
+      # With `capture_responses` off only paging and cache members are kept, so custom members like `_meta` stay out.
       def tools_list_envelope(result)
         return nil unless result.is_a?(Hash)
 
