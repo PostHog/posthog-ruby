@@ -165,6 +165,25 @@ RSpec.describe PostHog::MCP do
       end
     end
 
+    it 'warns but still instruments when the mcp gem is older than the supported minimum' do
+      allow(Kernel).to receive(:warn)
+      allow(PostHog::Logging.logger).to receive(:warn)
+      stub_const('MCP::VERSION', '0.22.0')
+      logs = []
+      handle = described_class.instrument(server, client, logger: ->(message) { logs << message })
+      expect(handle).to be_a(PostHog::MCP::Analytics)
+      described_class.instrument(server, client, logger: ->(message) { logs << message })
+      expect(logs.grep(/mcp 0\.22\.0 is unsupported.*mcp >= 1\.4/).size).to eq(1)
+    end
+
+    it 'does not warn about the mcp gem version when it meets the minimum' do
+      allow(Kernel).to receive(:warn)
+      stub_const('MCP::VERSION', '1.4.0')
+      logs = []
+      described_class.instrument(server, client, logger: ->(message) { logs << message })
+      expect(logs.grep(/unsupported/)).to be_empty
+    end
+
     it 'returns a no-op handle for unsupported servers and when no client is available' do
       allow(Kernel).to receive(:warn)
       allow(PostHog).to receive(:client).and_return(nil) if PostHog.respond_to?(:client)
