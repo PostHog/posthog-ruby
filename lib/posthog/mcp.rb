@@ -47,6 +47,9 @@ module PostHog
   #   # With posthog-rails the client is resolved from PostHog.client:
   #   PostHog::MCP.instrument(server)
   module MCP
+    # @api private
+    MINIMUM_MCP_SDK_VERSION = '1.4'
+
     class << self
       # Instrument an `MCP::Server`.
       #
@@ -76,6 +79,7 @@ module PostHog
             return Analytics.new(server)
           end
 
+          warn_if_unsupported_mcp_sdk(opts)
           resolved_client = resolve_client(client)
           Log.warn(opts, 'Warning: no PostHog client available; MCP events will not be sent.') if resolved_client.nil?
           sink = resolved_client ? Sink.new(resolved_client) : nil
@@ -156,8 +160,23 @@ module PostHog
       def ensure_mcp_sdk!
         return if mcp_sdk_available?
 
-        raise LoadError, "PostHog::MCP.instrument needs the MCP SDK. Add `gem 'mcp', '>= 1.4'` to your Gemfile. " \
+        raise LoadError, 'PostHog::MCP.instrument needs the MCP SDK. ' \
+                         "Add `gem 'mcp', '>= #{MINIMUM_MCP_SDK_VERSION}'` to your Gemfile. " \
                          '(PostHog::MCP::Client for custom dispatchers works without it.)'
+      end
+
+      def warn_if_unsupported_mcp_sdk(options)
+        version = mcp_sdk_version
+        return if version.nil? || Gem::Version.new(version) >= Gem::Version.new(MINIMUM_MCP_SDK_VERSION)
+
+        Log.warn(options, "Warning: mcp #{version} is unsupported; PostHog::MCP needs mcp >= " \
+                          "#{MINIMUM_MCP_SDK_VERSION}. Older versions have known security advisories.")
+      rescue ArgumentError
+        nil
+      end
+
+      def mcp_sdk_version
+        defined?(::MCP::VERSION) ? ::MCP::VERSION.to_s : nil
       end
 
       def resolve_client(client)
