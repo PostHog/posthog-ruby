@@ -1,5 +1,11 @@
 # posthog-ruby
 
+## 3.46.1
+
+### Patch Changes
+
+- 654fd24: `PostHog::MCP.instrument` now logs a warning when the installed `mcp` gem is older than the supported minimum (1.4). Instrumentation still proceeds.
+
 ## 3.46.0
 
 ### Minor Changes
