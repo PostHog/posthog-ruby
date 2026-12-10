@@ -2,8 +2,6 @@ name: SDK Compliance Tests
 
 permissions:
   contents: read
-  packages: read
-  pull-requests: write
 
 on:
   pull_request:
@@ -14,6 +12,10 @@ on:
 jobs:
   compliance:
     name: PostHog Ruby (${{ matrix.mode }}) compliance
+    permissions:
+      contents: read
+      packages: read
+      pull-requests: write
     strategy:
       fail-fast: false
       matrix:
