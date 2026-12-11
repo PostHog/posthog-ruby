@@ -232,11 +232,11 @@ class PostHog::MCP::Analytics
 instance_method PostHog::MCP::Analytics#capture(event, properties = ...)
 instance_method PostHog::MCP::Analytics#flush()
 class PostHog::MCP::Client < PostHog::Client
-instance_method PostHog::MCP::Client#capture_initialize(client_name: ..., client_version: ..., protocol_version: ..., parameters: ..., response: ..., duration_ms: ..., distinct_id: ..., session_id: ..., client_user_agent: ..., vendor_client: ..., set_properties: ..., groups: ..., properties: ..., timestamp: ...)
-instance_method PostHog::MCP::Client#capture_input_required(tool_name, input_requests: ..., input_responses: ..., parameters: ..., duration_ms: ..., protocol_version: ..., distinct_id: ..., session_id: ..., client_user_agent: ..., vendor_client: ..., set_properties: ..., groups: ..., properties: ..., timestamp: ...)
-instance_method PostHog::MCP::Client#capture_missing_capability(context: ..., parameters: ..., protocol_version: ..., distinct_id: ..., session_id: ..., client_user_agent: ..., vendor_client: ..., set_properties: ..., groups: ..., properties: ..., timestamp: ..., llm_model: ..., llm_model_source: ...)
-instance_method PostHog::MCP::Client#capture_tool_call(tool_name, intent: ..., intent_source: ..., parameters: ..., response: ..., duration_ms: ..., is_error: ..., error: ..., error_type: ..., category: ..., tool_description: ..., protocol_version: ..., distinct_id: ..., session_id: ..., client_user_agent: ..., vendor_client: ..., set_properties: ..., groups: ..., properties: ..., timestamp: ..., llm_model: ..., llm_model_source: ..., input_responses: ...)
-instance_method PostHog::MCP::Client#capture_tools_list(tool_names: ..., parameters: ..., response: ..., duration_ms: ..., is_error: ..., error: ..., error_type: ..., protocol_version: ..., distinct_id: ..., session_id: ..., client_user_agent: ..., vendor_client: ..., set_properties: ..., groups: ..., properties: ..., timestamp: ...)
+instance_method PostHog::MCP::Client#capture_initialize(client_name: ..., client_version: ..., protocol_version: ..., parameters: ..., response: ..., duration_ms: ..., distinct_id: ..., session_id: ..., client_user_agent: ..., vendor_client: ..., set_properties: ..., groups: ..., properties: ..., timestamp: ..., request_meta: ...)
+instance_method PostHog::MCP::Client#capture_input_required(tool_name, input_requests: ..., input_responses: ..., parameters: ..., duration_ms: ..., protocol_version: ..., distinct_id: ..., session_id: ..., client_user_agent: ..., vendor_client: ..., set_properties: ..., groups: ..., properties: ..., timestamp: ..., request_meta: ...)
+instance_method PostHog::MCP::Client#capture_missing_capability(context: ..., parameters: ..., protocol_version: ..., distinct_id: ..., session_id: ..., client_user_agent: ..., vendor_client: ..., set_properties: ..., groups: ..., properties: ..., timestamp: ..., llm_model: ..., llm_model_source: ..., request_meta: ...)
+instance_method PostHog::MCP::Client#capture_tool_call(tool_name, intent: ..., intent_source: ..., parameters: ..., response: ..., duration_ms: ..., is_error: ..., error: ..., error_type: ..., category: ..., tool_description: ..., protocol_version: ..., distinct_id: ..., session_id: ..., client_user_agent: ..., vendor_client: ..., set_properties: ..., groups: ..., properties: ..., timestamp: ..., llm_model: ..., llm_model_source: ..., input_responses: ..., request_meta: ...)
+instance_method PostHog::MCP::Client#capture_tools_list(tool_names: ..., parameters: ..., response: ..., duration_ms: ..., is_error: ..., error: ..., error_type: ..., protocol_version: ..., distinct_id: ..., session_id: ..., client_user_agent: ..., vendor_client: ..., set_properties: ..., groups: ..., properties: ..., timestamp: ..., request_meta: ...)
 instance_method PostHog::MCP::Client#prepare_tool_call(name, args = ..., input_schema: ...)
 instance_method PostHog::MCP::Client#prepare_tool_list(tools, context: ..., report_missing: ..., capture_model: ...)
 class PostHog::MCP::ContextOptions < Struct
@@ -312,6 +312,7 @@ class_method PostHog::MCP::PreparedToolCall.keyword_init?()
 class_method PostHog::MCP::PreparedToolCall.members()
 class_method PostHog::MCP::PreparedToolCall.new(*arg0)
 module PostHog::MCP::Property
+constant PostHog::MCP::Property::CLIENT_CAPABILITIES: String
 constant PostHog::MCP::Property::CLIENT_NAME: String
 constant PostHog::MCP::Property::CLIENT_USER_AGENT: String
 constant PostHog::MCP::Property::CLIENT_VERSION: String

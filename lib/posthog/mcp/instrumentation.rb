@@ -105,6 +105,10 @@ module PostHog
         @scope = RequestScope.current
         @headers = @scope ? (@scope[:headers] || {}) : {}
         @token = SessionToken.decode(header_session_id)
+        # Read before anything rebuilds `_meta`, from the params the gem hands the
+        # handler, which hold the reserved keys as the client sent them. This
+        # object lives for one request, so the value cannot reach another.
+        @client_capabilities = ClientCapabilities.from_meta(envelope_meta)
         @data.http_transport_seen = true if http?
         @identified_in_request = {}
         @session_sources = {}
@@ -497,6 +501,7 @@ module PostHog
         name, version = client_identity(request)
         event['client_name'] = name
         event['client_version'] = version
+        event['client_capabilities'] = @client_capabilities unless @client_capabilities.nil?
         event
       end
 

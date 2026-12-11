@@ -64,6 +64,9 @@ module PostHog
       IDENTITY_FIELDS = %w[identify_actor_given_id session_id groups distinct_id].freeze
       # The same, inside a built payload's properties.
       IDENTITY_PROPERTIES = %w[$session_id $groups].freeze
+      # Sent whole or not at all: an event that cannot fit with them drops them, never a part.
+      WHOLE_FIELD = 'client_capabilities'
+      WHOLE_PROPERTY = Property::CLIENT_CAPABILITIES
       # What the keys and methods of a round are cut to, when they alone are too big.
       ROUND_SHRINK_STEPS = [64, 32, 16, 8].freeze
 
@@ -218,7 +221,7 @@ module PostHog
           obj.each_with_index { |item, i| collect_string_paths(item, current_path + [i.to_s], results) }
         when Hash
           obj.each do |key, value|
-            next if identity?(current_path, key.to_s)
+            next if identity?(current_path, key.to_s) || whole?(current_path, key.to_s)
 
             collect_string_paths(value, current_path + [key.to_s], results)
           end
@@ -227,6 +230,10 @@ module PostHog
 
       def identity?(path, key)
         (path.empty? && IDENTITY_FIELDS.include?(key)) || (path == ['properties'] && IDENTITY_PROPERTIES.include?(key))
+      end
+
+      def whole?(path, key)
+        (path.empty? && key == WHOLE_FIELD) || (path == ['properties'] && key == WHOLE_PROPERTY)
       end
 
       def get_nested_value(obj, path)
@@ -376,12 +383,34 @@ module PostHog
         return payload unless payload.is_a?(Hash)
 
         key = payload.key?(:properties) && !payload.key?('properties') ? :properties : 'properties'
-        truncate_to_size(payload, [key])
+        properties = payload[key]
+        return truncate_to_size(payload, [key]) unless properties.is_a?(Hash) && properties.key?(WHOLE_PROPERTY)
+        return payload if json_byte_size(payload) <= MAX_EVENT_BYTES
+
+        # String cuts skip the capabilities, so other strings make room for them.
+        # Depth reduction would turn the array into a placeholder: they are kept
+        # only while still the array they were and the payload fits, else dropped.
+        kept = truncate_to_size(payload, [key])
+        capabilities = kept[key][WHOLE_PROPERTY] if kept[key].is_a?(Hash)
+        return kept if capabilities == properties[WHOLE_PROPERTY] && json_byte_size(kept) <= MAX_EVENT_BYTES
+
+        truncate_to_size(payload.merge(key => properties.except(WHOLE_PROPERTY)), [key])
       end
 
       # @param event [Hash] internal event with string keys
       # @return [Hash] new event within the byte budget
       def truncate_event(event)
+        return fit_event(event) if event[WHOLE_FIELD].nil?
+
+        # Other fields are cut to make room for the capabilities, but a round's
+        # names are never shrunk for them: they go whole instead.
+        with = fit_event(event, shrink: false)
+        return with if json_byte_size(with) <= MAX_EVENT_BYTES
+
+        fit_event(event.except(WHOLE_FIELD))
+      end
+
+      def fit_event(event, shrink: true)
         result = event.dup
 
         METADATA_FIELDS.each do |key, max_length|
@@ -395,7 +424,8 @@ module PostHog
           result[field] = normalize(result[field]) unless result[field].nil?
         end
 
-        shrink_round(truncate_to_size(result))
+        fitted = truncate_to_size(result)
+        shrink ? shrink_round(fitted) : fitted
       end
     end
   end
