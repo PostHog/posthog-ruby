@@ -388,13 +388,18 @@ module PostHog
         return payload if json_byte_size(payload) <= MAX_EVENT_BYTES
 
         # String cuts skip the capabilities, so other strings make room for them.
-        # Depth reduction would turn the array into a placeholder: they are kept
-        # only while still the array they were and the payload fits, else dropped.
+        # Depth reduction would turn the array into a placeholder, so then the
+        # other properties are fitted alone and the array goes back if it fits.
+        capabilities = properties[WHOLE_PROPERTY]
         kept = truncate_to_size(payload, [key])
-        capabilities = kept[key][WHOLE_PROPERTY] if kept[key].is_a?(Hash)
-        return kept if capabilities == properties[WHOLE_PROPERTY] && json_byte_size(kept) <= MAX_EVENT_BYTES
+        intact = kept[key].is_a?(Hash) && kept[key][WHOLE_PROPERTY] == capabilities
+        return kept if intact && json_byte_size(kept) <= MAX_EVENT_BYTES
 
-        truncate_to_size(payload.merge(key => properties.except(WHOLE_PROPERTY)), [key])
+        without = truncate_to_size(payload.merge(key => properties.except(WHOLE_PROPERTY)), [key])
+        return without unless without[key].is_a?(Hash)
+
+        restored = without.merge(key => without[key].merge(WHOLE_PROPERTY => capabilities))
+        json_byte_size(restored) <= MAX_EVENT_BYTES ? restored : without
       end
 
       # @param event [Hash] internal event with string keys

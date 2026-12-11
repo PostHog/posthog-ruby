@@ -306,6 +306,14 @@ RSpec.describe PostHog::MCP::ClientCapabilities do
       expect(dropped['properties']).not_to have_key(property)
       expect(truncation.json_byte_size(dropped)).to be <= truncation::MAX_EVENT_BYTES
     end
+
+    it 'keeps them when depth reduction of the other properties leaves room for them' do
+      response = Array.new(100) { "\u{1F600}" * 100 }
+      reduced = truncation.truncate_payload({ 'event' => '$mcp_tool_call', 'properties' => { '$mcp_response' => response } })
+      kept = truncation.truncate_payload({ 'event' => '$mcp_tool_call', 'properties' => { property => ['sampling'], '$mcp_response' => response } })
+      expect(kept['properties']).to eq(reduced['properties'].merge(property => ['sampling']))
+      expect(truncation.json_byte_size(kept)).to be <= truncation::MAX_EVENT_BYTES
+    end
   end
 
   describe 'an instrumented server' do
