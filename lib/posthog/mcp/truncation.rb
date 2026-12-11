@@ -400,10 +400,16 @@ module PostHog
       # @param event [Hash] internal event with string keys
       # @return [Hash] new event within the byte budget
       def truncate_event(event)
+        # A host property of that name is never sent, so it takes no room.
+        custom = event['properties']
+        if custom.is_a?(Hash) && custom.key?(WHOLE_PROPERTY)
+          event = event.merge('properties' => custom.except(WHOLE_PROPERTY))
+        end
         return fit_event(event) if event[WHOLE_FIELD].nil?
 
-        # Other fields are cut to make room for the capabilities, but a round's
-        # names are never shrunk for them: they go whole instead.
+        # Other fields are trimmed first to make room for the capabilities, as
+        # the spec orders, but the last-resort shrink of a round's keys and
+        # methods never runs for them: they go whole instead.
         with = fit_event(event, shrink: false)
         return with if json_byte_size(with) <= MAX_EVENT_BYTES
 

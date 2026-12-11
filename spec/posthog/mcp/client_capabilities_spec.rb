@@ -41,6 +41,24 @@ class PostHogMcpCapsAskTool < MCP::Tool
   end
 end
 
+# Dispatches two more requests on its own server from inside its body.
+class PostHogMcpCapsNestingTool < MCP::Tool
+  tool_name 'nesting'
+  class << self
+    attr_accessor :server
+
+    def call(**)
+      [{ 'inner' => {} }, nil].each_with_index do |capabilities, i|
+        meta = capabilities && { 'io.modelcontextprotocol/clientCapabilities' => capabilities }
+        params = { name: 'search_docs', arguments: { query: "inner#{i}" } }
+        params[:_meta] = meta if meta
+        server.handle_json(JSON.generate({ jsonrpc: '2.0', id: "inner#{i}", method: 'tools/call', params: params }))
+      end
+      MCP::Tool::Response.new([{ type: 'text', text: 'nested' }])
+    end
+  end
+end
+
 class PostHogMcpCapsGreetPrompt < MCP::Prompt
   prompt_name 'greet'
   class << self
@@ -51,10 +69,8 @@ class PostHogMcpCapsGreetPrompt < MCP::Prompt
 end
 
 RSpec.describe PostHog::MCP::ClientCapabilities do
-  key = 'io.modelcontextprotocol/clientCapabilities'
-  property = '$mcp_client_capabilities'
-  let(:key) { key }
-  let(:property) { property }
+  let(:key) { 'io.modelcontextprotocol/clientCapabilities' }
+  let(:property) { '$mcp_client_capabilities' }
 
   # Written as JSON, so each case reaches the rule with the keys a JSON parser
   # gives: Strings, or Symbols under `symbolize_names` as the mcp gem parses.
@@ -253,7 +269,17 @@ RSpec.describe PostHog::MCP::ClientCapabilities do
       expect(truncation.json_byte_size(dropped)).to be <= truncation::MAX_EVENT_BYTES
     end
 
-    it 'never shrinks a round to make room for them' do
+    it 'gives no room to a host property that takes the reserved name, since it is never sent' do
+      event = { 'event_type' => PostHog::MCP::EventType::MCP_TOOLS_CALL, 'resource_name' => 't', 'session_id' => 's',
+                'parameters' => { 'query' => { 'filters' => { 'a' => 'b' * 300 } } },
+                'response' => { 'content' => [{ 'type' => 'text', 'text' => 'r' * 5000 }] } }
+      plain = truncation.truncate_event(event.merge('properties' => { 'plan' => 'pro' }))
+      reserved = truncation.truncate_event(event.merge('properties' => { 'plan' => 'pro', property => 'x' * 40_000 }))
+      expect(reserved).to eq(plain)
+      expect(truncation.json_byte_size(reserved)).to be <= truncation::MAX_EVENT_BYTES
+    end
+
+    it 'never runs the last-resort shrink of a round\'s keys to make room for them' do
       requests = (0...100).to_h { |i| ["#{format('%03d', i)}#{'k' * 400}", { 'method' => 'elicitation/create' }] }
       round = { 'event_type' => PostHog::MCP::EventType::MCP_INPUT_REQUIRED, 'input_requests' => requests,
                 'input_request_methods' => ['elicitation/create'] }
@@ -287,7 +313,7 @@ RSpec.describe PostHog::MCP::ClientCapabilities do
     let(:client) { new_test_client }
     let(:options) { {} }
     let(:server) do
-      MCP::Server.new(name: 'caps', version: '1.0.0', tools: [PostHogMcpCapsSearchTool, PostHogMcpCapsExplodeTool, PostHogMcpCapsAskTool],
+      MCP::Server.new(name: 'caps', version: '1.0.0', tools: [PostHogMcpCapsSearchTool, PostHogMcpCapsExplodeTool, PostHogMcpCapsAskTool, PostHogMcpCapsNestingTool],
                       prompts: [PostHogMcpCapsGreetPrompt], resources: [MCP::Resource.new(uri: 'file:///a', name: 'a')])
     end
     let(:modern) { { 'io.modelcontextprotocol/protocolVersion' => '2026-07-28', 'io.modelcontextprotocol/clientInfo' => { name: 'spec-client', version: '1.0.0' } } }
@@ -421,6 +447,14 @@ RSpec.describe PostHog::MCP::ClientCapabilities do
           expect(props).not_to have_key(property)
         end
       end
+    end
+
+    it 'keeps a request apart from the requests its tool dispatches on the same server' do
+      PostHogMcpCapsNestingTool.server = server
+      call(1, 'nesting', { key => { outer: {} } })
+      calls = properties_of('$mcp_tool_call')
+      by_query = calls.to_h { |props| [props.dig('$mcp_parameters', 'request', 'params', 'arguments', 'query'), props[property]] }
+      expect(by_query).to eq('inner0' => ['inner'], 'inner1' => nil, nil => ['outer'])
     end
 
     it 'reads a _meta built with string keys' do
