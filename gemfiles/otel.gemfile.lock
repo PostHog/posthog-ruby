@@ -330,6 +330,7 @@ DEPENDENCIES
   commander (~> 5.0)
   concurrent-ruby
   irb
+  json (< 3)
   mcp (>= 1.4)
   oj (~> 3.17.7)
   opentelemetry-exporter-otlp-logs
