@@ -42,6 +42,9 @@ module PostHog
       # @param input_responses [Hash, nil] the request's `inputResponses`, as the
       #   client sent them, when it answers an `input_required` round. Only each
       #   answer's `action` is captured, never its content.
+      # @param request_meta [Hash, nil] the request's `_meta`, as the client sent it,
+      #   reserved keys included. Sets `$mcp_client_capabilities` from the capabilities
+      #   it declares; the same keyword is on every capture method for a client request.
       # @param response [Object, nil] the tool's result. A round is not a tool call,
       #   so use {#capture_input_required} for it. Passed here, it logs one warning
       #   and sends nothing, or the failed call without it when `is_error` is set.
@@ -51,7 +54,7 @@ module PostHog
                             tool_description: nil, protocol_version: nil, distinct_id: nil, session_id: nil,
                             client_user_agent: nil, vendor_client: nil, set_properties: nil, groups: nil,
                             properties: nil, timestamp: nil, llm_model: nil, llm_model_source: nil,
-                            input_responses: nil)
+                            input_responses: nil, request_meta: nil)
         if InputRequired.requests(response)
           warn_round_as_tool_call
           return unless is_error
@@ -60,7 +63,7 @@ module PostHog
         end
         error = nil if InputRequired.requests(error)
         event = base_event(EventType::MCP_TOOLS_CALL, distinct_id, session_id, set_properties, groups, properties,
-                           timestamp, client_user_agent, vendor_client)
+                           timestamp, client_user_agent, vendor_client, request_meta)
         event['resource_name'] = tool_name
         event['tool_description'] = tool_description
         event['tool_category'] = category
@@ -86,9 +89,9 @@ module PostHog
       def capture_initialize(client_name: nil, client_version: nil, protocol_version: nil, parameters: nil,
                              response: nil, duration_ms: nil, distinct_id: nil, session_id: nil,
                              client_user_agent: nil, vendor_client: nil, set_properties: nil, groups: nil,
-                             properties: nil, timestamp: nil)
+                             properties: nil, timestamp: nil, request_meta: nil)
         event = base_event(EventType::MCP_INITIALIZE, distinct_id, session_id, set_properties, groups, properties,
-                           timestamp, client_user_agent, vendor_client)
+                           timestamp, client_user_agent, vendor_client, request_meta)
         event['client_name'] = client_name
         event['client_version'] = client_version
         event['protocol_version'] = protocol_version
@@ -104,9 +107,9 @@ module PostHog
       def capture_tools_list(tool_names: nil, parameters: nil, response: nil, duration_ms: nil, is_error: false,
                              error: nil, error_type: nil, protocol_version: nil, distinct_id: nil, session_id: nil,
                              client_user_agent: nil, vendor_client: nil, set_properties: nil, groups: nil,
-                             properties: nil, timestamp: nil)
+                             properties: nil, timestamp: nil, request_meta: nil)
         event = base_event(EventType::MCP_TOOLS_LIST, distinct_id, session_id, set_properties, groups, properties,
-                           timestamp, client_user_agent, vendor_client)
+                           timestamp, client_user_agent, vendor_client, request_meta)
         event['listed_tool_names'] = tool_names
         event['protocol_version'] = protocol_version
         event['parameters'] = parameters
@@ -132,9 +135,9 @@ module PostHog
       def capture_input_required(tool_name, input_requests: nil, input_responses: nil, parameters: nil,
                                  duration_ms: nil, protocol_version: nil, distinct_id: nil, session_id: nil,
                                  client_user_agent: nil, vendor_client: nil, set_properties: nil, groups: nil,
-                                 properties: nil, timestamp: nil)
+                                 properties: nil, timestamp: nil, request_meta: nil)
         event = base_event(EventType::MCP_INPUT_REQUIRED, distinct_id, session_id, set_properties, groups,
-                           properties, timestamp, client_user_agent, vendor_client)
+                           properties, timestamp, client_user_agent, vendor_client, request_meta)
         event['resource_name'] = tool_name
         event['protocol_version'] = protocol_version
         event['parameters'] = parameters
@@ -153,9 +156,9 @@ module PostHog
       def capture_missing_capability(context: nil, parameters: nil, protocol_version: nil, distinct_id: nil,
                                      session_id: nil, client_user_agent: nil, vendor_client: nil,
                                      set_properties: nil, groups: nil, properties: nil, timestamp: nil,
-                                     llm_model: nil, llm_model_source: nil)
+                                     llm_model: nil, llm_model_source: nil, request_meta: nil)
         event = base_event(EventType::MCP_MISSING_CAPABILITY, distinct_id, session_id, set_properties, groups,
-                           properties, timestamp, client_user_agent, vendor_client)
+                           properties, timestamp, client_user_agent, vendor_client, request_meta)
         event['resource_name'] = @missing_capability_tool_name
         event['protocol_version'] = protocol_version
         event['parameters'] = parameters
@@ -253,7 +256,7 @@ module PostHog
       end
 
       def base_event(event_type, distinct_id, session_id, set_properties, groups, properties, timestamp,
-                     client_user_agent, vendor_client)
+                     client_user_agent, vendor_client, request_meta)
         event = {
           'event_type' => event_type,
           'session_id' => session_id,
@@ -265,6 +268,8 @@ module PostHog
         }
         event['identify_actor_given_id'] = distinct_id if distinct_id.is_a?(String) && !distinct_id.empty?
         event['identify_actor_data'] = set_properties if set_properties.is_a?(Hash) && !set_properties.empty?
+        capabilities = ClientCapabilities.from_meta(request_meta)
+        event['client_capabilities'] = capabilities unless capabilities.nil?
         event
       end
 
