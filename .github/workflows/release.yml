@@ -314,8 +314,8 @@ jobs:
         uses: ruby/setup-ruby@13841a643d859a0b8166ebb0211afbf488121be4 # v1.346.0
         with:
           ruby-version: ruby
+          # gem build/push need no Gemfile dependencies, so skip bundle install in this OIDC job.
           bundler: 4.0.13
-          bundler-cache: true
 
       - name: Configure trusted publishing credentials
         uses: rubygems/configure-rubygems-credentials@c6ca7f4bac0e29c9bde8eeae0a0a986b27efa05f # v2.2.0
@@ -369,8 +369,12 @@ jobs:
         # RubyGems' full index can take longer than the 5-minute default to update.
         # rubygems-await 0.5.4 crashes on its compact index check with Bundler 4.1+,
         # so activate an older Bundler before loading it.
+        # The SHA-256 comes from the RubyGems versions API for rubygems-await 0.5.4.
         run: |
-          gem install --no-document rubygems-await -v 0.5.4
+          set -euo pipefail
+          curl -fsSL --connect-timeout 10 --max-time 60 -o "$RUNNER_TEMP/rubygems-await-0.5.4.gem" https://rubygems.org/downloads/rubygems-await-0.5.4.gem
+          echo "b9f37de928c19226e2143ac539e41a33aa1d0b9b6d1628ad986e1c328a036b7f  $RUNNER_TEMP/rubygems-await-0.5.4.gem" | shasum -a 256 -c -
+          gem install --local --no-document "$RUNNER_TEMP/rubygems-await-0.5.4.gem"
           ruby -e 'gem "bundler", "< 4.1"; load Gem.bin_path("rubygems-await", "rubygems-await")' -- --timeout 900 ${{ matrix.package.name }}-*.gem
 
       - name: Tag ${{ matrix.package.name }}
