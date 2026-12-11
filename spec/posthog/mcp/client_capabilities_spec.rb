@@ -506,6 +506,27 @@ RSpec.describe PostHog::MCP::ClientCapabilities do
       expect(calls.map { |props| props[property]&.length }).to eq([0, 32, 2, 6])
       expect(calls[3][property]).to eq(["\u0000", "\u0000.\u202E", 'a', "a.\u0000", "\u{1F600}", "\u{1F600}.\uFEFF"])
     end
+
+    # json 2 keeps a duplicate key's last value; json 3 rejects the request, so the gem answers a parse error.
+    it 'reads a duplicate key as the JSON parser does, and never sees a request the parser rejects' do
+      body = '{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "search_docs", "arguments": {"query": "q"}, ' \
+             "\"_meta\": {\"#{key}\": {\"roots\": {\"a\": {}}, \"roots\": {\"b\": {}}}}}}"
+      response = JSON.parse(server.handle_json(body))
+      if duplicate_keys_parse?
+        expect(response['result']['content'][0]['text']).to eq('found q')
+        expect(properties_of('$mcp_tool_call').map { |props| props[property] }).to eq([['roots', 'roots.b']])
+      else
+        expect(response['error']['code']).to eq(-32_700)
+        expect(properties_of('$mcp_tool_call')).to be_empty
+      end
+    end
+
+    def duplicate_keys_parse?
+      JSON.parse('{"a": 1, "a": 2}')
+      true
+    rescue JSON::ParserError
+      false
+    end
   end
 
   describe 'over HTTP' do
