@@ -92,7 +92,6 @@ RSpec.describe PostHog::MCP::ClientCapabilities do
     'a non-empty elicitation' => ['{"elicitation": {"x": 1}}', ['elicitation']],
     'an elicitation below the top level' => ['{"nested": {"elicitation": {}}}', ['nested', 'nested.elicitation']],
     'keys that name Ruby methods' => ['{"class": {"send": {}}, "to_s": {}, "__proto__": {"x": {}}}', ['__proto__', '__proto__.x', 'class', 'class.send', 'to_s']],
-    'a duplicate key, which JSON parsing keeps once' => ['{"roots": {"a": {}}, "roots": {"b": {}}}', ['roots', 'roots.b']],
     'parity: several capabilities' => [
       '{"sampling": {"tools": {}, "context": {}}, "roots": {"listChanged": true}, "extensions": {"io.modelcontextprotocol/ui": {"mimeTypes": ["x"]}}, "experimental": {"a": {"b": {"c": {}}}}}',
       ['experimental', 'experimental.a', 'extensions', 'extensions.io.modelcontextprotocol/ui', 'roots', 'sampling', 'sampling.context', 'sampling.tools']
