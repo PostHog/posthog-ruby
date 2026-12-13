@@ -10,6 +10,8 @@ gemspec
 
 gem 'concurrent-ruby', require: 'concurrent'
 gem 'irb'
+# ActiveSupport 7.2.3 passes quirks_mode to JSON.generate, which json 3 removed
+gem 'json', '< 3' unless ENV.key?('RAILS_VERSION')
 
 rails_version = ENV.fetch('RAILS_VERSION', '~> 7.1')
 
@@ -24,7 +26,7 @@ group :development, :test do
   gem 'railties', rails_version
   gem 'rake', '~> 13.4.2'
   gem 'rspec', '~> 3.13'
-  gem 'rubocop', '~> 1.91.0'
+  gem 'rubocop', '~> 1.93.0'
   gem 'sidekiq', require: false
   gem 'timecop'
   gem 'tzinfo', '~> 2.0'
