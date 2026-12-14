@@ -1639,9 +1639,7 @@ module PostHog
         message = client.dequeue_last_message
 
         expect(message[:$set]).to eq(email: 'user@example.com', 'plan' => 'pro')
-        expect(message[:properties]).not_to have_key(:email)
-        expect(message[:properties]).not_to have_key('plan')
-        expect(message[:properties]).to include(
+        expect(message[:properties]).to eq(
           '$lib' => 'posthog-ruby',
           '$lib_version' => PostHog::VERSION.to_s,
           '$is_server' => true
