@@ -314,7 +314,7 @@ jobs:
         uses: ruby/setup-ruby@13841a643d859a0b8166ebb0211afbf488121be4 # v1.346.0
         with:
           ruby-version: ruby
-          # gem build/push need no Gemfile dependencies, so skip bundle install in this OIDC job.
+          # No bundler-cache: gem build/push need no Gemfile dependencies, so we skip bundle install in this OIDC job.
           bundler: 4.0.13
 
       - name: Configure trusted publishing credentials
