@@ -278,14 +278,34 @@ RSpec.describe PostHog::MCP::ClientCapabilities do
       expect(truncation.json_byte_size(reserved)).to be <= truncation::MAX_EVENT_BYTES
     end
 
-    it 'never runs the last-resort shrink of a round\'s keys to make room for them' do
+    it 'keeps them on a round that fits only after the last-resort shrink of its keys' do
       requests = (0...100).to_h { |i| ["#{format('%03d', i)}#{'k' * 400}", { 'method' => 'elicitation/create' }] }
       round = { 'event_type' => PostHog::MCP::EventType::MCP_INPUT_REQUIRED, 'input_requests' => requests,
                 'input_request_methods' => ['elicitation/create'] }
       without = truncation.truncate_event(round)
       with = truncation.truncate_event(round.merge('client_capabilities' => tokens))
       expect(without['input_requests'].keys.first.length).to be <= 64
-      expect(with).to eq(without)
+      expect(with['client_capabilities']).to eq(tokens)
+      expect(with['input_requests'].size).to eq(100)
+      expect(with['input_requests'].values).to all(eq('method' => 'elicitation/create'))
+      expect(truncation.json_byte_size(with)).to be <= truncation::MAX_EVENT_BYTES
+    end
+
+    it 'drops them whole from a round that cannot fit with them even after the last-resort shrink' do
+      requests = (0...100).to_h { |i| ["#{format('%03d', i)}#{'k' * 400}", { 'method' => 'elicitation/create' }] }
+      round = { 'event_type' => PostHog::MCP::EventType::MCP_INPUT_REQUIRED, 'input_requests' => requests,
+                'input_request_methods' => ['elicitation/create'] }
+      # A session id is never cut: this one leaves room for the round once its keys and methods are
+      # cut as far as they go, but not for the tokens as well.
+      limit = truncation::MAX_EVENT_BYTES
+      shrunk = truncation.json_byte_size(truncation.truncate_event(round.merge('session_id' => 's' * limit))) - limit
+      room = limit - shrunk - 100
+      round['session_id'] = 's' * room
+      dropped = truncation.truncate_event(round.merge('client_capabilities' => tokens))
+      expect(dropped).not_to have_key('client_capabilities')
+      expect(dropped['input_requests'].size).to eq(100)
+      expect(dropped['session_id']).to eq('s' * room)
+      expect(truncation.json_byte_size(dropped)).to be <= truncation::MAX_EVENT_BYTES
     end
 
     it 'keeps them whole or drops them after a before_send hook grows the event' do

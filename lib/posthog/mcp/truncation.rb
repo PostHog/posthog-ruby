@@ -412,16 +412,17 @@ module PostHog
         end
         return fit_event(event) if event[WHOLE_FIELD].nil?
 
-        # Other fields are trimmed first to make room for the capabilities, as
-        # the spec orders, but the last-resort shrink of a round's keys and
-        # methods never runs for them: they go whole instead.
-        with = fit_event(event, shrink: false)
+        # The capabilities are the optional property that goes last, as the spec
+        # orders: every other field shrinks first to make room for them, the
+        # last-resort shrink of a round's keys and methods included. No step cuts
+        # them, so they go whole only when the event still does not fit.
+        with = fit_event(event)
         return with if json_byte_size(with) <= MAX_EVENT_BYTES
 
         fit_event(event.except(WHOLE_FIELD))
       end
 
-      def fit_event(event, shrink: true)
+      def fit_event(event)
         result = event.dup
 
         METADATA_FIELDS.each do |key, max_length|
@@ -435,8 +436,7 @@ module PostHog
           result[field] = normalize(result[field]) unless result[field].nil?
         end
 
-        fitted = truncate_to_size(result)
-        shrink ? shrink_round(fitted) : fitted
+        shrink_round(truncate_to_size(result))
       end
     end
   end
