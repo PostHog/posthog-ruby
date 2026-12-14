@@ -38,12 +38,7 @@
         "properties": {
           "$is_server": true,
           "$lib": "posthog-ruby",
-          "$lib_version": "0.0.0-snapshot",
-          "email": "person@example.test",
-          "profile": {
-            "active": true,
-            "role": "admin"
-          }
+          "$lib_version": "0.0.0-snapshot"
         },
         "timestamp": "2025-01-02T03:04:05.678Z",
         "type": "identify",
