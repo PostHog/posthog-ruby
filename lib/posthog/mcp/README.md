@@ -38,11 +38,16 @@ These are the few things that differ from what the docs describe for the other S
   ```ruby
   requests = PostHog::MCP.input_requests(result)
   if requests
-    posthog.capture_input_required(name, input_requests: requests, input_responses: params[:inputResponses])
+    posthog.capture_input_required(name, input_requests: requests, input_responses: params[:inputResponses],
+                                         request_meta: params[:_meta])
   else
-    posthog.capture_tool_call(name, input_responses: params[:inputResponses])
+    posthog.capture_tool_call(name, input_responses: params[:inputResponses], request_meta: params[:_meta])
   end
   ```
+* **A custom dispatcher passes each request's `_meta`.** Every `PostHog::MCP::Client` capture method for a
+  client request takes `request_meta:`. Pass the request's `_meta` as the client sent it, reserved
+  `io.modelcontextprotocol/` keys included, with String or Symbol keys: `$mcp_client_capabilities` is read
+  from it and from nothing else. The `mcp` gem hands an instrumented server that `_meta` unchanged.
 * **stdio servers own `$stdout`.** The integration's own messages go only to the `logger:` you pass
   (default: nowhere). Outside Rails, misconfiguration warnings and the core SDK's default logger go
   to stderr. Under Rails, warnings and SDK errors go to `Rails.logger`, so keep it (and any custom
@@ -93,6 +98,7 @@ A value other than `true`, `false` or `nil` raises `ArgumentError`, so a setting
 | `client.rb` | `PostHog::MCP::Client` for custom dispatchers |
 | `rack_middleware.rb` | `Mcp-Session-Id` tokens for a custom Rack stack |
 | `input_required.rb` | Reads what a round asks and what the user chose |
+| `client_capabilities.rb` | The `$mcp_client_capabilities` tokens a request's `_meta` declares |
 | `sanitization.rb`, `url_credentials.rb`, `truncation.rb` | Redaction and payload budgets |
 
 Runnable example: [`examples/mcp_server.rb`](../../../examples/mcp_server.rb). Specs:

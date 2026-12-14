@@ -64,6 +64,7 @@ module PostHog
         add_groups(event, properties)
         add_common_properties(event, properties)
         add_custom_properties(event, properties)
+        add_client_capabilities(event, properties)
 
         name = present(event['event_name']) || EventType::EVENT_NAME_BY_TYPE.fetch(event['event_type'], Event::CUSTOM)
         { 'event' => name, 'distinct_id' => distinct_id(event), 'properties' => properties,
@@ -170,11 +171,22 @@ module PostHog
         properties[Property::ERROR_MESSAGE] = message if present(message)
       end
 
+      # The SDK alone sets `$mcp_client_capabilities`, from the request's `_meta`.
       def add_custom_properties(event, properties)
         custom = event['properties']
         return unless custom.is_a?(Hash)
 
-        custom.each { |key, value| properties[key.to_s] = value }
+        custom.each do |key, value|
+          name = key.to_s
+          properties[name] = value unless name == Property::CLIENT_CAPABILITIES
+        end
+      end
+
+      # `[]` is sent: it says the request declared no optional capability. Never
+      # on `$exception`, since the failed call's own event carries it.
+      def add_client_capabilities(event, properties)
+        capabilities = event['client_capabilities']
+        properties[Property::CLIENT_CAPABILITIES] = capabilities if capabilities.is_a?(Array)
       end
 
       def build_exception_event(event)
