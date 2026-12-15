@@ -1634,6 +1634,18 @@ module PostHog
         end
       end
 
+      it 'keeps person properties in $set and out of the event properties' do
+        client.identify(distinct_id: 'user', properties: { email: 'user@example.com', 'plan' => 'pro' })
+        message = client.dequeue_last_message
+
+        expect(message[:$set]).to eq(email: 'user@example.com', 'plan' => 'pro')
+        expect(message[:properties]).to eq(
+          '$lib' => 'posthog-ruby',
+          '$lib_version' => PostHog::VERSION.to_s,
+          '$is_server' => true
+        )
+      end
+
       it 'converts time and date properties into iso8601 format' do
         client.identify(
           {
