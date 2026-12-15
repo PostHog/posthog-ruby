@@ -278,23 +278,54 @@ RSpec.describe PostHog::MCP::ClientCapabilities do
       expect(truncation.json_byte_size(reserved)).to be <= truncation::MAX_EVENT_BYTES
     end
 
+    # 100 requests with long keys, and the methods as `InputRequired.methods_of` lists them.
+    def round_of(method)
+      requests = (0...100).to_h { |i| ["#{format('%03d', i)}#{'k' * 400}", { 'method' => method }] }
+      { 'event_type' => PostHog::MCP::EventType::MCP_INPUT_REQUIRED, 'input_requests' => requests,
+        'input_request_methods' => Array.new(100, method) }
+    end
+
     it 'keeps them on a round that fits only after the last-resort shrink of its keys' do
-      requests = (0...100).to_h { |i| ["#{format('%03d', i)}#{'k' * 400}", { 'method' => 'elicitation/create' }] }
-      round = { 'event_type' => PostHog::MCP::EventType::MCP_INPUT_REQUIRED, 'input_requests' => requests,
-                'input_request_methods' => ['elicitation/create'] }
+      round = round_of('elicitation/create')
       without = truncation.truncate_event(round)
       with = truncation.truncate_event(round.merge('client_capabilities' => tokens))
       expect(without['input_requests'].keys.first.length).to be <= 64
       expect(with['client_capabilities']).to eq(tokens)
       expect(with['input_requests'].size).to eq(100)
       expect(with['input_requests'].values).to all(eq('method' => 'elicitation/create'))
+      expect(with['input_request_methods']).to eq(Array.new(100, 'elicitation/create'))
       expect(truncation.json_byte_size(with)).to be <= truncation::MAX_EVENT_BYTES
     end
 
+    it 'keeps them on a retry tool call that fits only after the shrink of its answer keys' do
+      responses = (0...100).to_h { |i| ["#{format('%03d', i)}#{'k' * 400}", { 'action' => 'accept' }] }
+      retry_call = { 'event_type' => PostHog::MCP::EventType::MCP_TOOLS_CALL, 'input_responses' => responses }
+      with = truncation.truncate_event(retry_call.merge('client_capabilities' => tokens))
+      expect(with['client_capabilities']).to eq(tokens)
+      expect(with['input_responses'].size).to eq(100)
+      expect(with['input_responses'].keys.first.length).to be <= 64
+      expect(with['input_responses'].values).to all(eq('action' => 'accept'))
+      expect(truncation.json_byte_size(with)).to be <= truncation::MAX_EVENT_BYTES
+    end
+
+    it 'never cuts a standard method name to make room for them' do
+      method = 'sampling/createMessage'
+      round = round_of(method)
+      limit = truncation::MAX_EVENT_BYTES
+      # A session id is never cut. This one leaves room for the tokens only once the methods are
+      # cut below 32 characters, and room for the round without the tokens at 32.
+      fill = { 'session_id' => 's' * limit, 'client_capabilities' => tokens }
+      at32 = truncation.json_byte_size(truncation.shrink_round(round.merge(fill), [64, 32])) - limit
+      round['session_id'] = 's' * (limit - at32 + 50)
+      dropped = truncation.truncate_event(round.merge('client_capabilities' => tokens))
+      expect(dropped).not_to have_key('client_capabilities')
+      expect(dropped['input_requests'].values).to all(eq('method' => method))
+      expect(dropped['input_request_methods']).to eq(Array.new(100, method))
+      expect(truncation.json_byte_size(dropped)).to be <= limit
+    end
+
     it 'drops them whole from a round that cannot fit with them even after the last-resort shrink' do
-      requests = (0...100).to_h { |i| ["#{format('%03d', i)}#{'k' * 400}", { 'method' => 'elicitation/create' }] }
-      round = { 'event_type' => PostHog::MCP::EventType::MCP_INPUT_REQUIRED, 'input_requests' => requests,
-                'input_request_methods' => ['elicitation/create'] }
+      round = round_of('elicitation/create')
       # A session id is never cut: this one leaves room for the round once its keys and methods are
       # cut as far as they go, but not for the tokens as well.
       limit = truncation::MAX_EVENT_BYTES
@@ -304,6 +335,7 @@ RSpec.describe PostHog::MCP::ClientCapabilities do
       dropped = truncation.truncate_event(round.merge('client_capabilities' => tokens))
       expect(dropped).not_to have_key('client_capabilities')
       expect(dropped['input_requests'].size).to eq(100)
+      expect(dropped['input_request_methods'].size).to eq(100)
       expect(dropped['session_id']).to eq('s' * room)
       expect(truncation.json_byte_size(dropped)).to be <= truncation::MAX_EVENT_BYTES
     end
