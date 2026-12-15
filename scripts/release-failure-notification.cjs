@@ -3,15 +3,7 @@ const { join } = require('node:path');
 
 const unsuccessful = new Set(['failure', 'cancelled', 'timed_out', 'action_required', 'startup_failure', 'stale']);
 const publishJob = 'Release and publish';
-const publishStep = 'Publish';
 const gems = ['posthog-ruby', 'posthog-rails'];
-
-const isJob = (job, name) => job.name === name || job.name.startsWith(`${name} (`);
-const gemOf = job => /\((.*)\)$/.exec(job.name)?.[1];
-const publishOutcome = job => job.steps?.find(step => step.name === `${publishStep} ${gemOf(job)}`)?.conclusion;
-const didPublish = job => publishOutcome(job) === 'success';
-// A gem without a version bump skips its publish step; that is not a failure.
-const publishSettled = job => ['success', 'skipped'].includes(publishOutcome(job));
 
 function readThreadTimestamp(directory, attempt) {
     if (!directory) return undefined;
@@ -66,28 +58,30 @@ module.exports = async function releaseFailureNotification({ github, context, ch
     }
 
     const failedJobs = jobs.filter(job => unsuccessful.has(job.conclusion));
-    const versionBump = jobs.find(job => job.name === 'Bump versions and commit to main');
+    const releaseJob = jobs.find(job => job.name === publishJob);
     if (run.conclusion === 'failure' && failedJobs.length === 1
-        && versionBump?.conclusion === 'failure' && versionBump.steps?.length === 0
+        && releaseJob?.conclusion === 'failure' && releaseJob.steps?.length === 0
         && jobs.some(job => job.name === 'Notify Slack - Rejected'
             && job.steps?.some(step => step.name === 'Notify Slack - Rejected' && step.conclusion === 'success'))) {
         return null;
     }
 
-    const publishJobs = jobs.filter(job => isJob(job, publishJob));
-    const gemsPublished = publishJobs.some(didPublish) && publishJobs.every(publishSettled);
+    const publishOutcome = gem => releaseJob?.steps?.find(step => step.name === `Publish ${gem}`)?.conclusion;
+    const didPublish = gem => publishOutcome(gem) === 'success';
+    // A gem without a version bump skips its publish step; that is not a failure.
+    const publishSettled = gem => ['success', 'skipped'].includes(publishOutcome(gem));
+    const gemsPublished = gems.some(didPublish) && gems.every(publishSettled);
     const releasedNotification = jobs.find(job => job.name === 'Notify Slack - Released');
     const problems = failedJobs.map(job => `• <${job.html_url}|${job.name}>: ${job.conclusion}`);
 
-    const gemsIn = predicate => publishJobs.filter(predicate).map(gemOf).filter(gem => gems.includes(gem));
-    const publishedGems = gemsIn(didPublish);
-    const unpublishedGems = gemsIn(job => !publishSettled(job));
+    const publishedGems = gems.filter(didPublish);
+    const unpublishedGems = gems.filter(gem => !publishSettled(gem));
     if (!gemsPublished && publishedGems.length > 0) {
         problems.push(`• Published: ${publishedGems.join(', ')}`);
         problems.push(`• Not published: ${unpublishedGems.join(', ')}`);
     }
 
-    if (run.conclusion !== 'success' && failedJobs.length === 0 && publishJobs.length === 0) {
+    if (run.conclusion !== 'success' && failedJobs.length === 0 && !releaseJob) {
         problems.push(`• ${publishJob}: never ran`);
     }
 

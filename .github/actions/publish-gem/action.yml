@@ -1,0 +1,107 @@
+name: "Publish gem"
+description: "Builds and publishes one gem to RubyGems, then tags it and creates its GitHub release"
+
+inputs:
+  name:
+    description: "Gem name"
+    required: true
+  path:
+    description: "Directory that holds the gemspec"
+    required: true
+  version:
+    description: "Version to publish"
+    required: true
+  tag:
+    description: "Release tag to create"
+    required: true
+  gemspec:
+    description: "Gemspec file name"
+    required: true
+  changelog:
+    description: "Changelog file for the GitHub release notes"
+    required: true
+  release-commit:
+    description: "The version bump commit the release is built from"
+    required: true
+  github-token:
+    required: true
+
+runs:
+  using: "composite"
+  steps:
+    - name: Build ${{ inputs.name }}
+      shell: bash
+      working-directory: ${{ inputs.path }}
+      env:
+        GEMSPEC: ${{ inputs.gemspec }}
+      run: gem build "$GEMSPEC"
+
+    # Configured per gem, so waiting for the previous gem can't expire the short-lived API key.
+    - name: Configure trusted publishing credentials
+      uses: rubygems/configure-rubygems-credentials@c6ca7f4bac0e29c9bde8eeae0a0a986b27efa05f # v2.2.0
+
+    - name: Publish ${{ inputs.name }}
+      shell: bash
+      working-directory: ${{ inputs.path }}
+      env:
+        GEM_NAME: ${{ inputs.name }}
+        GEM_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+
+        # A re-run after a later step failed must not try to push the same version again
+        if curl -fs --connect-timeout 10 --max-time 30 -o /dev/null "https://rubygems.org/api/v2/rubygems/${GEM_NAME}/versions/${GEM_VERSION}.json"; then
+          echo "${GEM_NAME} ${GEM_VERSION} is already on RubyGems - skipping push"
+        else
+          gem push "${GEM_NAME}"-*.gem
+        fi
+
+    - name: Wait for ${{ inputs.name }} to be available
+      shell: bash
+      working-directory: ${{ inputs.path }}
+      env:
+        GEM_NAME: ${{ inputs.name }}
+      # RubyGems' full index can take longer than the 5-minute default to update.
+      # rubygems-await 0.5.4 crashes on its compact index check with Bundler 4.1+,
+      # so activate an older Bundler before loading it.
+      # The SHA-256 comes from the RubyGems versions API for rubygems-await 0.5.4.
+      run: |
+        set -euo pipefail
+        curl -fsSL --connect-timeout 10 --max-time 60 -o "$RUNNER_TEMP/rubygems-await-0.5.4.gem" https://rubygems.org/downloads/rubygems-await-0.5.4.gem
+        echo "b9f37de928c19226e2143ac539e41a33aa1d0b9b6d1628ad986e1c328a036b7f  $RUNNER_TEMP/rubygems-await-0.5.4.gem" | shasum -a 256 -c -
+        gem install --local --no-document "$RUNNER_TEMP/rubygems-await-0.5.4.gem"
+        ruby -e 'gem "bundler", "< 4.1"; load Gem.bin_path("rubygems-await", "rubygems-await")' -- --timeout 900 "${GEM_NAME}"-*.gem
+
+    - name: Tag ${{ inputs.name }}
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        RELEASE_TAG: ${{ inputs.tag }}
+        RELEASE_VERSION: ${{ inputs.version }}
+        PACKAGE_NAME: ${{ inputs.name }}
+      run: |
+        git tag -a "$RELEASE_TAG" -m "$PACKAGE_NAME $RELEASE_VERSION"
+        git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$RELEASE_TAG"
+
+    - name: Create GitHub Release for ${{ inputs.name }}
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        RELEASE_TAG: ${{ inputs.tag }}
+        CHANGELOG_FILE: ${{ inputs.changelog }}
+        RELEASE_COMMIT: ${{ inputs.release-commit }}
+      run: |
+        if [ -f "$CHANGELOG_FILE" ]; then
+          awk -v defText="See $CHANGELOG_FILE" '
+            /^## / { if (found_version) exit; found_version=1; next }
+            found_version { print }
+            END { if (!found_version) print defText }
+          ' "$CHANGELOG_FILE" | sed '/[^[:space:]]/,$!d' | tac | sed '/[^[:space:]]/,$!d' | tac > "$RUNNER_TEMP/release-notes.md"
+        else
+          echo "See $CHANGELOG_FILE" > "$RUNNER_TEMP/release-notes.md"
+        fi
+
+        gh release create "$RELEASE_TAG" \
+          --target "$RELEASE_COMMIT" \
+          --title "$RELEASE_TAG" \
+          --notes-file "$RUNNER_TEMP/release-notes.md"
