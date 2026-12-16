@@ -37,8 +37,12 @@ module PostHog
     # shutdown. Matches the other server SDKs.
     CACHE_PROVIDER_CALL_TIMEOUT_SECONDS = 10
 
-    # A cache provider call timed out or was skipped because an earlier call has not returned.
+    # A cache provider call timed out, was skipped because an earlier call has not returned, or raised an error
+    # outside StandardError, such as NotImplementedError.
     class CacheProviderCallError < StandardError; end
+    # Provider errors re-raised as they are instead of being contained: they stop the process or signal that the
+    # VM itself is failing, so the SDK must not log them and carry on.
+    CACHE_PROVIDER_UNCONTAINED_ERRORS = [SystemExit, SignalException, NoMemoryError, SystemStackError].freeze
     # Path-dependent results are not cached, so a cycle or an over-deep chain could repeat work. Past this many
     # dependency evaluations in one flag evaluation, the remaining dependencies are inconclusive.
     MAX_FLAG_DEPENDENCY_EVALUATIONS = 10_000
@@ -2264,7 +2268,8 @@ module PostHog
     # CACHE_PROVIDER_CALL_TIMEOUT_SECONDS for it, raising CacheProviderCallError past that. Only one call
     # runs at a time: while a call the SDK stopped waiting for is still running, later calls raise
     # CacheProviderCallError, at once or, with +wait_for_idle+, once that call outlasts the same deadline.
-    # A result returned after the deadline is discarded. Errors raised by the provider are re-raised.
+    # A result returned after the deadline is discarded. Errors raised by the provider are re-raised, any outside
+    # StandardError and CACHE_PROVIDER_UNCONTAINED_ERRORS wrapped in CacheProviderCallError.
     def _call_cache_provider(method_name, *args, wait_for_idle: false)
       deadline = monotonic_time + CACHE_PROVIDER_CALL_TIMEOUT_SECONDS
       @cache_provider_call_mutex.synchronize do
@@ -2308,9 +2313,11 @@ module PostHog
       end
 
       value, error = outcome
-      raise error if error
-
-      value
+      case error
+      when nil then value
+      when StandardError, *CACHE_PROVIDER_UNCONTAINED_ERRORS then raise error
+      else raise CacheProviderCallError, "#{error.class}: #{error.message}", cause: error
+      end
     end
 
     def _release_cache_provider_call

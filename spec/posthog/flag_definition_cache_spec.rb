@@ -569,6 +569,7 @@ module PostHog
 
       {
         'cache read failure' => proc { |cache| cache.get_error = RuntimeError.new('Redis timeout') },
+        'cache read NotImplementedError' => proc { |cache| cache.get_error = NotImplementedError.new('todo') },
         'malformed cache' => proc { |cache| cache.stored_data = { 'flags' => 'invalid' } }
       }.each do |scenario, configure_provider|
         it "keeps loaded definitions without a direct fetch on a #{scenario}" do
@@ -638,6 +639,81 @@ module PostHog
 
         expect { client.shutdown }.not_to raise_error
         expect(provider.shutdown_call_count).to eq(1)
+      end
+
+      context 'when a provider method raises an error outside StandardError' do
+        before { allow(Logging.logger).to receive(:error) }
+
+        it 'fetches from the API when should_fetch? raises NotImplementedError' do
+          provider.should_fetch_error = NotImplementedError.new('not yet')
+          stub = stub_request(:get, local_eval_url).to_return(status: 200, body: sample_flags_data.to_json)
+
+          client = create_client_with_cache(provider: provider, stub_api: false)
+
+          expect(stub).to have_been_requested.once
+          expect(client.feature_flags_loaded?).to be(true)
+          expect(Logging.logger).to have_received(:error)
+            .with('[FEATURE FLAGS] Cache provider should_fetch error: NotImplementedError: not yet')
+        end
+
+        it 'treats a flag_definitions NotImplementedError as a cache miss' do
+          provider.should_fetch_return_value = false
+          provider.get_error = NotImplementedError.new('not yet')
+          stub = stub_request(:get, local_eval_url).to_return(status: 200, body: sample_flags_data.to_json)
+
+          client = create_client_with_cache(provider: provider, stub_api: false)
+
+          expect(stub).to have_been_requested.once
+          expect(client.feature_flags_loaded?).to be(true)
+          expect(Logging.logger).to have_received(:error)
+            .with('[FEATURE FLAGS] Cache provider get error: NotImplementedError: not yet')
+        end
+
+        it 'keeps fetched flags in memory when on_flag_definitions_received raises NotImplementedError' do
+          provider.on_received_error = NotImplementedError.new('not yet')
+
+          client = create_client_with_cache(provider: provider)
+
+          expect(get_poller(client).instance_variable_get(:@feature_flags).length).to eq(2)
+          expect(Logging.logger).to have_received(:error)
+            .with('[FEATURE FLAGS] Cache provider store error: NotImplementedError: not yet')
+        end
+
+        it 'still flushes queued events when provider shutdown raises NotImplementedError' do
+          provider.shutdown_error = NotImplementedError.new('not yet')
+          client = create_client_with_cache(provider: provider)
+          expect(client).to receive(:flush).and_call_original
+
+          expect { client.shutdown }.not_to raise_error
+          expect(provider.shutdown_call_count).to eq(1)
+          expect(Logging.logger).to have_received(:error)
+            .with('[FEATURE FLAGS] Cache provider shutdown error: NotImplementedError: not yet')
+        end
+
+        it 'keeps the original error as the cause' do
+          client = create_client_with_cache(provider: provider)
+          provider.get_error = LoadError.new('cannot load redis')
+
+          expect { get_poller(client).send(:_call_cache_provider, :flag_definitions) }.to raise_error(
+            FeatureFlagsPoller::CacheProviderCallError, 'LoadError: cannot load redis'
+          ) { |error| expect(error.cause).to be(provider.get_error) }
+        end
+
+        {
+          SystemExit => SystemExit.new,
+          Interrupt => Interrupt.new,
+          SignalException => SignalException.new('TERM'),
+          NoMemoryError => NoMemoryError.new,
+          SystemStackError => SystemStackError.new
+        }.each do |error_class, error|
+          it "re-raises #{error_class} unchanged" do
+            client = create_client_with_cache(provider: provider)
+            provider.get_error = error
+
+            expect { get_poller(client).send(:_call_cache_provider, :flag_definitions) }
+              .to raise_error(error_class) { |raised| expect(raised).to be(error) }
+          end
+        end
       end
     end
 
