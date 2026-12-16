@@ -45,13 +45,24 @@ module PostHog
   #
   # @!method shutdown
   #   Called when the PostHog client shuts down. Release any distributed
-  #   locks and clean up resources.
+  #   locks and clean up resources. If a call the SDK stopped waiting for is
+  #   still running 10 seconds after shutdown starts, +shutdown+ is skipped and
+  #   the skip is logged. +Client#shutdown(timeout:)+ stops waiting at its own
+  #   deadline; provider shutdown may then finish after it returns.
   #   @return [void]
+  #
+  # == Time Limit
+  #
+  # The SDK calls one method at a time, each on its own thread, and waits up to
+  # 10 seconds for it. After that it stops waiting and treats the call as an
+  # error, as below; a result returned later is ignored. While a call the SDK
+  # stopped waiting for is still running, later calls are skipped and treated as
+  # errors too, so they never overlap it.
   #
   # == Error Handling
   #
-  # All methods are wrapped in +begin/rescue+. Errors are logged but never
-  # break flag evaluation:
+  # All methods are wrapped in +begin/rescue+. Errors and timeouts are logged
+  # but never break flag evaluation:
   # - +should_fetch_flag_definitions?+ errors default to fetching (fail-safe)
   # - +flag_definitions+ errors and malformed data are logged and keep any loaded
   #   definitions; like a cache miss, they trigger an API fetch only when no

@@ -641,6 +641,202 @@ module PostHog
       end
     end
 
+    describe 'cache provider call time limit' do
+      # Blocks the named provider methods until released.
+      let(:hanging_provider_class) do
+        Class.new(MockCacheProvider) do
+          attr_reader :release, :started
+
+          def initialize(*hanging_methods)
+            super()
+            @hanging_methods = hanging_methods
+            @release = Queue.new
+            @started = Queue.new
+            @running = 0
+            @max_running = 0
+            @lock = Mutex.new
+          end
+
+          attr_accessor :hanging_methods
+          attr_reader :max_running
+
+          %i[flag_definitions should_fetch_flag_definitions? on_flag_definitions_received shutdown].each do |name|
+            define_method(name) do |*args|
+              @lock.synchronize { @max_running = [@max_running, @running += 1].max }
+              begin
+                if @hanging_methods.include?(name)
+                  @started << name
+                  @release.pop
+                end
+                super(*args)
+              ensure
+                @lock.synchronize { @running -= 1 }
+              end
+            end
+          end
+        end
+      end
+
+      before do
+        stub_const('PostHog::FeatureFlagsPoller::CACHE_PROVIDER_CALL_TIMEOUT_SECONDS', 0.2)
+        allow(Logging.logger).to receive(:error)
+      end
+
+      after { hanging&.release&.close }
+
+      let(:hanging) { nil }
+
+      def timed
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        yield
+        Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+      end
+
+      context 'when should_fetch_flag_definitions? hangs' do
+        let(:hanging) { hanging_provider_class.new(:should_fetch_flag_definitions?) }
+
+        it 'fetches from the API after the time limit' do
+          stub = stub_request(:get, local_eval_url).to_return(status: 200, body: sample_flags_data.to_json)
+
+          client = nil
+          elapsed = timed { client = create_client_with_cache(provider: hanging, stub_api: false) }
+
+          expect(elapsed).to be < 2
+          expect(stub).to have_been_requested.once
+          expect(client.feature_flags_loaded?).to be(true)
+          expect(Logging.logger).to have_received(:error).with(/Cache provider should_fetch error: .*did not return/)
+        end
+      end
+
+      context 'when flag_definitions hangs' do
+        let(:hanging) { hanging_provider_class.new(:flag_definitions) }
+
+        it 'does not block client construction beyond the time limit' do
+          hanging.should_fetch_return_value = false
+          hanging.stored_data = sample_flags_data
+          stub = stub_request(:get, local_eval_url).to_return(status: 200, body: sample_flags_data.to_json)
+
+          client = nil
+          elapsed = timed { client = create_client_with_cache(provider: hanging, stub_api: false) }
+
+          expect(elapsed).to be < 2
+          # A timed-out read is a miss: with nothing loaded, the keyed client falls back to the API.
+          expect(stub).to have_been_requested.once
+          expect(client.feature_flags_loaded?).to be(true)
+        end
+
+        it 'keeps loaded definitions and ignores the late result' do
+          hanging.hanging_methods = []
+          hanging.should_fetch_return_value = true
+          stub = stub_request(:get, local_eval_url).to_return(status: 200, body: sample_flags_data.to_json)
+          client = create_client_with_cache(provider: hanging, stub_api: false)
+          poller = get_poller(client)
+
+          hanging.hanging_methods = [:flag_definitions]
+          hanging.should_fetch_return_value = false
+          hanging.stored_data = { 'flags' => [], 'group_type_mapping' => {}, 'cohorts' => {} }
+          elapsed = timed { client.reload_feature_flags }
+
+          expect(elapsed).to be < 2
+          hanging.release << true
+          sleep 0.1 until hanging.get_call_count == 1 && !poller.instance_variable_get(:@cache_provider_call_running)
+          expect(stub).to have_been_requested.once
+          expect(poller.instance_variable_get(:@feature_flags).length).to eq(2)
+          expect(Logging.logger).to have_received(:error).with(/Cache provider get error: .*did not return/)
+        end
+      end
+
+      context 'when on_flag_definitions_received hangs' do
+        let(:hanging) { hanging_provider_class.new(:on_flag_definitions_received) }
+
+        it 'keeps the fetched definitions in memory' do
+          stub_request(:get, local_eval_url).to_return(status: 200, body: sample_flags_data.to_json)
+
+          client = nil
+          elapsed = timed { client = create_client_with_cache(provider: hanging, stub_api: false) }
+
+          expect(elapsed).to be < 2
+          expect(get_poller(client).instance_variable_get(:@feature_flags).length).to eq(2)
+          expect(Logging.logger).to have_received(:error).with(/Cache provider store error: .*did not return/)
+        end
+
+        it 'fails later calls instead of overlapping the abandoned call' do
+          stub = stub_request(:get, local_eval_url).to_return(status: 200, body: sample_flags_data.to_json)
+          client = create_client_with_cache(provider: hanging, stub_api: false)
+          expect(hanging.started.pop).to eq(:on_flag_definitions_received)
+
+          expect { client.reload_feature_flags }.not_to(change { hanging.should_fetch_call_count })
+          expect(hanging.max_running).to eq(1)
+          expect(stub).to have_been_requested.twice
+          expect(Logging.logger).to have_received(:error).with(/Cache provider should_fetch error: .*has not returned/)
+        end
+      end
+
+      context 'when shutdown hangs' do
+        let(:hanging) { hanging_provider_class.new(:shutdown) }
+
+        it 'logs and finishes client shutdown after the time limit' do
+          stub_request(:get, local_eval_url).to_return(status: 200, body: sample_flags_data.to_json)
+          client = create_client_with_cache(provider: hanging, stub_api: false)
+
+          elapsed = timed { client.shutdown }
+
+          expect(elapsed).to be < 2
+          expect(hanging.shutdown_call_count).to eq(0)
+          expect(Logging.logger).to have_received(:error).with(/Cache provider shutdown error: .*did not return/)
+        end
+
+        it 'stops waiting at the client shutdown timeout' do
+          stub_const('PostHog::FeatureFlagsPoller::CACHE_PROVIDER_CALL_TIMEOUT_SECONDS', 30)
+          stub_request(:get, local_eval_url).to_return(status: 200, body: sample_flags_data.to_json)
+          client = create_client_with_cache(provider: hanging, stub_api: false)
+
+          elapsed = timed { client.shutdown(timeout: 0.2) }
+
+          expect(elapsed).to be < 2
+        end
+      end
+
+      context 'when an earlier call is still running at shutdown' do
+        let(:hanging) { hanging_provider_class.new(:on_flag_definitions_received) }
+
+        it 'skips provider shutdown and logs it' do
+          stub_request(:get, local_eval_url).to_return(status: 200, body: sample_flags_data.to_json)
+          client = create_client_with_cache(provider: hanging, stub_api: false)
+
+          client.shutdown
+
+          expect(hanging.shutdown_call_count).to eq(0)
+          expect(hanging.max_running).to eq(1)
+          expect(Logging.logger).to have_received(:error).with(/Cache provider shutdown error: .*has not returned/)
+        end
+
+        it 'runs provider shutdown once the earlier call returns within the limit' do
+          stub_const('PostHog::FeatureFlagsPoller::CACHE_PROVIDER_CALL_TIMEOUT_SECONDS', 0.5)
+          stub_request(:get, local_eval_url).to_return(status: 200, body: sample_flags_data.to_json)
+          client = create_client_with_cache(provider: hanging, stub_api: false)
+          Thread.new do
+            sleep 0.1
+            hanging.release << true
+          end
+
+          client.shutdown
+
+          expect(hanging.shutdown_call_count).to eq(1)
+          expect(hanging.max_running).to eq(1)
+        end
+      end
+
+      it 'still reports provider errors raised in the provider thread' do
+        provider.should_fetch_return_value = false
+        provider.get_error = RuntimeError.new('Redis timeout')
+        stub_request(:get, local_eval_url).to_return(status: 200, body: sample_flags_data.to_json)
+
+        create_client_with_cache(provider: provider, stub_api: false)
+        expect(Logging.logger).to have_received(:error).with('[FEATURE FLAGS] Cache provider get error: Redis timeout')
+      end
+    end
+
     describe 'shutdown lifecycle' do
       it 'calls provider shutdown via client shutdown' do
         provider.should_fetch_return_value = true

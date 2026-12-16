@@ -33,6 +33,12 @@ module PostHog
     ].freeze
     # Same bound as the other server SDKs.
     MAX_FLAG_DEPENDENCY_DEPTH = 100
+    # Bounds each flag definition cache provider call, so a hung cache backend cannot stall loading, polling or
+    # shutdown. Matches the other server SDKs.
+    CACHE_PROVIDER_CALL_TIMEOUT_SECONDS = 10
+
+    # A cache provider call timed out or was skipped because an earlier call has not returned.
+    class CacheProviderCallError < StandardError; end
     # Path-dependent results are not cached, so a cycle or an over-deep chain could repeat work. Past this many
     # dependency evaluations in one flag evaluation, the remaining dependencies are inconclusive.
     MAX_FLAG_DEPENDENCY_EVALUATIONS = 10_000
@@ -116,6 +122,9 @@ module PostHog
       }.freeze)
       @flag_definition_cache_provider = flag_definition_cache_provider
       FlagDefinitionCacheProvider.validate!(@flag_definition_cache_provider) if @flag_definition_cache_provider
+      @cache_provider_call_mutex = Mutex.new
+      @cache_provider_call_finished = ConditionVariable.new
+      @cache_provider_call_running = false
 
       @task =
         Concurrent::TimerTask.new(
@@ -519,15 +528,13 @@ module PostHog
       FeatureFlagResult.validate_serialized_payload(response)
     end
 
-    def shutdown_poller
+    # @param timeout [Numeric, nil] Maximum seconds to wait for the cache provider shutdown, which is
+    #   also bounded by {CACHE_PROVIDER_CALL_TIMEOUT_SECONDS} and may finish after this method returns.
+    def shutdown_poller(timeout: nil)
       @task.shutdown
       return unless @flag_definition_cache_provider
 
-      begin
-        @flag_definition_cache_provider.shutdown
-      rescue StandardError => e
-        logger.error("[FEATURE FLAGS] Cache provider shutdown error: #{e}")
-      end
+      Thread.new { _shutdown_cache_provider }.join(timeout)
     end
 
     # Class methods
@@ -2251,13 +2258,64 @@ module PostHog
       lookup_table
     end
 
+    # Calls +method_name+ on the cache provider in its own thread and waits at most
+    # CACHE_PROVIDER_CALL_TIMEOUT_SECONDS for it, raising CacheProviderCallError past that. Only one call
+    # runs at a time: while a call the SDK stopped waiting for is still running, later calls raise
+    # CacheProviderCallError, at once or, with +wait_for_idle+, once that call outlasts the same deadline.
+    # A result returned after the deadline is discarded. Errors raised by the provider are re-raised.
+    def _call_cache_provider(method_name, *args, wait_for_idle: false)
+      deadline = monotonic_time + CACHE_PROVIDER_CALL_TIMEOUT_SECONDS
+      @cache_provider_call_mutex.synchronize do
+        while @cache_provider_call_running
+          remaining = deadline - monotonic_time
+          unless wait_for_idle && remaining.positive?
+            raise CacheProviderCallError, 'an earlier cache provider call has not returned'
+          end
+
+          @cache_provider_call_finished.wait(@cache_provider_call_mutex, remaining)
+        end
+        raise CacheProviderCallError, 'an earlier cache provider call has not returned' if monotonic_time >= deadline
+
+        @cache_provider_call_running = true
+      end
+
+      results = Thread::Queue.new
+      Thread.new do
+        results << [@flag_definition_cache_provider.public_send(method_name, *args), nil]
+      rescue Exception => e # rubocop:disable Lint/RescueException -- re-raised in the calling thread
+        results << [nil, e]
+      ensure
+        @cache_provider_call_mutex.synchronize do
+          @cache_provider_call_running = false
+          @cache_provider_call_finished.broadcast
+        end
+      end
+
+      outcome = results.pop(timeout: [deadline - monotonic_time, 0].max)
+      if outcome.nil?
+        raise CacheProviderCallError,
+              "#{method_name} did not return within #{CACHE_PROVIDER_CALL_TIMEOUT_SECONDS} seconds"
+      end
+
+      value, error = outcome
+      raise error if error
+
+      value
+    end
+
+    def _shutdown_cache_provider
+      _call_cache_provider(:shutdown, wait_for_idle: true)
+    rescue StandardError => e
+      logger.error("[FEATURE FLAGS] Cache provider shutdown error: #{e}")
+    end
+
     def _load_feature_flags
       should_fetch = true
 
       if @flag_definition_cache_provider
         begin
           # Cache-only readers must not acquire or renew fetch leadership.
-          should_fetch = @secret_key && @flag_definition_cache_provider.should_fetch_flag_definitions?
+          should_fetch = @secret_key && _call_cache_provider(:should_fetch_flag_definitions?)
         rescue StandardError => e
           logger.error("[FEATURE FLAGS] Cache provider should_fetch error: #{e}")
           should_fetch = true
@@ -2274,7 +2332,7 @@ module PostHog
     # Returns true when the provider supplied definitions that were applied. A miss or read
     # error leaves any loaded definitions in place.
     def _apply_cached_flag_definitions
-      cached_data = @flag_definition_cache_provider.flag_definitions
+      cached_data = _call_cache_provider(:flag_definitions)
       if cached_data.nil?
         logger.debug '[FEATURE FLAGS] External cache has no flag definitions'
         return false
@@ -2362,7 +2420,7 @@ module PostHog
           minimal_flag_called_events: snapshot[:minimal_flag_called_events],
           property_matching_version: snapshot[:property_matching_version]
         }
-        @flag_definition_cache_provider.on_flag_definitions_received(data)
+        _call_cache_provider(:on_flag_definitions_received, data)
       rescue StandardError => e
         logger.error("[FEATURE FLAGS] Cache provider store error: #{e}")
       end

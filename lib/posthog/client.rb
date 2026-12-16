@@ -1074,7 +1074,7 @@ module PostHog
       flushed = false
       begin
         PostHog::Client._decrement_instance_count(@api_key) if @instance_registered
-        @feature_flags_poller&.shutdown_poller
+        @feature_flags_poller&.shutdown_poller(timeout: deadline && [deadline - monotonic_time, 0].max)
         flushed =
           if @sync_mode
             # Waiting for @sync_lock lets any in-flight sync send finish before
