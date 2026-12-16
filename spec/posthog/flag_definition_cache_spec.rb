@@ -252,9 +252,9 @@ module PostHog
         'malformed cache' => proc { |cache| cache.stored_data = { 'flags' => 'invalid' } },
         'cache without flags' => proc { |cache| cache.stored_data = {} }
       }.each do |scenario, configure_provider|
-        it "skips direct fetches and warns on an initial #{scenario}" do
+        it "skips direct fetches without an auth warning on an initial #{scenario}" do
           configure_provider.call(provider)
-          expect(Logging.logger).to receive(:warn).with(/secret_key.*fetch flag definitions/)
+          expect(Logging.logger).not_to receive(:warn).with(/secret_key/)
           client = build_cache_consumer
 
           expect(client.feature_flags_loaded?).to be(false)
@@ -275,6 +275,26 @@ module PostHog
           expect(get_poller(client)._evaluation_snapshot[:property_matching_version]).to eq(2)
           expect(provider.get_call_count).to eq(reads_before_reload + 1)
           expect(provider.on_received_call_count).to eq(0)
+        end
+      end
+
+      it 'logs a cache miss at debug level only' do
+        provider.stored_data = nil
+        expect(Logging.logger).not_to receive(:warn)
+        expect(Logging.logger).not_to receive(:error)
+        client = build_cache_consumer
+
+        expect(client.feature_flags_loaded?).to be(false)
+      end
+
+      {
+        'cache read failure' => proc { |cache| cache.get_error = RuntimeError.new('Redis timeout') },
+        'malformed cache' => proc { |cache| cache.stored_data = { 'flags' => 'invalid' } }
+      }.each do |scenario, configure_provider|
+        it "logs the provider error on a #{scenario}" do
+          configure_provider.call(provider)
+          expect(Logging.logger).to receive(:error).with(/Cache provider get error/)
+          build_cache_consumer
         end
       end
 
@@ -458,7 +478,7 @@ module PostHog
         provider.stored_data = nil
 
         poller.send(:_load_feature_flags)
-        # Flags should be preserved (no emergency fallback since flags exist)
+        # Flags should be preserved (no emergency fallback since definitions are loaded)
         expect(poller.instance_variable_get(:@feature_flags).length).to eq(2)
         # API should have been called only once (during init), not during the second load
         expect(stub).to have_been_requested.once
@@ -547,7 +567,43 @@ module PostHog
         expect(poller.instance_variable_get(:@feature_flags).length).to eq(2)
       end
 
-      it 'falls back to API fetch when flag_definitions raises' do
+      {
+        'cache read failure' => proc { |cache| cache.get_error = RuntimeError.new('Redis timeout') },
+        'malformed cache' => proc { |cache| cache.stored_data = { 'flags' => 'invalid' } }
+      }.each do |scenario, configure_provider|
+        it "keeps loaded definitions without a direct fetch on a #{scenario}" do
+          provider.should_fetch_return_value = true
+          stub = stub_request(:get, local_eval_url)
+                 .to_return(status: 200, body: sample_flags_data.to_json)
+          client = create_client_with_cache(provider: provider, stub_api: false)
+          expect(stub).to have_been_requested.once
+
+          provider.should_fetch_return_value = false
+          configure_provider.call(provider)
+          expect(Logging.logger).to receive(:error).with(/Cache provider get error/)
+          client.reload_feature_flags
+
+          expect(stub).to have_been_requested.once
+          expect(client.feature_flags_loaded?).to be(true)
+          expect(get_poller(client).instance_variable_get(:@feature_flags).length).to eq(2)
+        end
+      end
+
+      it 'does not fetch again on a cache miss once a project with zero flags is loaded' do
+        provider.should_fetch_return_value = true
+        stub = stub_request(:get, local_eval_url)
+               .to_return(status: 200, body: { flags: [], group_type_mapping: {}, cohorts: {} }.to_json)
+        client = create_client_with_cache(provider: provider, stub_api: false)
+        expect(client.feature_flags_loaded?).to be(true)
+
+        provider.should_fetch_return_value = false
+        provider.stored_data = nil
+        client.reload_feature_flags
+
+        expect(stub).to have_been_requested.once
+      end
+
+      it 'falls back to API fetch when flag_definitions raises before any definitions load' do
         provider.should_fetch_return_value = false
         provider.get_error = RuntimeError.new('Redis timeout')
 

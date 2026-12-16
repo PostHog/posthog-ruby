@@ -2264,28 +2264,32 @@ module PostHog
         end
       end
 
-      unless should_fetch
-        begin
-          cached_data = @flag_definition_cache_provider.flag_definitions
-          if cached_data
-            unless cached_data.is_a?(Hash) && get_by_symbol_or_string_key(cached_data, 'flags').is_a?(Array)
-              raise ArgumentError, 'Cached flag definitions must contain a flags array'
-            end
+      return _fetch_and_apply_flag_definitions if should_fetch
+      return if _apply_cached_flag_definitions
 
-            logger.debug '[FEATURE FLAGS] Using cached flag definitions from external cache'
-            _apply_flag_definitions(cached_data)
-            return
-          elsif @feature_flags.empty?
-            # Emergency fallback: cache empty and no flags loaded -> fetch from API
-            should_fetch = true
-          end
-        rescue StandardError => e
-          logger.error("[FEATURE FLAGS] Cache provider get error: #{e}")
-          should_fetch = true
-        end
+      # Emergency fallback: only a keyed client with nothing loaded fetches past a negative decision.
+      _fetch_and_apply_flag_definitions if @secret_key && !definitions_loaded?
+    end
+
+    # Returns true when the provider supplied definitions that were applied. A miss or read
+    # error leaves any loaded definitions in place.
+    def _apply_cached_flag_definitions
+      cached_data = @flag_definition_cache_provider.flag_definitions
+      if cached_data.nil?
+        logger.debug '[FEATURE FLAGS] External cache has no flag definitions'
+        return false
       end
 
-      _fetch_and_apply_flag_definitions if should_fetch
+      unless cached_data.is_a?(Hash) && get_by_symbol_or_string_key(cached_data, 'flags').is_a?(Array)
+        raise ArgumentError, 'Cached flag definitions must contain a flags array'
+      end
+
+      logger.debug '[FEATURE FLAGS] Using cached flag definitions from external cache'
+      _apply_flag_definitions(cached_data)
+      true
+    rescue StandardError => e
+      logger.error("[FEATURE FLAGS] Cache provider get error: #{e}")
+      false
     end
 
     def _fetch_and_apply_flag_definitions
