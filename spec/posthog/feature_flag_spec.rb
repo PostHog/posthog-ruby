@@ -5841,5 +5841,94 @@ module PostHog
 
       expect(timer_task_interval(client)).to eq(15)
     end
+
+    it 'raises a positive interval below the minimum to 5 seconds with a warning' do
+      expect(PostHog::Logging.logger).to receive(:warn).with(/below the minimum; raised to 5 seconds/).once
+
+      client = Client.new(
+        api_key: API_KEY, secret_key: API_KEY, test_mode: true,
+        feature_flags_polling_interval: 1
+      )
+
+      expect(timer_task_interval(client)).to eq(5)
+    end
+
+    it 'raises a negative interval to 5 seconds with a warning' do
+      expect(PostHog::Logging.logger).to receive(:warn).with(/below the minimum; raised to 5 seconds/).once
+
+      client = Client.new(
+        api_key: API_KEY, secret_key: API_KEY, test_mode: true,
+        feature_flags_polling_interval: -10
+      )
+
+      expect(timer_task_interval(client)).to eq(5)
+    end
+
+    it 'keeps the minimum interval without a warning' do
+      expect(PostHog::Logging.logger).not_to receive(:warn)
+
+      client = Client.new(
+        api_key: API_KEY, secret_key: API_KEY, test_mode: true,
+        feature_flags_polling_interval: 5
+      )
+
+      expect(timer_task_interval(client)).to eq(5)
+    end
+
+    [0, nil].each do |disable_value|
+      context "when set to #{disable_value.inspect}" do
+        let(:definitions_endpoint) { 'https://us.i.posthog.com/flags/definitions?token=testsecret&send_cohorts=true' }
+        let(:polling_interval) { disable_value }
+
+        def build_client(**opts)
+          Client.new(
+            api_key: API_KEY, secret_key: API_KEY, test_mode: true,
+            feature_flags_polling_interval: polling_interval, **opts
+          )
+        end
+
+        it 'loads definitions once without scheduling a polling task' do
+          expect(Concurrent::TimerTask).not_to receive(:new)
+
+          client = build_client
+
+          expect(client.instance_variable_get(:@feature_flags_poller).instance_variable_get(:@task)).to be_nil
+          expect(client.feature_flags_loaded?).to be(true)
+          expect(WebMock).to have_requested(:get, definitions_endpoint).once
+          client.shutdown
+        end
+
+        it 'still fetches on manual reload' do
+          client = build_client
+
+          client.reload_feature_flags
+
+          expect(WebMock).to have_requested(:get, definitions_endpoint).twice
+          client.shutdown
+        end
+
+        it 'does not schedule a polling task after a quota-limited load' do
+          stub_request(:get, definitions_endpoint).to_return(status: 402, body: { error: 'quota' }.to_json)
+          expect(Concurrent::TimerTask).not_to receive(:new)
+
+          client = build_client
+          client.reload_feature_flags
+
+          expect(client.feature_flags_loaded?).to be(false)
+          expect(WebMock).to have_requested(:get, definitions_endpoint).twice
+          client.shutdown
+        end
+
+        it 'loads definitions once in the background with async_load' do
+          expect(Concurrent::TimerTask).not_to receive(:new)
+
+          client = build_client(feature_flags_async_load: true)
+
+          eventually { expect(client.feature_flags_loaded?).to be(true) }
+          expect(WebMock).to have_requested(:get, definitions_endpoint).once
+          client.shutdown
+        end
+      end
+    end
   end
 end

@@ -146,7 +146,8 @@ PostHog.init do |config|
   # Maximum number of events to queue before dropping (default: 10000)
   config.max_queue_size = 10_000
 
-  # Feature flags polling interval in seconds (default: 30)
+  # Feature flags polling interval in seconds (default: 30, minimum: 5).
+  # Set to 0 or nil to disable automatic polling; definitions still load once at startup.
   config.feature_flags_polling_interval = 30
 
   # Feature flag request timeout in seconds (default: 3)

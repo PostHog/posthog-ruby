@@ -46,6 +46,7 @@ constant PostHog::Defaults::Emails::REQUEST_TIMEOUT_SECONDS: Integer
 module PostHog::Defaults::FeatureFlags
 constant PostHog::Defaults::FeatureFlags::FLAG_REQUEST_MAX_RETRIES: Integer
 constant PostHog::Defaults::FeatureFlags::FLAG_REQUEST_TIMEOUT_SECONDS: Integer
+constant PostHog::Defaults::FeatureFlags::MIN_POLLING_INTERVAL_SECONDS: Integer
 constant PostHog::Defaults::FeatureFlags::POLLING_INTERVAL_SECONDS: Integer
 constant PostHog::Defaults::MAX_HASH_SIZE: Integer
 module PostHog::Defaults::Message

@@ -50,8 +50,9 @@ module PostHog
                           ends_with not_ends_with semver_tilde semver_caret semver_wildcard] +
                        REGEX_OPERATORS + NUMERIC_OPERATORS + DATE_OPERATORS + SEMVER_COMPARISON_OPERATORS).freeze
 
-    # @param polling_interval [Integer, nil] Seconds between local feature flag definition polls.
-    #   Defaults to {Defaults::FeatureFlags::POLLING_INTERVAL_SECONDS}.
+    # @param polling_interval [Numeric, nil] Seconds between local feature flag definition polls. +0+ or +nil+
+    #   disables automatic polling (definitions still load once at startup and on manual reload). Values below
+    #   {Defaults::FeatureFlags::MIN_POLLING_INTERVAL_SECONDS}, including negatives, are raised to that minimum.
     # @param secret_key [String, nil] Credential used to fetch local evaluation definitions. Accepts either a
     #   Personal API Key (`phx_...`) or a Project Secret API Key (`phs_...`).
     # @param project_api_key [String] Project API key.
@@ -64,7 +65,7 @@ module PostHog
     #   Set to 0 to disable retrying.
     # @param async_load [Boolean] When true, flag definitions are fetched only on the poller thread: an
     #   immediate first tick at construction, then the regular polling cadence, which keeps retrying until a
-    #   load succeeds.
+    #   load succeeds. With polling disabled, only the single background load at construction runs.
     # @param user_agent [String] User-Agent header sent with feature flag requests.
     # @param flag_definitions_update_mutex [Mutex] Internal lock shared with flag-called deduplication.
     # @param on_flag_definitions_updated [Proc, nil] Internal callback after definitions are applied or discarded,
@@ -83,7 +84,7 @@ module PostHog
       on_flag_definitions_updated: nil,
       flag_definitions_update_mutex: Mutex.new
     )
-      @polling_interval = polling_interval || Defaults::FeatureFlags::POLLING_INTERVAL_SECONDS
+      @polling_interval = resolve_polling_interval(polling_interval)
       @secret_key = secret_key
       @project_api_key = project_api_key
       @host = host
@@ -117,11 +118,14 @@ module PostHog
       @flag_definition_cache_provider = flag_definition_cache_provider
       FlagDefinitionCacheProvider.validate!(@flag_definition_cache_provider) if @flag_definition_cache_provider
 
+      # nil when automatic polling is disabled.
       @task =
-        Concurrent::TimerTask.new(
-          execution_interval: @polling_interval,
-          run_now: @async_load
-        ) { _load_feature_flags }
+        if @polling_interval
+          Concurrent::TimerTask.new(
+            execution_interval: @polling_interval,
+            run_now: @async_load
+          ) { _load_feature_flags }
+        end
 
       # Local evaluation can load definitions from either the API or an external cache.
       if @secret_key.nil? && @flag_definition_cache_provider.nil?
@@ -130,7 +134,12 @@ module PostHog
       else
         # load once synchronously before timer, unless @async_load
         load_feature_flags unless @async_load
-        @task.execute
+        if @task
+          @task.execute
+        elsif @async_load
+          # Polling is disabled, so there is no timer tick to perform the async initial load.
+          Concurrent::Promises.future { _load_feature_flags }
+        end
       end
     end
 
@@ -520,7 +529,7 @@ module PostHog
     end
 
     def shutdown_poller
-      @task.shutdown
+      @task&.shutdown
       return unless @flag_definition_cache_provider
 
       begin
@@ -2249,6 +2258,20 @@ module PostHog
         value_min = value_max
       end
       lookup_table
+    end
+
+    # @return [Numeric, nil] the effective polling interval, or nil when automatic polling is disabled.
+    def resolve_polling_interval(polling_interval)
+      return nil if polling_interval.nil? || polling_interval.zero?
+
+      minimum = Defaults::FeatureFlags::MIN_POLLING_INTERVAL_SECONDS
+      return polling_interval if polling_interval >= minimum
+
+      logger.warn(
+        "[FEATURE FLAGS] feature_flags_polling_interval #{polling_interval} is below the minimum; " \
+        "raised to #{minimum} seconds"
+      )
+      minimum
     end
 
     def _load_feature_flags
