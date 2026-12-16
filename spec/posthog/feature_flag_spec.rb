@@ -5822,7 +5822,16 @@ module PostHog
       ).to_return(status: 200, body: { flags: [] }.to_json)
     end
 
+    # Clients left running keep polling and leak definitions requests into later examples.
+    after { @clients&.each(&:shutdown) }
+
+    def track(client)
+      (@clients ||= []) << client
+      client
+    end
+
     def timer_task_interval(client)
+      track(client)
       poller = client.instance_variable_get(:@feature_flags_poller)
       poller.instance_variable_get(:@task).execution_interval
     end
@@ -5881,9 +5890,11 @@ module PostHog
         let(:polling_interval) { disable_value }
 
         def build_client(**opts)
-          Client.new(
-            api_key: API_KEY, secret_key: API_KEY, test_mode: true,
-            feature_flags_polling_interval: polling_interval, **opts
+          track(
+            Client.new(
+              api_key: API_KEY, secret_key: API_KEY, test_mode: true,
+              feature_flags_polling_interval: polling_interval, **opts
+            )
           )
         end
 
