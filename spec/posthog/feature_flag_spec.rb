@@ -5930,15 +5930,80 @@ module PostHog
           client.shutdown
         end
 
-        it 'does not retry a failed initial load on flag reads' do
-          stub_request(:get, definitions_endpoint).to_return(status: 500, body: 'error')
-          client = build_client
+        it 'logs once that polling is disabled and names reload_feature_flags' do
+          expect(PostHog::Logging.logger).to receive(:warn)
+            .with(/automatic flag definition polling is disabled.*reload_feature_flags/i).once
 
-          3.times { client.get_feature_flag('beta-feature', 'some-user', only_evaluate_locally: true) }
-          expect(WebMock).to have_requested(:get, definitions_endpoint).once
+          build_client.shutdown
+        end
 
-          client.reload_feature_flags
-          expect(WebMock).to have_requested(:get, definitions_endpoint).twice
+        context 'when the initial load fails' do
+          let(:now) { [1000.0] }
+
+          before do
+            allow(Process).to receive(:clock_gettime).and_call_original
+            allow(Process).to receive(:clock_gettime).with(Process::CLOCK_MONOTONIC) { now[0] }
+            stub_request(:get, definitions_endpoint).to_return(status: 500, body: 'error')
+          end
+
+          def read_flag(client)
+            client.get_feature_flag('beta-feature', 'some-user', only_evaluate_locally: true)
+          end
+
+          def advance(seconds)
+            now[0] += seconds
+          end
+
+          it 'retries on flag reads with a 5s backoff that doubles up to 60s' do
+            client = build_client
+
+            20.times { read_flag(client) }
+            expect(WebMock).to have_requested(:get, definitions_endpoint).once
+
+            # Each pair is [seconds to advance, total requests expected after one read].
+            [[4.9, 1], [0.1, 2], [9.9, 2], [0.1, 3], [20, 4], [40, 5], [59.9, 5], [0.1, 6], [60, 7]]
+              .each do |seconds, requests|
+                advance(seconds)
+                read_flag(client)
+                expect(WebMock).to have_requested(:get, definitions_endpoint).times(requests)
+              end
+            client.shutdown
+          end
+
+          it 'does not limit manual reloads by the backoff, and a successful load ends read retries' do
+            client = build_client
+
+            client.reload_feature_flags
+            expect(WebMock).to have_requested(:get, definitions_endpoint).twice
+
+            stub_request(:get, definitions_endpoint).to_return(status: 200, body: { flags: [] }.to_json)
+            client.reload_feature_flags
+            expect(client.feature_flags_loaded?).to be(true)
+
+            stub_request(:get, definitions_endpoint).to_return(status: 402, body: { error: 'quota' }.to_json)
+            client.reload_feature_flags
+            expect(client.feature_flags_loaded?).to be(false)
+
+            advance(3600)
+            read_flag(client)
+            expect(WebMock).to have_requested(:get, definitions_endpoint).times(4)
+            client.shutdown
+          end
+
+          it 'stops retrying on reads once a read-triggered retry succeeds' do
+            client = build_client
+
+            stub_request(:get, definitions_endpoint).to_return(status: 200, body: { flags: [] }.to_json)
+            advance(5)
+            read_flag(client)
+            expect(client.feature_flags_loaded?).to be(true)
+            expect(WebMock).to have_requested(:get, definitions_endpoint).twice
+
+            advance(3600)
+            read_flag(client)
+            expect(WebMock).to have_requested(:get, definitions_endpoint).twice
+            client.shutdown
+          end
         end
 
         it 'skips the background initial load when shutdown runs before it starts' do

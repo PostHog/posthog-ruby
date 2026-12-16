@@ -105,8 +105,9 @@ module PostHog
     # @option opts [Proc] :on_error Callback invoked as `on_error.call(status, error)` for API or serialization errors.
     # @option opts [Numeric, nil] :feature_flags_polling_interval How often to poll for feature flag definition
     #   changes, in seconds. Defaults to 30 when omitted. Values below 5 (including negatives) are raised to 5
-    #   with a warning. +0+ or an explicit +nil+ disables automatic polling: definitions still load once at
-    #   startup and on {#reload_feature_flags}.
+    #   with a warning. +0+ or an explicit +nil+ disables automatic polling and logs a warning: definitions still
+    #   load once at startup and on {#reload_feature_flags}. If the startup load fails, flag reads retry it no
+    #   sooner than 5 seconds after the last failed attempt, doubling up to 60 seconds, until a load succeeds.
     # @option opts [Integer] :feature_flag_request_timeout_seconds How long to wait for feature flag evaluation,
     #   in seconds. Defaults to 3.
     # @option opts [Integer] :max_retries How many times to retry batch uploads after the first send attempt.

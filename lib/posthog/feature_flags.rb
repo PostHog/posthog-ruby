@@ -36,6 +36,10 @@ module PostHog
     # Path-dependent results are not cached, so a cycle or an over-deep chain could repeat work. Past this many
     # dependency evaluations in one flag evaluation, the remaining dependencies are inconclusive.
     MAX_FLAG_DEPENDENCY_EVALUATIONS = 10_000
+    # With polling disabled, a failed first load is retried on flag reads no sooner than this backoff after the
+    # last failed attempt. It starts at the initial value and doubles after each failure, up to the maximum.
+    INITIAL_LOAD_RETRY_BACKOFF_SECONDS = 5
+    MAX_INITIAL_LOAD_RETRY_BACKOFF_SECONDS = 60
     # Cached for a dependency that requires the server, so a later lookup requires it too without re-evaluating.
     DEPENDENCY_REQUIRES_SERVER = Object.new.freeze
 
@@ -51,7 +55,8 @@ module PostHog
                        REGEX_OPERATORS + NUMERIC_OPERATORS + DATE_OPERATORS + SEMVER_COMPARISON_OPERATORS).freeze
 
     # @param polling_interval [Numeric, nil] Seconds between local feature flag definition polls. +0+ or +nil+
-    #   disables automatic polling (definitions still load once at startup and on manual reload). Values below
+    #   disables automatic polling (definitions still load once at startup and on manual reload, and flag reads
+    #   retry a failed first load with a backoff). Values below
     #   {Defaults::FeatureFlags::MIN_POLLING_INTERVAL_SECONDS}, including negatives, are raised to that minimum.
     # @param secret_key [String, nil] Credential used to fetch local evaluation definitions. Accepts either a
     #   Personal API Key (`phx_...`) or a Project Secret API Key (`phs_...`).
@@ -92,6 +97,12 @@ module PostHog
       @group_type_mapping = Concurrent::Hash.new
       @cohorts = Concurrent::Hash.new
       @loaded_flags_successfully_once = Concurrent::AtomicBoolean.new
+      # Unlike @loaded_flags_successfully_once, a quota-limited response does not reset this.
+      @definitions_loaded_ever = Concurrent::AtomicBoolean.new
+      @initial_load_retry_mutex = Mutex.new
+      @initial_load_retry_backoff = INITIAL_LOAD_RETRY_BACKOFF_SECONDS
+      @next_initial_load_retry_at = nil
+      @loads_in_flight = 0
       @feature_flags_by_key = nil
       @feature_flag_request_timeout_seconds = feature_flag_request_timeout_seconds
       @feature_flag_request_max_retries =
@@ -133,6 +144,12 @@ module PostHog
         logger.info 'No secret_key or flag_definition_cache_provider provided, disabling local evaluation'
         @loaded_flags_successfully_once.make_true
       else
+        unless @polling_interval
+          logger.warn(
+            '[FEATURE FLAGS] Automatic flag definition polling is disabled; flag definitions refresh only when ' \
+            'reload_feature_flags is called'
+          )
+        end
         # load once synchronously before timer, unless @async_load
         load_feature_flags unless @async_load
         if @task
@@ -146,13 +163,9 @@ module PostHog
 
     def load_feature_flags(force_reload = false)
       return if (@loaded_flags_successfully_once.true? || @async_load) && !force_reload
-      # With polling disabled, only the startup attempt and explicit reloads fetch, so a failing
-      # endpoint is not hit again on every flag read.
-      return if @task.nil? && @initial_load_attempted && !force_reload
+      return _load_feature_flags if @task
 
-      @initial_load_attempted = true
-
-      _load_feature_flags
+      _load_feature_flags_without_polling(force_reload)
     end
 
     # Whether flag definitions are currently loaded. False until the first
@@ -2281,6 +2294,30 @@ module PostHog
       minimum
     end
 
+    # With polling disabled, flag reads retry a failed first load only when no load is in flight and the
+    # backoff since the last failed attempt has passed. Manual reloads skip these checks.
+    def _load_feature_flags_without_polling(force_reload)
+      @initial_load_retry_mutex.synchronize do
+        unless force_reload
+          return if @definitions_loaded_ever.true? || @loads_in_flight.positive?
+          return if @next_initial_load_retry_at && monotonic_time < @next_initial_load_retry_at
+        end
+        @loads_in_flight += 1
+      end
+
+      begin
+        _load_feature_flags
+      ensure
+        @initial_load_retry_mutex.synchronize do
+          @loads_in_flight -= 1
+          unless @definitions_loaded_ever.true?
+            @next_initial_load_retry_at = monotonic_time + @initial_load_retry_backoff
+            @initial_load_retry_backoff = [@initial_load_retry_backoff * 2, MAX_INITIAL_LOAD_RETRY_BACKOFF_SECONDS].min
+          end
+        end
+      end
+    end
+
     def _load_feature_flags
       should_fetch = true
 
@@ -2428,6 +2465,7 @@ module PostHog
         @minimal_flag_called_events = minimal_flag_called_events == true
         @flag_definitions_loaded_at.value = (Time.now.to_f * 1000).to_i
         @loaded_flags_successfully_once.make_true if @loaded_flags_successfully_once.false?
+        @definitions_loaded_ever.make_true
         # Rebuilt from the current definitions, so a flag that is deleted or becomes resolvable is
         # forgotten and warns again if it later returns to an unresolvable definition.
         unwarned_flags = unresolvable_flags.reject { |key, entry| @warned_unresolvable_flags[key] == entry }
