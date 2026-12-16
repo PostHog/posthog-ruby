@@ -535,6 +535,8 @@ module PostHog
       return unless @flag_definition_cache_provider
 
       Thread.new { _shutdown_cache_provider }.join(timeout)
+    rescue ThreadError => e
+      logger.error("[FEATURE FLAGS] Cache provider shutdown error: #{e}")
     end
 
     # Class methods
@@ -2280,15 +2282,23 @@ module PostHog
       end
 
       results = Thread::Queue.new
-      Thread.new do
-        results << [@flag_definition_cache_provider.public_send(method_name, *args), nil]
-      rescue Exception => e # rubocop:disable Lint/RescueException -- re-raised in the calling thread
-        results << [nil, e]
-      ensure
-        @cache_provider_call_mutex.synchronize do
-          @cache_provider_call_running = false
-          @cache_provider_call_finished.broadcast
+      begin
+        Thread.new do
+          outcome = [nil, nil]
+          begin
+            outcome = [@flag_definition_cache_provider.public_send(method_name, *args), nil]
+          rescue Exception => e # rubocop:disable Lint/RescueException -- re-raised in the calling thread
+            outcome = [nil, e]
+          ensure
+            outcome = nil if monotonic_time >= deadline
+            # Freed before the result is published, so the caller's next call doesn't find the slot busy.
+            _release_cache_provider_call
+            results << outcome
+          end
         end
+      rescue StandardError
+        _release_cache_provider_call
+        raise
       end
 
       outcome = results.pop(timeout: [deadline - monotonic_time, 0].max)
@@ -2301,6 +2311,13 @@ module PostHog
       raise error if error
 
       value
+    end
+
+    def _release_cache_provider_call
+      @cache_provider_call_mutex.synchronize do
+        @cache_provider_call_running = false
+        @cache_provider_call_finished.broadcast
+      end
     end
 
     def _shutdown_cache_provider

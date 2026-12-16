@@ -692,6 +692,78 @@ module PostHog
         Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
       end
 
+      it 'frees the call slot before the caller sees the result' do
+        provider = MockCacheProvider.new
+        provider.should_fetch_return_value = false
+        provider.stored_data = sample_flags_data
+        client = create_client_with_cache(provider: provider)
+        poller = get_poller(client)
+        # Delays the worker's exit, so a slot freed only after the result is
+        # published is still busy when the caller makes its next call.
+        mutex = poller.instance_variable_get(:@cache_provider_call_mutex)
+        allow(mutex).to receive(:synchronize).and_wrap_original do |original, &block|
+          sleep 0.05 unless Thread.current == Thread.main
+          original.call(&block)
+        end
+        calls = provider.get_call_count
+
+        client.reload_feature_flags
+
+        expect(provider.get_call_count).to eq(calls + 1)
+        expect(Logging.logger).not_to have_received(:error).with(/earlier cache provider call/)
+      end
+
+      it 'discards a result the provider returns after the deadline' do
+        provider = MockCacheProvider.new
+        provider.should_fetch_return_value = false
+        provider.stored_data = sample_flags_data
+        client = create_client_with_cache(provider: provider)
+        poller = get_poller(client)
+        provider.stored_data = { 'flags' => [], 'group_type_mapping' => {}, 'cohorts' => {} }
+        read_returned = false
+        allow(provider).to receive(:flag_definitions).and_wrap_original do |original|
+          original.call.tap { read_returned = true }
+        end
+        # Only the worker's clock jumps, and only once the read has returned, so the
+        # read finishes past its deadline while the caller is still waiting.
+        allow(poller).to receive(:monotonic_time).and_wrap_original do |original|
+          now = original.call
+          read_returned && Thread.current != Thread.main ? now + 60 : now
+        end
+
+        client.reload_feature_flags
+
+        expect(read_returned).to be(true)
+        expect(poller.instance_variable_get(:@feature_flags).length).to eq(2)
+        expect(Logging.logger).to have_received(:error).with(/Cache provider get error: .*did not return/)
+      end
+
+      it 'frees the call slot when the worker thread cannot be created' do
+        provider = MockCacheProvider.new
+        provider.should_fetch_return_value = false
+        provider.stored_data = sample_flags_data
+        client = create_client_with_cache(provider: provider)
+        poller = get_poller(client)
+
+        allow(Thread).to receive(:new).and_raise(ThreadError, "can't create Thread")
+        client.reload_feature_flags
+        allow(Thread).to receive(:new).and_call_original
+
+        expect(poller.instance_variable_get(:@cache_provider_call_running)).to be(false)
+        calls = provider.get_call_count
+        client.reload_feature_flags
+        expect(provider.get_call_count).to eq(calls + 1)
+      end
+
+      it 'still flushes queued events when the shutdown thread cannot be created' do
+        client = create_client_with_cache(provider: MockCacheProvider.new)
+        allow(Thread).to receive(:new).and_raise(ThreadError, "can't create Thread")
+        expect(client).to receive(:flush).and_call_original
+
+        expect { client.shutdown }.not_to raise_error
+        expect(Logging.logger).to have_received(:error).with(/Cache provider shutdown error: can't create Thread/)
+      end
+
       context 'when should_fetch_flag_definitions? hangs' do
         let(:hanging) { hanging_provider_class.new(:should_fetch_flag_definitions?) }
 
