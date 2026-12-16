@@ -118,6 +118,7 @@ module PostHog
       @flag_definition_cache_provider = flag_definition_cache_provider
       FlagDefinitionCacheProvider.validate!(@flag_definition_cache_provider) if @flag_definition_cache_provider
 
+      @shut_down = Concurrent::AtomicBoolean.new(false)
       # nil when automatic polling is disabled.
       @task =
         if @polling_interval
@@ -138,7 +139,7 @@ module PostHog
           @task.execute
         elsif @async_load
           # Polling is disabled, so there is no timer tick to perform the async initial load.
-          Concurrent::Promises.future { _load_feature_flags }
+          @initial_async_load = Concurrent::Promises.future { _load_feature_flags unless @shut_down.true? }
         end
       end
     end
@@ -529,7 +530,10 @@ module PostHog
     end
 
     def shutdown_poller
+      @shut_down.make_true
       @task&.shutdown
+      # A one-shot load that already started finishes before the cache provider shuts down.
+      @initial_async_load&.wait
       return unless @flag_definition_cache_provider
 
       begin

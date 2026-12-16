@@ -5919,6 +5919,21 @@ module PostHog
           client.shutdown
         end
 
+        it 'skips the background initial load when shutdown runs before it starts' do
+          queued = []
+          allow(Concurrent::Promises).to receive(:future) do |&block|
+            queued << block
+            Concurrent::Promises.fulfilled_future(nil)
+          end
+
+          client = build_client(feature_flags_async_load: true)
+          client.shutdown
+          expect(queued.size).to eq(1)
+          queued.each(&:call)
+
+          expect(WebMock).not_to have_requested(:get, definitions_endpoint)
+        end
+
         it 'loads definitions once in the background with async_load' do
           expect(Concurrent::TimerTask).not_to receive(:new)
 
