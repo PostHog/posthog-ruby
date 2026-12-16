@@ -714,6 +714,24 @@ module PostHog
               .to raise_error(error_class) { |raised| expect(raised).to be(error) }
           end
         end
+
+        it 'hands SystemExit raised after the deadline to the main thread' do
+          stub_const('PostHog::FeatureFlagsPoller::CACHE_PROVIDER_CALL_TIMEOUT_SECONDS', 0.05)
+          client = create_client_with_cache(provider: provider)
+          release = Queue.new
+          late_exit = SystemExit.new(1)
+          allow(provider).to receive(:flag_definitions) do
+            release.pop
+            raise late_exit
+          end
+
+          expect { get_poller(client).send(:_call_cache_provider, :flag_definitions) }
+            .to raise_error(FeatureFlagsPoller::CacheProviderCallError, /did not return/)
+          expect do
+            release << true
+            sleep 1
+          end.to raise_error(SystemExit) { |raised| expect(raised).to be(late_exit) }
+        end
       end
     end
 
