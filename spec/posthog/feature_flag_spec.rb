@@ -5930,6 +5930,17 @@ module PostHog
           client.shutdown
         end
 
+        it 'does not retry a failed initial load on flag reads' do
+          stub_request(:get, definitions_endpoint).to_return(status: 500, body: 'error')
+          client = build_client
+
+          3.times { client.get_feature_flag('beta-feature', 'some-user', only_evaluate_locally: true) }
+          expect(WebMock).to have_requested(:get, definitions_endpoint).once
+
+          client.reload_feature_flags
+          expect(WebMock).to have_requested(:get, definitions_endpoint).twice
+        end
+
         it 'skips the background initial load when shutdown runs before it starts' do
           queued = []
           allow(Concurrent::Promises).to receive(:future) do |&block|

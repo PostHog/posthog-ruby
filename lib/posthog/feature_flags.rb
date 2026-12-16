@@ -146,6 +146,11 @@ module PostHog
 
     def load_feature_flags(force_reload = false)
       return if (@loaded_flags_successfully_once.true? || @async_load) && !force_reload
+      # With polling disabled, only the startup attempt and explicit reloads fetch, so a failing
+      # endpoint is not hit again on every flag read.
+      return if @task.nil? && @initial_load_attempted && !force_reload
+
+      @initial_load_attempted = true
 
       _load_feature_flags
     end

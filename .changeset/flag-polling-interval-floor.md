@@ -2,7 +2,7 @@
 "posthog-ruby": minor
 ---
 
-`feature_flags_polling_interval` now has a 5-second minimum: a lower value, including a negative one, is raised to 5 with a warning. `0` or an explicit `nil` disables automatic flag definition polling. The initial load still happens, and `reload_feature_flags` still refreshes the definitions. Omitting the option keeps the 30-second default.
+`feature_flags_polling_interval` now has a 5-second minimum: a lower value, including a negative one, is raised to 5 with a warning. `0` or an explicit `nil` disables automatic flag definition polling. The initial load still happens, and `reload_feature_flags` still refreshes the definitions. If the initial load fails, flag reads do not retry it; call `reload_feature_flags` to retry. Omitting the option keeps the 30-second default.
 
 **Breaking changes:**
 
