@@ -139,7 +139,7 @@ module PostHog
           @task.execute
         elsif @async_load
           # Polling is disabled, so there is no timer tick to perform the async initial load.
-          @initial_async_load = Concurrent::Promises.future { _load_feature_flags unless @shut_down.true? }
+          Concurrent::Promises.future { _load_feature_flags unless @shut_down.true? }
         end
       end
     end
@@ -532,8 +532,6 @@ module PostHog
     def shutdown_poller
       @shut_down.make_true
       @task&.shutdown
-      # A one-shot load that already started finishes before the cache provider shuts down.
-      @initial_async_load&.wait
       return unless @flag_definition_cache_provider
 
       begin
