@@ -1996,9 +1996,21 @@ module PostHog
         client.capture Queued::CAPTURE
 
         expect(client.shutdown(timeout: 0.2)).to eq(false)
-        expect(client.instance_variable_get(:@worker_thread)).not_to be_alive
+        eventually { expect(client.instance_variable_get(:@worker_thread)).not_to be_alive }
         expect(client.shutdown).to eq(false)
         expect(client.queued_messages).to eq(1)
+      end
+
+      it 'does not wait past the timeout for a worker that is still sending' do
+        client.instance_variable_set(:@worker, stuck_worker)
+        allow(stuck_worker).to receive(:shutdown)
+        client.capture Queued::CAPTURE
+
+        started_at = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        expect(client.shutdown(timeout: 0.2)).to eq(false)
+        expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started_at).to be < 0.7
+      ensure
+        stuck_worker.instance_variable_get(:@stop) << true
       end
 
       it 'clears feature flag call dedupe cache' do

@@ -481,7 +481,7 @@ RSpec.describe 'Rails runner terminating exception capture' do
 
     expect(status.exitstatus).to eq(1), stderr
     expect(stderr).to include('original runner failure (RuntimeError)')
-    expect(elapsed).to be < 8
+    expect(elapsed).to be_between(5, 6.5)
   end
 
   it 'does not wait twice for a client built in the runner script' do
@@ -494,7 +494,22 @@ RSpec.describe 'Rails runner terminating exception capture' do
     _stdout, stderr, status, elapsed = run_timed(code, initialize_client: false, limit: 20)
 
     expect(status.exitstatus).to eq(0), stderr
-    expect(elapsed).to be < 8
+    expect(elapsed).to be_between(5, 6.5)
+  end
+
+  it 'waits once for the Rails client and another client together when the endpoint never answers' do
+    @silent = true
+    code = <<~RUBY
+      client = PostHog::Client.new(api_key: 'phc_test', host: 'http://127.0.0.1:#{@receiver.addr[1]}',
+                                   compress_request: false, flush_interval_seconds: 3600)
+      client.capture(event: 'other client', distinct_id: 'runner-test')
+      PostHog.capture(event: 'rails client', distinct_id: 'runner-test')
+    RUBY
+    _stdout, stderr, status, elapsed = run_timed(code, limit: 20)
+
+    expect(status.exitstatus).to eq(0), stderr
+    expect(received_events.map { |event| event['event'] }).to contain_exactly('other client', 'rails client')
+    expect(elapsed).to be_between(5, 6.5)
   end
 
   it 'keeps the exit status when shutdown raises' do

@@ -13,6 +13,7 @@ module PostHog
       @clients = ObjectSpace::WeakMap.new
       @mutex = Mutex.new
       @armed = false
+      @waited_seconds = 0
 
       class << self
         include PostHog::Logging
@@ -36,19 +37,30 @@ module PostHog
           end
         end
 
+        # Waits for every registered client to send its queue, then yields the deadline to the caller's own exit work.
+        # Every wait at exit shares one TIMEOUT_SECONDS budget, so exit blocks that run one after another can't add up.
+        # Time between them doesn't count, since the app may still be running there (see #arm).
+        #
+        # @yieldparam deadline [Float] Monotonic time when the budget runs out.
+        def flush_all
+          started_at = monotonic_time
+          deadline = started_at + @mutex.synchronize { [TIMEOUT_SECONDS - @waited_seconds, 0].max }
+          drain(deadline)
+          yield deadline if block_given?
+        ensure
+          waited = monotonic_time - started_at
+          @mutex.synchronize { @waited_seconds += waited }
+        end
+
         private
 
         def run
-          clients = @mutex.synchronize do
-            @armed = false
-            @clients.keys
-          end
-          drain(clients.select(&:_start_exit_flush?), monotonic_time + TIMEOUT_SECONDS)
-        rescue StandardError => e
-          logger.error("Failed to send queued events before exit: #{e.message}")
+          @mutex.synchronize { @armed = false }
+          flush_all
         end
 
-        def drain(pending, deadline)
+        def drain(deadline)
+          pending = @mutex.synchronize { @clients.keys }.select(&:_start_exit_flush?)
           until pending.empty?
             pending.reject! { |client| drained?(client) }
             remaining = deadline - monotonic_time
@@ -57,6 +69,8 @@ module PostHog
             sleep([remaining, POLL_INTERVAL_SECONDS].min)
           end
           logger.warn('Exit flush timed out before all queued events were sent') unless pending.empty?
+        rescue StandardError => e
+          logger.error("Failed to send queued events before exit: #{e.message}")
         end
 
         def drained?(client)

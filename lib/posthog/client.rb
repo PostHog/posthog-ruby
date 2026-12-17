@@ -1041,8 +1041,8 @@ module PostHog
     # When sync_mode is not set, this method calls the flush method; see flush
     # method documentation for timeout semantics. Unlike flush, this method
     # stops the worker. So any events still queued after the timeout will not be
-    # sent. After the timeout, this method may wait up to one additional second
-    # for worker and transport cleanup, which may continue after it returns.
+    # sent. It waits for worker and transport cleanup until the timeout, or up
+    # to one second without a timeout. Cleanup may continue after it returns.
     #
     # When sync_mode is set and the timeout elapses while a request is in
     # flight, the connection is closed once that request completes.
@@ -1087,7 +1087,7 @@ module PostHog
           else
             drained = flush(timeout: timeout)
             @worker&.shutdown
-            @worker_thread&.join(1)
+            @worker_thread&.join(deadline ? (deadline - monotonic_time).clamp(0, 1) : 1)
             drained
           end
         @distinct_id_has_sent_flag_calls_mutex.synchronize do

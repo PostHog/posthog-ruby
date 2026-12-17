@@ -18,10 +18,11 @@ module PostHog
       #
       # @api private
       module Setup
-        # Bounds the at_exit flush. Without a timeout, the batch processor
-        # joins its worker thread unbounded and the exporter retries each
-        # batch with backoff — during an outage that can eat the whole
-        # SIGTERM grace period and starve the events client of its flush.
+        # Bounds a shutdown called without a timeout (the Rails exit hook passes
+        # what is left of the shared exit wait instead). Without a timeout, the
+        # batch processor joins its worker thread unbounded and the exporter
+        # retries each batch with backoff — during an outage that can eat the
+        # whole SIGTERM grace period.
         SHUTDOWN_TIMEOUT_SECONDS = 2
 
         class << self
