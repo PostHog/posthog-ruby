@@ -304,7 +304,7 @@ module PostHog
       failures = @failed_uploads.value
       loop do
         return false if @failed_uploads.value != failures
-        return true if @queue.empty? && !@worker.is_requesting?
+        return @failed_uploads.value == failures if @queue.empty? && !@worker.is_requesting?
 
         ensure_worker_running
         @worker.request_flush
@@ -1057,7 +1057,7 @@ module PostHog
     # @param timeout [Numeric, nil] Maximum seconds to wait for pending events
     #   to be sent, or +nil+ to wait indefinitely.
     # @return [Boolean] +true+ if all pending events were sent, +false+ if the
-    #   timeout elapsed first.
+    #   timeout elapsed first or an upload failed during this flush.
     def shutdown(timeout: nil)
       deadline = timeout && (monotonic_time + timeout)
       shutdown_result = @shutdown_mutex.synchronize do
