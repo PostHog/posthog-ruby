@@ -155,7 +155,12 @@ module PostHog
 
     def send_batch
       res = @transport.send @api_key, @batch
-      handle_error(res.status, res.error) unless res.status.between?(200, 299)
+      return if res.status.between?(200, 299)
+
+      # Events captured by on_error belong to a later flush cycle. Without
+      # clearing this request, a failing callback can keep forcing new batches.
+      clear_flush_request
+      handle_error(res.status, res.error)
     end
 
     def consume_message_from_queue!
