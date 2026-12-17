@@ -8,19 +8,6 @@ RSpec.describe PostHog::MCP::Identity do
   let(:identify) { ->(_request, _extra) { { distinct_id: 'user-1', properties: { role: 'developer' } } } }
   let(:request) { { method: 'tools/call', params: { name: 'add_todo', arguments: {} } } }
 
-  it 'merges a later identity of the same person into the cached one, and replaces another person' do
-    expect(described_class.resolve(data, 'ses_1', request, nil).to_h)
-      .to eq(distinct_id: 'user-1', properties: { role: 'developer' }, groups: nil)
-
-    data.options.instance_variable_set(:@identify, ->(_r, _e) { { distinct_id: 'user-1', groups: { org: 'o' } } })
-    expect(described_class.resolve(data, 'ses_1', request, nil).to_h)
-      .to eq(distinct_id: 'user-1', properties: { role: 'developer' }, groups: { org: 'o' })
-
-    data.options.instance_variable_set(:@identify, ->(_r, _e) { { distinct_id: 'user-2' } })
-    expect(described_class.resolve(data, 'ses_1', request, nil).to_h)
-      .to eq(distinct_id: 'user-2', properties: nil, groups: nil)
-  end
-
   {
     'a static identity' => [{ distinct_id: 'static' }, 'static'],
     'a 1-arity callable' => [->(req) { { distinct_id: req[:params][:name] } }, 'add_todo'],
@@ -41,16 +28,6 @@ RSpec.describe PostHog::MCP::Identity do
     expect(described_class.resolve(data, 'ses_1', request, nil).distinct_id).to eq('user-2')
     expect(data.identified_sessions.get('ses_1').distinct_id).to eq('user-2')
     expect(actor.distinct_id).to eq('user-1')
-  end
-
-  it 'is anonymous and forgets the session when the callback yields nothing' do
-    [->(_r, _e) { raise 'nope' }, ->(_r, _e) {}].each do |identify_option|
-      data.options.instance_variable_set(:@identify, identify)
-      described_class.resolve(data, 'ses_1', request, nil)
-      data.options.instance_variable_set(:@identify, identify_option)
-      expect(described_class.resolve(data, 'ses_1', request, nil)).to be_nil
-      expect(data.identified_sessions.has?('ses_1')).to be(false)
-    end
   end
 
   it 'keeps the identity cache consistent under concurrent identification' do

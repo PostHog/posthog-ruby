@@ -23,7 +23,12 @@ RSpec.describe 'PostHog::MCP identity after an account switch' do
   # echoing that handle. Returns the second call's event.
   def switch_and_call(tool, next_user)
     user = account_a
-    PostHog::MCP.instrument(server, client, report_missing: true, identify: ->(_request) { user })
+    identify = lambda do |_request|
+      raise 'lookup failed' if user == :raise
+
+      user
+    end
+    PostHog::MCP.instrument(server, client, report_missing: true, identify: identify)
     first = server.handle(rpc(2, 'tools/call', { name: 'search_docs', arguments: { query: 'csv' } }))
     handle = JSON.parse(first[:result][:content].last[:text])['conversation_id']
     drain_events(client)
@@ -42,19 +47,23 @@ RSpec.describe 'PostHog::MCP identity after an account switch' do
       expect(event[:properties]['$set']).to eq('plan' => 'free')
     end
 
-    it "keeps #{tool} anonymous when identify returns nil under the first account's handle" do
-      event = switch_and_call(tool, nil)
+    { 'returns nil' => nil, 'raises' => :raise }.each do |outcome, next_user|
+      it "keeps #{tool} anonymous when identify #{outcome} under the first account's handle" do
+        event = switch_and_call(tool, next_user)
 
-      expect(event[:distinct_id]).to eq(event[:properties]['$session_id'])
-      expect(event[:properties]).not_to have_key('$set')
-      expect(event[:properties]['$process_person_profile']).to be(false)
+        expect(event[:distinct_id]).to eq(event[:properties]['$session_id'])
+        expect(event[:properties]).not_to have_key('$set')
+        expect(event[:properties]['$process_person_profile']).to be(false)
+      end
     end
   end
 
   it 'still merges properties from earlier calls of the same account' do
+    account_a[:groups] = { organization: 'org-a' }
     event = switch_and_call('search_docs', { distinct_id: 'account-a', properties: { plan: 'team' } })
 
     expect(event[:distinct_id]).to eq('account-a')
     expect(event[:properties]['$set']).to eq('email' => 'a@example.com', 'plan' => 'team')
+    expect(event[:properties]['$groups']).to eq('organization' => 'org-a')
   end
 end
