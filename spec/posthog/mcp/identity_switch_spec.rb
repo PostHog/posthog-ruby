@@ -58,6 +58,27 @@ RSpec.describe 'PostHog::MCP identity after an account switch' do
     end
   end
 
+  { 'returns nil' => nil, 'raises' => :raise }.each do |outcome, next_user|
+    it "keeps a later out-of-call event anonymous when identify #{outcome} on the connection's session" do
+      user = account_a
+      identify = lambda do |_request|
+        raise 'lookup failed' if user == :raise
+
+        user
+      end
+      analytics = PostHog::MCP.instrument(server, client, enable_conversation_id: false, identify: identify)
+      server.handle(rpc(2, 'tools/call', { name: 'search_docs', arguments: { query: 'csv' } }))
+      user = next_user
+      server.handle(rpc(3, 'tools/call', { name: 'search_docs', arguments: { query: 'pdf' } }))
+      drain_events(client)
+
+      analytics.capture('after_switch')
+      event = events_named(drain_events(client), 'after_switch').first
+      expect(event[:distinct_id]).to eq(event[:properties]['$session_id'])
+      expect(event[:properties]).not_to have_key('$set')
+    end
+  end
+
   it 'still merges properties from earlier calls of the same account' do
     account_a[:groups] = { organization: 'org-a' }
     event = switch_and_call('search_docs', { distinct_id: 'account-a', properties: { plan: 'team' } })
