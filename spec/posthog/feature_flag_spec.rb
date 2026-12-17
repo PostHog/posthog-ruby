@@ -5873,6 +5873,65 @@ module PostHog
       expect(timer_task_interval(client)).to eq(5)
     end
 
+    it 'coerces a numeric string interval like the 30-second default' do
+      client = Client.new(
+        api_key: API_KEY, secret_key: API_KEY, test_mode: true,
+        feature_flags_polling_interval: '30'
+      )
+
+      expect(timer_task_interval(client)).to eq(30.0)
+    end
+
+    it 'applies the minimum to a numeric string interval' do
+      expect(PostHog::Logging.logger).to receive(:warn).with(/below the minimum; raised to 5 seconds/).once
+
+      client = Client.new(
+        api_key: API_KEY, secret_key: API_KEY, test_mode: true,
+        feature_flags_polling_interval: '1'
+      )
+
+      expect(timer_task_interval(client)).to eq(5)
+    end
+
+    it 'uses the 30-second default for false without a warning' do
+      expect(PostHog::Logging.logger).not_to receive(:warn)
+
+      client = Client.new(
+        api_key: API_KEY, secret_key: API_KEY, test_mode: true,
+        feature_flags_polling_interval: false
+      )
+
+      expect(timer_task_interval(client)).to eq(30)
+    end
+
+    it 'uses the 30-second default with a warning for a non-numeric string' do
+      expect(PostHog::Logging.logger).to receive(:warn)
+        .with(/"soon" is not a number; using the default 30 seconds/).once
+
+      client = Client.new(
+        api_key: API_KEY, secret_key: API_KEY, test_mode: true,
+        feature_flags_polling_interval: 'soon'
+      )
+
+      expect(timer_task_interval(client)).to eq(30)
+    end
+
+    it 'does not raise for a string or false interval without local evaluation' do
+      ['30', 'soon', false].each do |value|
+        client = track(Client.new(api_key: API_KEY, test_mode: true, feature_flags_polling_interval: value))
+
+        expect(client).to be_a(Client)
+      end
+    end
+
+    it 'does not warn about the interval when local evaluation is disabled' do
+      expect(PostHog::Logging.logger).not_to receive(:warn)
+
+      [1, 'soon'].each do |value|
+        track(Client.new(api_key: API_KEY, test_mode: true, feature_flags_polling_interval: value))
+      end
+    end
+
     it 'keeps the minimum interval without a warning' do
       expect(PostHog::Logging.logger).not_to receive(:warn)
 
@@ -5918,6 +5977,25 @@ module PostHog
           client.shutdown
         end
 
+        it 'evaluates locally and keeps definitions after a failed manual reload without starting a timer' do
+          beta_flag = {
+            id: 1, key: 'beta-ui', active: true,
+            filters: { groups: [{ properties: [], rollout_percentage: 100 }] }
+          }
+          stub_request(:get, definitions_endpoint).to_return(status: 200, body: { flags: [beta_flag] }.to_json)
+
+          client = build_client
+          expect(client.get_feature_flag('beta-ui', 'user-1', only_evaluate_locally: true)).to be(true)
+
+          stub_request(:get, definitions_endpoint).to_return(status: 503, body: 'error')
+          expect(Concurrent::TimerTask).not_to receive(:new)
+          client.reload_feature_flags
+
+          expect(client.get_feature_flag('beta-ui', 'user-1', only_evaluate_locally: true)).to be(true)
+          expect(client.instance_variable_get(:@feature_flags_poller).instance_variable_get(:@task)).to be_nil
+          client.shutdown
+        end
+
         it 'does not schedule a polling task after a quota-limited load' do
           stub_request(:get, definitions_endpoint).to_return(status: 402, body: { error: 'quota' }.to_json)
           expect(Concurrent::TimerTask).not_to receive(:new)
@@ -5954,6 +6032,16 @@ module PostHog
             now[0] += seconds
           end
 
+          # The monotonic clock is stubbed here, so `eventually` cannot time out; poll a bounded number of times.
+          def wait_until
+            200.times do
+              return if yield
+
+              sleep 0.01
+            end
+            raise 'condition not met within 2 seconds'
+          end
+
           it 'retries on flag reads with a 5s backoff that doubles up to 60s' do
             client = build_client
 
@@ -5987,6 +6075,61 @@ module PostHog
             advance(3600)
             read_flag(client)
             expect(WebMock).to have_requested(:get, definitions_endpoint).times(4)
+            client.shutdown
+          end
+
+          it 'does not start a second retry while one is already in flight' do
+            client = build_client
+            started = Queue.new
+            release = Queue.new
+            stub_request(:get, definitions_endpoint).to_return do
+              started << true
+              release.pop
+              { status: 500, body: 'error' }
+            end
+
+            advance(5)
+            in_flight_read = Thread.new { read_flag(client) }
+            started.pop
+            read_flag(client)
+            release << true
+            in_flight_read.join
+
+            expect(WebMock).to have_requested(:get, definitions_endpoint).twice
+            client.shutdown
+          end
+
+          it 'retries a failed background initial load on reads with async_load, without blocking the read' do
+            attempts = Concurrent::AtomicFixnum.new(0)
+            release = Queue.new
+            stub_request(:get, definitions_endpoint).to_return do
+              if attempts.increment == 1
+                { status: 503, body: 'unavailable' }
+              else
+                release.pop
+                { status: 200, body: { flags: [] }.to_json }
+              end
+            end
+
+            client = build_client(feature_flags_async_load: true)
+            wait_until { attempts.value == 1 }
+            poller = client.instance_variable_get(:@feature_flags_poller)
+            wait_until { poller.instance_variable_get(:@loads_in_flight).zero? }
+            expect(client.feature_flags_loaded?).to be(false)
+
+            advance(4.9)
+            read_flag(client)
+            expect(attempts.value).to eq(1)
+
+            advance(0.1)
+            expect(Timeout.timeout(2) { read_flag(client) }).to be_nil
+            wait_until { attempts.value == 2 }
+            release << true
+            wait_until { client.feature_flags_loaded? }
+
+            advance(3600)
+            read_flag(client)
+            expect(attempts.value).to eq(2)
             client.shutdown
           end
 

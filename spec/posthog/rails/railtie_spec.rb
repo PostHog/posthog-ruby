@@ -311,6 +311,39 @@ RSpec.describe PostHog::Rails::Railtie do
         PostHog.client&.shutdown
       end
 
+      it 'passes the feature flag polling interval from the init block to the client' do
+        stub_request(:get, %r{https://us\.i\.posthog\.com/flags/definitions})
+          .to_return(status: 200, body: { flags: [] }.to_json)
+        polling_task = lambda do
+          PostHog.client.instance_variable_get(:@feature_flags_poller).instance_variable_get(:@task)
+        end
+        init = lambda do |**settings|
+          PostHog.client&.shutdown
+          PostHog.init do |config|
+            config.api_key = 'phc_test'
+            config.secret_key = 'phs_test'
+            config.test_mode = true
+            settings.each { |name, value| config.public_send("#{name}=", value) }
+          end
+        end
+
+        init.call
+        expect(polling_task.call.execution_interval).to eq(30)
+
+        [nil, 0.seconds].each do |disabled|
+          init.call(feature_flags_polling_interval: disabled)
+          expect(polling_task.call).to be_nil
+        end
+
+        init.call(feature_flags_polling_interval: 30.seconds)
+        expect(polling_task.call.execution_interval).to eq(30)
+
+        init.call(feature_flags_polling_interval: 1.second)
+        expect(polling_task.call.execution_interval).to eq(5)
+      ensure
+        PostHog.client&.shutdown
+      end
+
       it 'passes the error tracking release from the init block to the client' do
         PostHog.init do |config|
           config.api_key = 'phc_test'
