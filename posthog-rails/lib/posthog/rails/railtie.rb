@@ -89,6 +89,9 @@ module PostHog
         install_posthog_logs if PostHog::Rails.config&.logs_enabled
       end
 
+      SHUTDOWN_TIMEOUT_SECONDS = 5
+      private_constant :SHUTDOWN_TIMEOUT_SECONDS
+
       runner_started = false
       runner { runner_started = true }
 
@@ -97,12 +100,21 @@ module PostHog
         next if @posthog_at_exit_registered
 
         @posthog_at_exit_registered = true
+        # Ruby runs at_exit blocks last-registered-first. Registering this one first keeps the two waits from adding up.
+        Internal::ExitFlush.arm
         at_exit do
           capture_runner_exception($ERROR_INFO) if runner_started
           PostHog::Rails::Logs::Setup.shutdown
-          PostHog.client&.shutdown if PostHog.initialized?
+          shutdown_client
         end
       end
+
+      def self.shutdown_client
+        PostHog.client&.shutdown(timeout: SHUTDOWN_TIMEOUT_SECONDS) if PostHog.initialized?
+      rescue StandardError => e
+        PostHog::Logging.logger.warn("Failed to shut down the PostHog client: #{e.message}")
+      end
+      private_class_method :shutdown_client
 
       # Use the same exit hook so the terminating event is queued before shutdown
       # drains the client, including on Rails versions without runner error reports.

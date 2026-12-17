@@ -8,6 +8,8 @@ require 'tmpdir'
 RSpec.describe 'Rails runner terminating exception capture' do
   around do |example|
     @requests = Queue.new
+    @silent = false
+    @held = []
     @receiver = TCPServer.new('127.0.0.1', 0)
     @receiver_thread = Thread.new do
       loop do
@@ -16,6 +18,10 @@ RSpec.describe 'Rails runner terminating exception capture' do
         headers << socket.read(1) until headers.end_with?("\r\n\r\n")
         length = headers[/Content-Length: (\d+)/i, 1].to_i
         @requests << JSON.parse(socket.read(length))
+        if @silent
+          @held << socket
+          next
+        end
         socket.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
         socket.close
       end
@@ -25,6 +31,7 @@ RSpec.describe 'Rails runner terminating exception capture' do
     @receiver_thread&.kill
     @receiver_thread&.join
     @receiver&.close
+    @held&.each(&:close)
   end
 
   def run_application(code, setup: '', initialize_client: true, runner: true, runner_options: [], inline: false,
@@ -83,6 +90,14 @@ RSpec.describe 'Rails runner terminating exception capture' do
       end
       [out.value, err.value, thread.value]
     end
+  end
+
+  # Measures from the end of Rails boot, so a slow boot can't fail the exit limit.
+  def run_timed(code, **options)
+    marker = '$stdout.print("booted_at=", Process.clock_gettime(Process::CLOCK_MONOTONIC), "\n"); $stdout.flush'
+    stdout, stderr, status = run_application("#{marker}\n#{code}", **options)
+    booted_at = Float(stdout[/booted_at=(\S+)/, 1])
+    [stdout, stderr, status, Process.clock_gettime(Process::CLOCK_MONOTONIC) - booted_at]
   end
 
   def received_events
@@ -458,6 +473,43 @@ RSpec.describe 'Rails runner terminating exception capture' do
     expect(stderr).to include('original runner failure (RuntimeError)')
     expect(stderr).not_to include('reporting failed (RuntimeError)')
     expect(received_events.map { |event| event['event'] }).to eq(['pending event'])
+  end
+
+  it 'ends within the limit when the endpoint never answers' do
+    @silent = true
+    _stdout, stderr, status, elapsed = run_timed("raise 'original runner failure'", limit: 20)
+
+    expect(status.exitstatus).to eq(1), stderr
+    expect(stderr).to include('original runner failure (RuntimeError)')
+    expect(elapsed).to be < 8
+  end
+
+  it 'does not wait twice for a client built in the runner script' do
+    @silent = true
+    code = <<~RUBY
+      PostHog.init(api_key: 'phc_test', host: 'http://127.0.0.1:#{@receiver.addr[1]}',
+                   compress_request: false, flush_interval_seconds: 3600)
+      PostHog.capture(event: 'built in script', distinct_id: 'runner-test')
+    RUBY
+    _stdout, stderr, status, elapsed = run_timed(code, initialize_client: false, limit: 20)
+
+    expect(status.exitstatus).to eq(0), stderr
+    expect(elapsed).to be < 8
+  end
+
+  it 'keeps the exit status when shutdown raises' do
+    setup = <<~RUBY
+      PostHog::Logging.logger = Logger.new($stdout)
+      client = PostHog.client
+      def client.shutdown(*)
+        raise 'shutdown failed'
+      end
+    RUBY
+    stdout, stderr, status = run_application('exit 23', setup: setup, limit: 20)
+
+    expect(status.exitstatus).to eq(23), stderr
+    expect(stdout).to include('Failed to shut down the PostHog client: shutdown failed')
+    expect(stderr).not_to include('shutdown failed')
   end
 
   it 'delivers an event of a client that Rails does not own' do
