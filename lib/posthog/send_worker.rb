@@ -33,6 +33,7 @@ module PostHog
       @queue = queue
       @api_key = api_key
       @on_error = options[:on_error] || proc { |status, error| }
+      @upload_progress = options[:_upload_progress]
       batch_size = options[:batch_size] || Defaults::MessageBatch::MAX_SIZE
       flush_interval_seconds = options[:flush_interval_seconds] || Defaults::MessageBatch::FLUSH_INTERVAL_SECONDS
       @flush_interval_seconds = flush_interval_seconds.to_f
@@ -155,7 +156,11 @@ module PostHog
 
     def send_batch
       res = @transport.send @api_key, @batch
-      return if res.status.between?(200, 299)
+      success = res.status.between?(200, 299)
+      @upload_progress&.update do |consecutive_failures, failures|
+        [success ? 0 : consecutive_failures + 1, failures + (success ? 0 : 1)].freeze
+      end
+      return if success
 
       # Events captured by on_error belong to a later flush cycle. Without
       # clearing this request, a failing callback can keep forcing new batches.

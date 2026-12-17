@@ -195,17 +195,13 @@ module PostHog
       @shutdown_result = false
       @sync_mode = opts[:sync_mode] == true && !opts[:test_mode] && !@disabled
       @on_error = opts[:on_error] || proc { |status, error| }
-      @failed_uploads = Concurrent::AtomicFixnum.new(0)
-      on_upload_error = lambda do |status, error|
-        @failed_uploads.increment
-        @on_error.call(status, error)
-      end
+      @upload_progress = Concurrent::AtomicReference.new([0, 0].freeze)
       @worker = if opts[:test_mode] || @disabled
                   NoopWorker.new(@queue)
                 elsif @sync_mode
                   nil
                 else
-                  SendWorker.new(@queue, @api_key, opts.merge(headers: @headers, on_error: on_upload_error))
+                  SendWorker.new(@queue, @api_key, opts.merge(headers: @headers, _upload_progress: @upload_progress))
                 end
       if @sync_mode
         @transport = Transport.new(
@@ -283,7 +279,7 @@ module PostHog
     # When sync_mode is enabled, waits until any in-flight request completes or
     # timeout is hit.
     #
-    # Otherwise, waits until the worker has cleared the queue, an upload fails,
+    # Otherwise, waits until the worker has cleared the queue, uploads repeatedly fail,
     # or timeout is hit.
     # Note: The asynchronous wait polls and can be starved if another thread is
     # actively continuing to enqueue new events.
@@ -301,11 +297,11 @@ module PostHog
         return true
       end
 
-      failures = @failed_uploads.value
+      initial_failures = @upload_progress.value.last
       loop do
-        return false if @failed_uploads.value != failures
-        return @failed_uploads.value == failures if @queue.empty? && !@worker.is_requesting?
-
+        consecutive_failures, failures = @upload_progress.value
+        return false if !shutdown? && consecutive_failures >= 2 && failures - initial_failures >= 2
+        return @upload_progress.value.last == initial_failures if @queue.empty? && !@worker.is_requesting?
         ensure_worker_running
         @worker.request_flush
         remaining = deadline && (deadline - monotonic_time)
