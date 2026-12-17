@@ -474,6 +474,37 @@ module PostHog
         expect(properties['$feature_flag_has_experiment']).to be(false)
       end
 
+      it 'keeps session-attribution properties but drops the full referrer' do
+        stub_flags(gated_response)
+        context_class = PostHog.const_get(:Internal).const_get(:Context)
+        properties = context_class.with_context(
+          properties: {
+            '$referring_domain' => 'google.com',
+            'utm_source' => 'google',
+            'utm_medium' => 'cpc',
+            'utm_campaign' => 'launch',
+            'utm_content' => 'banner',
+            'utm_term' => 'posthog',
+            'gad_source' => '1',
+            'mc_cid' => 'abc123',
+            'gclid' => 'gclid-1',
+            'fbclid' => 'fbclid-1',
+            '$referrer' => 'https://google.com/search?q=posthog',
+            'plan' => 'pro'
+          }
+        ) do
+          flag_called_properties(client, 'plain-flag')
+        end
+
+        expect(properties).to include(
+          '$referring_domain' => 'google.com', 'utm_source' => 'google', 'utm_medium' => 'cpc',
+          'utm_campaign' => 'launch', 'utm_content' => 'banner', 'utm_term' => 'posthog',
+          'gad_source' => '1', 'mc_cid' => 'abc123', 'gclid' => 'gclid-1', 'fbclid' => 'fbclid-1'
+        )
+        expect(properties).not_to have_key('$referrer')
+        expect(properties).not_to have_key('plan')
+      end
+
       it 'sends the full event for a gated flag with an experiment' do
         stub_flags(gated_response)
         properties = flag_called_properties(client, 'experiment-flag')
