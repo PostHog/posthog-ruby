@@ -302,6 +302,7 @@ module PostHog
         consecutive_failures, failures = @upload_progress.value
         return false if !shutdown? && consecutive_failures >= 2 && failures - initial_failures >= 2
         return @upload_progress.value.last == initial_failures if @queue.empty? && !@worker.is_requesting?
+
         ensure_worker_running
         @worker.request_flush
         remaining = deadline && (deadline - monotonic_time)

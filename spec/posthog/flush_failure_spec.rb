@@ -80,7 +80,7 @@ module PostHog
         end
 
         50.times do |index|
-          properties = invalid_events.include?(index) ? { invalid: "\xFF".force_encoding(Encoding::UTF_8) } : {}
+          properties = invalid_events.include?(index) ? { invalid: "\xFF".dup.force_encoding(Encoding::UTF_8) } : {}
           client.capture(distinct_id: 'd', event: "event-#{index}", properties: properties)
         end
         eventually { expect(first_entered).not_to be_empty }
@@ -99,7 +99,7 @@ module PostHog
         expect(batches.flatten.map { |event| event['event'] }).to eq(expected_events)
         delivered = batches.each_with_index.reject { |_batch, index| failed_batches.include?(index) }
                            .flat_map { |batch, _index| batch }
-        expect(delivered.length).to eq(expected_events.length - failed_batches.length * 10)
+        expect(delivered.length).to eq(expected_events.length - (failed_batches.length * 10))
         expect(errors.size).to eq(failed_batches.length + invalid_events.length)
       ensure
         first_release&.push(true)
