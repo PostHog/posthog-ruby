@@ -260,6 +260,33 @@ RSpec.describe 'Exit flush' do
       expect(status).to be_success, stderr
       expect(received_events).to contain_exactly('parent', 'child')
     end
+
+    it 'sends the events a forked child inherited only from the parent' do
+      # Keeps the parent's events queued at fork, so the child inherits them.
+      @response_delay = 0.5
+      status, stderr = run_script(<<~RUBY)
+        client = build_client(batch_size: 1)
+        capture(client, 'A1')
+        capture(client, 'A2')
+        Process.wait(fork { capture(client, 'B') })
+      RUBY
+
+      expect(status).to be_success, stderr
+      expect(received_events).to contain_exactly('A1', 'A2', 'B')
+    end
+
+    it 'sends nothing from a forked child that flushes' do
+      @response_delay = 0.5
+      status, stderr = run_script(<<~RUBY)
+        client = build_client(batch_size: 1)
+        capture(client, 'A1')
+        capture(client, 'A2')
+        Process.wait(fork { client.flush })
+      RUBY
+
+      expect(status).to be_success, stderr
+      expect(received_events).to contain_exactly('A1', 'A2')
+    end
   end
 
   it 'sends queued events on SIGTERM and SIGINT' do

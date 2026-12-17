@@ -169,6 +169,7 @@ module PostHog
 
       @queue = Queue.new
       @queue_mutex = Mutex.new
+      @queue_pid = Process.pid
       @api_key = opts[:api_key]
       @disabled = @api_key.nil? || @api_key.empty?
       @max_queue_size = opts[:max_queue_size] || Defaults::Queue::MAX_SIZE
@@ -297,6 +298,7 @@ module PostHog
         return true
       end
 
+      @queue_mutex.synchronize { drop_events_inherited_from_parent }
       while events_pending?
         ensure_worker_running
         @worker.request_flush
@@ -1341,6 +1343,7 @@ module PostHog
       return send_sync(action) if @sync_mode
 
       queued = @queue_mutex.synchronize do
+        drop_events_inherited_from_parent
         if @queue.length < @max_queue_size
           @queue << action
           true
@@ -1501,6 +1504,14 @@ module PostHog
 
     def events_pending?
       !@queue.empty? || @worker.is_requesting?
+    end
+
+    # A forked child inherits the parent's queue, but the parent still sends those events. Call with @queue_mutex held.
+    def drop_events_inherited_from_parent
+      return if @queue_pid == Process.pid
+
+      @queue.clear
+      @queue_pid = Process.pid
     end
 
     def worker_running?
