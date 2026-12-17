@@ -14,6 +14,9 @@ module PostHog
     include PostHog::Defaults
     include PostHog::Logging
 
+    # @return [Integer] Batches the server accepted.
+    attr_reader :delivered_batches
+
     # public: Creates a new worker
     #
     # The worker continuously takes messages off the queue
@@ -42,6 +45,7 @@ module PostHog
       @condition = ConditionVariable.new
       @flush_requested = false
       @shutdown = false
+      @delivered_batches = 0
       @pid = Process.pid
       @transport_options = {
         api_host: options[:host],
@@ -155,7 +159,9 @@ module PostHog
 
     def send_batch
       res = @transport.send @api_key, @batch
-      handle_error(res.status, res.error) unless res.status.between?(200, 299)
+      return handle_error(res.status, res.error) unless res.status.between?(200, 299)
+
+      @delivered_batches += 1
     end
 
     def consume_message_from_queue!

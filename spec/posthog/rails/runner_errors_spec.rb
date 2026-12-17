@@ -27,7 +27,8 @@ RSpec.describe 'Rails runner terminating exception capture' do
     @receiver&.close
   end
 
-  def run_application(code, setup: '', initialize_client: true, runner: true, runner_options: [], inline: false)
+  def run_application(code, setup: '', initialize_client: true, runner: true, runner_options: [], inline: false,
+                      limit: nil)
     Dir.mktmpdir('posthog-runner') do |root|
       Dir.mkdir(File.join(root, 'config'))
       File.write(File.join(root, 'config/application.rb'), <<~RUBY)
@@ -63,10 +64,24 @@ RSpec.describe 'Rails runner terminating exception capture' do
                     "require #{File.join(root, 'config/environment.rb').inspect}; load #{script.inspect}"
                   end
       runner_argument = inline ? code : script
-      Open3.capture3(
+      command = [
         { 'RAILS_ENV' => 'test' }, RbConfig.ruby, '-Ilib', '-Iposthog-rails/lib', '-e', bootstrap,
         *(runner ? ['--', 'runner', *runner_options, runner_argument] : [])
-      )
+      ]
+      limit ? capture_with_limit(command, limit) : Open3.capture3(*command)
+    end
+  end
+
+  def capture_with_limit(command, limit)
+    Open3.popen3(*command) do |stdin, stdout, stderr, thread|
+      stdin.close
+      out = Thread.new { stdout.read }
+      err = Thread.new { stderr.read }
+      unless thread.join(limit)
+        Process.kill('KILL', thread.pid)
+        thread.join
+      end
+      [out.value, err.value, thread.value]
     end
   end
 
@@ -443,5 +458,17 @@ RSpec.describe 'Rails runner terminating exception capture' do
     expect(stderr).to include('original runner failure (RuntimeError)')
     expect(stderr).not_to include('reporting failed (RuntimeError)')
     expect(received_events.map { |event| event['event'] }).to eq(['pending event'])
+  end
+
+  it 'delivers an event of a client that Rails does not own' do
+    code = <<~RUBY
+      client = PostHog::Client.new(api_key: 'phc_test', host: 'http://127.0.0.1:#{@receiver.addr[1]}',
+                                   compress_request: false, flush_interval_seconds: 3600)
+      client.capture(event: 'unowned client event', distinct_id: 'runner-test')
+    RUBY
+    _stdout, stderr, status = run_application(code, limit: 20)
+
+    expect(status.exitstatus).to eq(0), stderr
+    expect(received_events.map { |event| event['event'] }).to eq(['unowned client event'])
   end
 end

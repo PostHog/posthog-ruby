@@ -17,6 +17,7 @@ require 'posthog/send_feature_flags_options'
 require 'posthog/exception_capture'
 require 'posthog/emails'
 require 'posthog/internal/context'
+require 'posthog/internal/exit_flush'
 
 module PostHog
   class Client
@@ -266,6 +267,7 @@ module PostHog
       @env_release_properties = ({ '$release_id' => release_id }.freeze if release_id)
       @error_tracking_release_properties = error_tracking_release_properties(opts[:error_tracking])
       @deprecation_emitted_for = Concurrent::Set.new
+      Internal::ExitFlush.register(self) if @worker.is_a?(SendWorker)
     end
 
     # Sends transactional email from email templates made in PostHog or from content your code rendered, and reads
@@ -295,7 +297,7 @@ module PostHog
         return true
       end
 
-      while !@queue.empty? || @worker.is_requesting?
+      while events_pending?
         ensure_worker_running
         @worker.request_flush
         remaining = deadline && (deadline - monotonic_time)
@@ -1102,6 +1104,20 @@ module PostHog
       end
     end
 
+    # After the first, an exit flush starts only when a batch was delivered since the last one started, so a failing
+    # endpoint can't hold the process open once per flush.
+    #
+    # @api private
+    def _start_exit_flush?
+      return false if shutdown? || !worker_running? || !events_pending?
+
+      delivered = @worker.delivered_batches
+      return false if delivered == @delivered_at_last_exit_flush
+
+      @delivered_at_last_exit_flush = delivered
+      true
+    end
+
     private
 
     def active_trace_properties
@@ -1336,6 +1352,7 @@ module PostHog
       if queued
         ensure_worker_running
         @worker.notify
+        Internal::ExitFlush.arm unless @worker.is_a?(NoopWorker)
         true
       else
         logger.warn(
@@ -1480,6 +1497,10 @@ module PostHog
       ensure
         @sync_lock.unlock if locked
       end
+    end
+
+    def events_pending?
+      !@queue.empty? || @worker.is_requesting?
     end
 
     def worker_running?
