@@ -37,9 +37,9 @@ module PostHog
           end
         end
 
-        # Waits for every registered client to send its queue, then yields the deadline to the caller's own exit work.
-        # Every wait at exit shares one TIMEOUT_SECONDS budget, so exit blocks that run one after another can't add up.
-        # Time between them doesn't count, since the app may still be running there (see #arm).
+        # Waits for every registered client to send its queue, then yields the deadline to the caller's exit work.
+        # All calls share one TIMEOUT_SECONDS budget. Time between calls doesn't count, since the app may still run
+        # there (see #arm).
         #
         # @yieldparam deadline [Float] Monotonic time when the budget runs out.
         def flush_all

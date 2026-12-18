@@ -18,11 +18,9 @@ module PostHog
       #
       # @api private
       module Setup
-        # Bounds a shutdown called without a timeout (the Rails exit hook passes
-        # what is left of the shared exit wait instead). Without a timeout, the
-        # batch processor joins its worker thread unbounded and the exporter
-        # retries each batch with backoff — during an outage that can eat the
-        # whole SIGTERM grace period.
+        # Bounds a shutdown called without a timeout. Otherwise the batch processor
+        # joins its worker unbounded and the exporter retries with backoff, which
+        # can eat the whole SIGTERM grace period during an outage.
         SHUTDOWN_TIMEOUT_SECONDS = 2
 
         class << self

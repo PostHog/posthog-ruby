@@ -98,7 +98,7 @@ module PostHog
 
         @posthog_at_exit_registered = true
         # Ruby runs at_exit blocks last-registered-first, so arming the core exit flush first makes this block run
-        # before it. Both share one exit wait (see ExitFlush.flush_all), so their waits don't add up.
+        # before it.
         Internal::ExitFlush.arm
         at_exit do
           capture_runner_exception($ERROR_INFO) if runner_started
