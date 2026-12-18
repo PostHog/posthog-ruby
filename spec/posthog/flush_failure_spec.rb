@@ -58,8 +58,8 @@ module PostHog
         requests = Queue.new
         first_entered = Queue.new
         first_release = Queue.new
-        second_entered = Queue.new
-        second_release = Queue.new
+        fourth_entered = Queue.new
+        fourth_release = Queue.new
         flush_requested = Queue.new
         allow(worker).to receive(:request_flush).and_wrap_original do |original|
           flush_requested << true
@@ -71,9 +71,9 @@ module PostHog
           if index.zero?
             first_entered << true
             first_release.pop
-          elsif index == 1
-            second_entered << true
-            second_release.pop
+          elsif index == 3
+            fourth_entered << true
+            fourth_release.pop
           end
           status = failed_batches.include?(index) ? 400 : 200
           PostHog::Response.new(status, 'rejected')
@@ -87,9 +87,9 @@ module PostHog
         flushing = Thread.new { client.public_send(operation, timeout: 3) }
         eventually { expect(flush_requested).not_to be_empty }
         first_release << true
-        eventually { expect(second_entered).not_to be_empty }
+        eventually { expect(fourth_entered).not_to be_empty }
         expect(flushing.join(0.2)).to be_nil, 'flush returned while a later batch was still in flight'
-        second_release << true
+        fourth_release << true
 
         expect(flushing.join(3)).to eq(flushing), 'flush did not finish draining the remaining batches'
         expect(flushing.value).to eq(expected_result)
@@ -103,7 +103,7 @@ module PostHog
         expect(errors.size).to eq(failed_batches.length + invalid_events.length)
       ensure
         first_release&.push(true)
-        second_release&.push(true)
+        fourth_release&.push(true)
         flushing&.kill if flushing&.alive?
         flushing&.join
         client&.shutdown(timeout: 0.5)
