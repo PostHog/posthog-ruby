@@ -45,7 +45,7 @@ module PostHog
         def flush_all
           started_at = monotonic_time
           deadline = started_at + @mutex.synchronize { [TIMEOUT_SECONDS - @waited_seconds, 0].max }
-          drain(deadline)
+          drain(deadline) if deadline > started_at
           yield deadline if block_given?
         ensure
           waited = monotonic_time - started_at

@@ -171,6 +171,7 @@ RSpec.describe 'Exit flush' do
 
     expect(status).to be_success, stderr
     expect(elapsed).to be < 6.5
+    expect(sdk_log(stderr).size).to eq(1)
   end
 
   it 'adds nothing after an explicit shutdown' do
