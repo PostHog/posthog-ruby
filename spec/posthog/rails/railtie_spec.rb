@@ -63,6 +63,46 @@ RSpec.describe PostHog::Rails::Railtie do
     end
   end
 
+  describe 'process-exit shutdown' do
+    let(:clock) { { now: 100.0 } }
+    let(:logs_cap) { PostHog::Rails::Logs::Setup::SHUTDOWN_TIMEOUT_SECONDS }
+    let(:client) { instance_double(PostHog::Client, shutdown: nil) }
+
+    before do
+      allow(PostHog::Utils).to receive(:monotonic_time) { clock[:now] }
+      PostHog.client = client
+      allow(PostHog).to receive(:initialized?).and_return(true)
+    end
+
+    after { PostHog.client = nil }
+
+    def shutdown_for_exit(budget)
+      PostHog::Rails::Railtie.send(:shutdown_for_exit, clock[:now] + budget)
+    end
+
+    it 'caps the logs shutdown and leaves the rest of the budget to the client' do
+      logs_timeout = nil
+      allow(PostHog::Rails::Logs::Setup).to receive(:shutdown) do |timeout:|
+        logs_timeout = timeout
+        clock[:now] += timeout
+      end
+
+      shutdown_for_exit(5)
+
+      expect(logs_timeout).to eq(logs_cap)
+      expect(client).to have_received(:shutdown).with(timeout: 5 - logs_cap)
+    end
+
+    it 'gives logs only what is left when less than the cap remains' do
+      allow(PostHog::Rails::Logs::Setup).to receive(:shutdown) { |timeout:| clock[:now] += timeout }
+
+      shutdown_for_exit(1.5)
+
+      expect(PostHog::Rails::Logs::Setup).to have_received(:shutdown).with(timeout: 1.5)
+      expect(client).to have_received(:shutdown).with(timeout: 0)
+    end
+  end
+
   describe 'posthog.set_configs initializer' do
     before do
       initializer = PostHog::Rails::Railtie.initializers.find { |i| i.name == 'posthog.set_configs' }

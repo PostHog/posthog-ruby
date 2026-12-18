@@ -105,12 +105,16 @@ module PostHog
         Internal::ExitFlush.arm
         at_exit do
           capture_runner_exception($ERROR_INFO) if runner_started
-          Internal::ExitFlush.flush_all do |deadline|
-            PostHog::Rails::Logs::Setup.shutdown(timeout: seconds_until(deadline))
-            shutdown_client(seconds_until(deadline))
-          end
+          Internal::ExitFlush.flush_all { |deadline| shutdown_for_exit(deadline) }
         end
       end
+
+      def self.shutdown_for_exit(deadline)
+        logs_timeout = [seconds_until(deadline), PostHog::Rails::Logs::Setup::SHUTDOWN_TIMEOUT_SECONDS].min
+        PostHog::Rails::Logs::Setup.shutdown(timeout: logs_timeout)
+        shutdown_client(seconds_until(deadline))
+      end
+      private_class_method :shutdown_for_exit
 
       def self.shutdown_client(timeout)
         PostHog.client&.shutdown(timeout: timeout) if PostHog.initialized?

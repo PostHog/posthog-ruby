@@ -161,6 +161,14 @@ RSpec.describe PostHog::Rails::Logs::Setup do
 
       described_class.shutdown
     end
+
+    it 'forwards an explicit timeout to the provider' do
+      provider = double('provider')
+      described_class.instance_variable_set(:@provider, provider)
+      expect(provider).to receive(:shutdown).with(timeout: 1.5)
+
+      described_class.shutdown(timeout: 1.5)
+    end
   end
 
   describe '.build_rate_limiter' do
