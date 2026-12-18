@@ -162,6 +162,17 @@ RSpec.describe 'Exit flush' do
     expect(elapsed).to be_between(5, 6.5)
   end
 
+  it 'ends within the limit while a background thread keeps capturing' do
+    status, stderr, elapsed = run_script(<<~RUBY, limit: 25)
+      client = build_client
+      Thread.new { loop { capture(client, 'tick'); sleep 0.001 } }
+      sleep 0.2
+    RUBY
+
+    expect(status).to be_success, stderr
+    expect(elapsed).to be < 6.5
+  end
+
   it 'adds nothing after an explicit shutdown' do
     status, stderr, elapsed = run_script(<<~RUBY)
       healthy = build_client
