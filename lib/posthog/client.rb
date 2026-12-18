@@ -100,7 +100,8 @@ module PostHog
     # @option opts [Integer] :batch_size Maximum number of events to send in one async batch.
     # @option opts [Numeric] :flush_interval_seconds Maximum seconds to wait for an async batch to fill before sending.
     #   Defaults to 5.
-    # @option opts [Boolean] :test_mode +true+ if messages should remain queued for testing. Defaults to +false+.
+    # @option opts [Boolean] :test_mode +true+ if messages should remain queued for testing. This also turns off
+    #   the automatic flush at process exit. Defaults to +false+.
     # @option opts [Boolean] :sync_mode +true+ to send events synchronously on the calling thread. Useful in
     #   forking environments like Sidekiq and Resque. Defaults to +false+.
     # @option opts [Proc] :on_error Callback invoked as `on_error.call(status, error)` for API or serialization errors.
@@ -284,6 +285,11 @@ module PostHog
     # Otherwise, waits until the worker has cleared the queue or timeout is hit.
     # Note: The asynchronous wait polls and can be starved if another thread is
     # actively continuing to enqueue new events.
+    #
+    # Queued events are also sent automatically when the process exits, for up to
+    # 5 seconds. A forked child drops the queue it inherits from its parent, so
+    # call flush before +Process.daemon+, or before a fork when the parent then
+    # exits with +exit!+.
     #
     # @param timeout [Numeric, nil] Maximum seconds to wait for pending events
     #   to be sent, or +nil+ to wait indefinitely.
@@ -1048,6 +1054,9 @@ module PostHog
     #
     # When sync_mode is set and the timeout elapses while a request is in
     # flight, the connection is closed once that request completes.
+    #
+    # Queued events are sent automatically for up to 5 seconds at process exit.
+    # Call shutdown yourself to wait longer.
     #
     # @param timeout [Numeric, nil] Maximum seconds to wait for pending events
     #   to be sent, or +nil+ to wait indefinitely.
