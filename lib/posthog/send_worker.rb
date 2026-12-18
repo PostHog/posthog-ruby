@@ -70,10 +70,15 @@ module PostHog
 
         build_batch
 
+        delivered = false
         begin
-          send_batch unless @batch.empty?
+          delivered = send_batch unless @batch.empty?
         ensure
-          @lock.synchronize { @batch.clear }
+          # Counted with the clear, so no one sees a delivered batch as both counted and pending.
+          @lock.synchronize do
+            @batch.clear
+            @delivered_batches += 1 if delivered
+          end
           clear_flush_request_if_idle
         end
       end
@@ -157,11 +162,12 @@ module PostHog
       end
     end
 
+    # @return [Boolean] Whether the server accepted the batch.
     def send_batch
       res = @transport.send @api_key, @batch
-      return handle_error(res.status, res.error) unless res.status.between?(200, 299)
-
-      @delivered_batches += 1
+      accepted = res.status.between?(200, 299)
+      handle_error(res.status, res.error) unless accepted
+      accepted
     end
 
     def consume_message_from_queue!

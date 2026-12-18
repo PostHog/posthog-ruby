@@ -1111,10 +1111,11 @@ module PostHog
     #
     # @api private
     def _start_exit_flush?
-      return false if shutdown? || !worker_running? || !events_pending?
+      return false if shutdown? || !worker_running?
 
+      # Read before events_pending?, which a batch leaves only once it is counted as delivered.
       delivered = @worker.delivered_batches
-      return false if delivered == @delivered_at_last_exit_flush
+      return false if !events_pending? || delivered == @delivered_at_last_exit_flush
 
       @delivered_at_last_exit_flush = delivered
       true

@@ -118,6 +118,18 @@ module PostHog
         end
       end
 
+      it 'counts each accepted batch once' do
+        responses = [200, 400, 200].map { |status| PostHog::Response.new(status, nil) }
+        allow_any_instance_of(PostHog::Transport).to receive(:send) { responses.shift }
+
+        queue = Queue.new
+        3.times { queue << {} }
+        worker = described_class.new(queue, 'secret', flush_interval_seconds: 0, batch_size: 1)
+        run_worker_until_idle(worker, queue)
+
+        expect(worker.delivered_batches).to eq(2)
+      end
+
       it 'executes the error handler if the request is invalid' do
         allow_any_instance_of(PostHog::Transport).to(
           receive(:send).and_return(PostHog::Response.new(400, 'Some error'))

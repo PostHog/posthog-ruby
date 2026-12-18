@@ -240,6 +240,24 @@ RSpec.describe 'Exit flush' do
     expect(received_events).to eq(['healthy'])
   end
 
+  it 'sends a later event when a batch finished delivering just as the exit flush started' do
+    status, stderr = run_script(<<~RUBY)
+      class PostHog::SendWorker
+        alias_method :orig_send_batch, :send_batch
+        def send_batch = orig_send_batch.tap { sleep 0.6 }
+      end
+      client = nil
+      at_exit { capture(client, 'later') }
+      client = build_client
+      capture(client, 'first')
+      client.flush(timeout: 0)
+      sleep 0.3
+    RUBY
+
+    expect(status.exitstatus).to eq(0), stderr
+    expect(received_batches.flatten).to eq(%w[first later])
+  end
+
   context 'when the process forks' do
     before { skip 'Needs fork' unless Process.respond_to?(:fork) }
 
