@@ -2295,15 +2295,10 @@ module PostHog
           rescue Exception => e # rubocop:disable Lint/RescueException -- re-raised in the calling thread
             outcome = [nil, e]
           ensure
-            late = monotonic_time >= deadline
-            late_error = outcome[1] if late
-            outcome = nil if late
+            outcome = nil if monotonic_time >= deadline
             # Freed before the result is published, so the caller's next call doesn't find the slot busy.
             _release_cache_provider_call
             results << outcome
-            # The caller stopped waiting, so hand an uncontained error to the main thread as an
-            # inline call would have, instead of dropping it with the late result.
-            Thread.main.raise(late_error) if CACHE_PROVIDER_UNCONTAINED_ERRORS.any? { |klass| late_error.is_a?(klass) }
           end
         end
       rescue StandardError
