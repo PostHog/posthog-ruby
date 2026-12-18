@@ -112,6 +112,9 @@ module PostHog
       def self.shutdown_for_exit(deadline)
         logs_timeout = [seconds_until(deadline), PostHog::Rails::Logs::Setup::SHUTDOWN_TIMEOUT_SECONDS].min
         PostHog::Rails::Logs::Setup.shutdown(timeout: logs_timeout)
+      rescue StandardError => e
+        safe_warn("Failed to shut down PostHog Logs: #{e.message}")
+      ensure
         shutdown_client(seconds_until(deadline))
       end
       private_class_method :shutdown_for_exit
@@ -119,7 +122,7 @@ module PostHog
       def self.shutdown_client(timeout)
         PostHog.client&.shutdown(timeout: timeout) if PostHog.initialized?
       rescue StandardError => e
-        PostHog::Logging.logger.warn("Failed to shut down the PostHog client: #{e.message}")
+        safe_warn("Failed to shut down the PostHog client: #{e.message}")
       end
       private_class_method :shutdown_client
 
@@ -148,9 +151,17 @@ module PostHog
           mechanism: { 'type' => 'at_exit', 'handled' => false, 'synthetic' => false }
         )
       rescue Exception => e # rubocop:disable Lint/RescueException -- Reporting must not replace the terminating exception.
-        PostHog::Logging.logger.warn("Failed to capture Rails runner exception: #{e.class}: #{e.message}")
+        safe_warn("Failed to capture Rails runner exception: #{e.class}: #{e.message}")
       end
       private_class_method :capture_runner_exception
+
+      # A logger that raises (a closed IO, say) must not escape at_exit and change the exit status.
+      def self.safe_warn(message)
+        PostHog::Logging.logger.warn(message)
+      rescue StandardError
+        nil
+      end
+      private_class_method :safe_warn
 
       MISSING_MIDDLEWARE_MESSAGE = 'No such middleware to insert'
       MIDDLEWARE_FALLBACK_OPERATION = :posthog_insert_middleware_with_fallback

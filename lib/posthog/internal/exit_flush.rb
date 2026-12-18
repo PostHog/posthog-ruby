@@ -76,16 +76,23 @@ module PostHog
 
             sleep([remaining, POLL_INTERVAL_SECONDS].min)
           end
-          logger.warn('Exit flush timed out before all queued events were sent') unless pending.empty?
+          safe_log(:warn, 'Exit flush timed out before all queued events were sent') unless pending.empty?
         rescue StandardError => e
-          logger.error("Failed to send queued events before exit: #{e.message}")
+          safe_log(:error, "Failed to send queued events before exit: #{e.message}")
         end
 
         def drained?(client)
           client.flush(timeout: 0)
         rescue StandardError => e
-          logger.error("Failed to send queued events before exit: #{e.message}")
+          safe_log(:error, "Failed to send queued events before exit: #{e.message}")
           true
+        end
+
+        # A logger that raises (a closed IO, say) must not escape at_exit and change the exit status.
+        def safe_log(level, message)
+          logger.public_send(level, message)
+        rescue StandardError
+          nil
         end
       end
     end

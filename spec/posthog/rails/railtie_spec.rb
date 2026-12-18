@@ -101,6 +101,52 @@ RSpec.describe PostHog::Rails::Railtie do
       expect(PostHog::Rails::Logs::Setup).to have_received(:shutdown).with(timeout: 1.5)
       expect(client).to have_received(:shutdown).with(timeout: 0)
     end
+
+    it 'does not raise when the client shutdown fails and the logger raises too' do
+      allow(PostHog::Rails::Logs::Setup).to receive(:shutdown)
+      allow(client).to receive(:shutdown).and_raise('shutdown failed')
+      logger = instance_double(Logger)
+      allow(logger).to receive(:warn).and_raise('closed stream')
+      PostHog::Logging.logger = logger
+
+      expect { shutdown_for_exit(5) }.not_to raise_error
+    ensure
+      PostHog::Logging.logger = Logger.new(File::NULL)
+    end
+
+    it 'still shuts down the client when the logs shutdown and the logger both raise' do
+      allow(PostHog::Rails::Logs::Setup).to receive(:shutdown).and_raise('logs shutdown failed')
+      logger = instance_double(Logger)
+      allow(logger).to receive(:warn).and_raise('closed stream')
+      PostHog::Logging.logger = logger
+
+      expect { shutdown_for_exit(5) }.not_to raise_error
+      expect(client).to have_received(:shutdown).with(timeout: 5)
+    end
+  end
+
+  describe 'runner exception capture' do
+    around do |example|
+      previous_config = PostHog::Rails.config
+      PostHog::Rails.config = PostHog::Rails::Configuration.new
+      example.run
+    ensure
+      PostHog::Rails.config = previous_config
+      PostHog.client = nil
+    end
+
+    it 'does not raise when the capture and the logger both raise' do
+      PostHog::Rails.config.auto_capture_exceptions = true
+      client = instance_double(PostHog::Client, enabled?: true)
+      allow(client).to receive(:capture_exception).and_raise('reporting failed')
+      PostHog.client = client
+      logger = instance_double(Logger)
+      allow(logger).to receive(:warn).and_raise('closed stream')
+      PostHog::Logging.logger = logger
+
+      expect { PostHog::Rails::Railtie.send(:capture_runner_exception, SystemExit.new(3)) }.not_to raise_error
+      expect(client).to have_received(:capture_exception)
+    end
   end
 
   describe 'posthog.set_configs initializer' do

@@ -240,6 +240,24 @@ RSpec.describe 'Exit flush' do
     expect(received_events).to eq(['healthy'])
   end
 
+  it 'keeps the exit status when the logger raises' do
+    status, stderr, elapsed = run_script(<<~RUBY)
+      class RaisingLogger
+        def debug(*) = nil
+        def info(*) = nil
+        def warn(*) = raise(IOError, 'closed stream')
+        def error(*) = raise(IOError, 'closed stream')
+      end
+      client = build_client(DEAD)
+      PostHog::Logging.logger = RaisingLogger.new
+      capture(client, 'lost')
+    RUBY
+
+    expect(status).to be_success, stderr
+    expect(stderr).not_to include('IOError')
+    expect(elapsed).to be_between(5, 6.5)
+  end
+
   it 'sends a later event when a batch finished delivering just as the exit flush started' do
     status, stderr = run_script(<<~RUBY)
       class PostHog::SendWorker
