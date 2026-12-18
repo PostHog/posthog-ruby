@@ -62,10 +62,12 @@ module PostHog
   # == Error Handling
   #
   # All methods are wrapped in +begin/rescue+. Errors and timeouts are logged
-  # but never break flag evaluation. This includes errors outside +StandardError+,
-  # such as +NotImplementedError+ or +LoadError+; only +SystemExit+, signals
-  # (+Interrupt+, +SignalException+), +NoMemoryError+ and +SystemStackError+
-  # propagate:
+  # but never break flag evaluation or propagate to the application. This includes
+  # every error a provider raises, also those outside +StandardError+ such as
+  # +NotImplementedError+, +SystemExit+, +Interrupt+, +NoMemoryError+ or
+  # +SystemStackError+. An error raised after the SDK stopped waiting for the call
+  # is logged too. Signals sent to the process, such as Ctrl-C, still reach the
+  # application, since Ruby delivers them to the main thread, not the provider's:
   # - +should_fetch_flag_definitions?+ errors default to fetching (fail-safe)
   # - +flag_definitions+ errors and malformed data are logged and keep any loaded
   #   definitions; like a cache miss, they trigger an API fetch only when no

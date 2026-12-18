@@ -699,20 +699,61 @@ module PostHog
           ) { |error| expect(error.cause).to be(provider.get_error) }
         end
 
-        {
-          SystemExit => SystemExit.new,
-          Interrupt => Interrupt.new,
-          SignalException => SignalException.new('TERM'),
-          NoMemoryError => NoMemoryError.new,
-          SystemStackError => SystemStackError.new
-        }.each do |error_class, error|
-          it "re-raises #{error_class} unchanged" do
+        [SystemExit.new(1), Interrupt.new, SignalException.new('TERM'), NoMemoryError.new('oom'),
+         SystemStackError.new('deep')].each do |error|
+          it "contains #{error.class} as a provider error" do
             client = create_client_with_cache(provider: provider)
             provider.get_error = error
 
-            expect { get_poller(client).send(:_call_cache_provider, :flag_definitions) }
-              .to raise_error(error_class) { |raised| expect(raised).to be(error) }
+            expect { get_poller(client).send(:_call_cache_provider, :flag_definitions) }.to raise_error(
+              FeatureFlagsPoller::CacheProviderCallError, /\A#{error.class}/
+            ) { |raised| expect(raised.cause).to be(error) }
           end
+        end
+
+        it 'keeps loaded definitions and stays usable when a provider read raises SystemExit' do
+          client = create_client_with_cache(provider: provider)
+          provider.should_fetch_return_value = false
+          provider.get_error = SystemExit.new(1)
+
+          expect { client.reload_feature_flags }.not_to raise_error
+          expect(get_poller(client).instance_variable_get(:@feature_flags).length).to eq(2)
+          expect(Logging.logger).to have_received(:error).with(/Cache provider get error: SystemExit/)
+        end
+
+        it 'logs an error the provider raises after the SDK stopped waiting, without raising it anywhere' do
+          stub_const('PostHog::FeatureFlagsPoller::CACHE_PROVIDER_CALL_TIMEOUT_SECONDS', 0.05)
+          client = create_client_with_cache(provider: provider)
+          release = Queue.new
+          allow(provider).to receive(:flag_definitions) do
+            release.pop
+            raise SystemExit, 1
+          end
+
+          expect { get_poller(client).send(:_call_cache_provider, :flag_definitions) }
+            .to raise_error(FeatureFlagsPoller::CacheProviderCallError, /did not return/)
+          expect do
+            release << true
+            sleep 0.3
+          end.not_to raise_error
+          expect(Logging.logger).to have_received(:error)
+            .with(/Cache provider flag_definitions failed after the SDK stopped waiting: SystemExit/)
+        end
+
+        it 'logs a fatal error raised by provider shutdown after the client stopped waiting' do
+          client = create_client_with_cache(provider: provider)
+          release = Queue.new
+          allow(provider).to receive(:shutdown) do
+            release.pop
+            raise NoMemoryError, 'late'
+          end
+
+          get_poller(client).shutdown_poller(timeout: 0.05)
+          expect do
+            release << true
+            sleep 0.3
+          end.not_to raise_error
+          expect(Logging.logger).to have_received(:error).with(/Cache provider shutdown error: NoMemoryError: late/)
         end
       end
     end

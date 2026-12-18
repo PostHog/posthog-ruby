@@ -42,7 +42,6 @@ module PostHog
     class CacheProviderCallError < StandardError; end
     # Provider errors re-raised as they are instead of being contained: they stop the process or signal that the
     # VM itself is failing, so the SDK must not log them and carry on.
-    CACHE_PROVIDER_UNCONTAINED_ERRORS = [SystemExit, SignalException, NoMemoryError, SystemStackError].freeze
     # Path-dependent results are not cached, so a cycle or an over-deep chain could repeat work. Past this many
     # dependency evaluations in one flag evaluation, the remaining dependencies are inconclusive.
     MAX_FLAG_DEPENDENCY_EVALUATIONS = 10_000
@@ -2268,8 +2267,9 @@ module PostHog
     # CACHE_PROVIDER_CALL_TIMEOUT_SECONDS for it, raising CacheProviderCallError past that. Only one call
     # runs at a time: while a call the SDK stopped waiting for is still running, later calls raise
     # CacheProviderCallError, at once or, with +wait_for_idle+, once that call outlasts the same deadline.
-    # A result returned after the deadline is discarded. Errors raised by the provider are re-raised, any outside
-    # StandardError and CACHE_PROVIDER_UNCONTAINED_ERRORS wrapped in CacheProviderCallError.
+    # A result returned after the deadline is discarded, and an error raised after it is logged. Errors raised in
+    # time are re-raised, any outside StandardError, fatal ones included, wrapped in CacheProviderCallError, so no
+    # provider error ever propagates past the SDK's fallbacks.
     def _call_cache_provider(method_name, *args, wait_for_idle: false)
       deadline = monotonic_time + CACHE_PROVIDER_CALL_TIMEOUT_SECONDS
       @cache_provider_call_mutex.synchronize do
@@ -2292,10 +2292,14 @@ module PostHog
           outcome = [nil, nil]
           begin
             outcome = [@flag_definition_cache_provider.public_send(method_name, *args), nil]
-          rescue Exception => e # rubocop:disable Lint/RescueException -- re-raised in the calling thread
+          rescue Exception => e # rubocop:disable Lint/RescueException -- every provider error is contained
             outcome = [nil, e]
           ensure
-            outcome = nil if monotonic_time >= deadline
+            if monotonic_time >= deadline
+              # The caller stopped waiting, so nobody else will see this error.
+              _log_late_cache_provider_error(method_name, outcome[1]) if outcome[1]
+              outcome = nil
+            end
             # Freed before the result is published, so the caller's next call doesn't find the slot busy.
             _release_cache_provider_call
             results << outcome
@@ -2315,9 +2319,18 @@ module PostHog
       value, error = outcome
       case error
       when nil then value
-      when StandardError, *CACHE_PROVIDER_UNCONTAINED_ERRORS then raise error
+      when StandardError then raise error
       else raise CacheProviderCallError, "#{error.class}: #{error.message}", cause: error
       end
+    end
+
+    def _log_late_cache_provider_error(method_name, error)
+      logger.error(
+        "[FEATURE FLAGS] Cache provider #{method_name} failed after the SDK stopped waiting: " \
+        "#{error.class}: #{error.message}"
+      )
+    rescue StandardError
+      nil
     end
 
     def _release_cache_provider_call
