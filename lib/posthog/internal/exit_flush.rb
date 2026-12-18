@@ -14,6 +14,7 @@ module PostHog
       @mutex = Mutex.new
       @armed = false
       @waited_seconds = 0
+      @pid = Process.pid
 
       class << self
         include PostHog::Logging
@@ -44,7 +45,14 @@ module PostHog
         # @yieldparam deadline [Float] Monotonic time when the budget runs out.
         def flush_all
           started_at = monotonic_time
-          deadline = started_at + @mutex.synchronize { [TIMEOUT_SECONDS - @waited_seconds, 0].max }
+          deadline = started_at + @mutex.synchronize do
+            # A forked child inherits the parent's spent time, but the budget is per process.
+            if @pid != Process.pid
+              @pid = Process.pid
+              @waited_seconds = 0
+            end
+            [TIMEOUT_SECONDS - @waited_seconds, 0].max
+          end
           drain(deadline) if deadline > started_at
           yield deadline if block_given?
         ensure

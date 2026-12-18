@@ -261,6 +261,16 @@ RSpec.describe 'Exit flush' do
   context 'when the process forks' do
     before { skip 'Needs fork' unless Process.respond_to?(:fork) }
 
+    it 'gives a forked child its own exit flush budget' do
+      status, stderr = run_script(<<~RUBY)
+        at_exit { Process.wait(fork { capture(build_client, 'child') }) }
+        capture(build_client(DEAD), 'lost')
+      RUBY
+
+      expect(status).to be_success, stderr
+      expect(received_events).to eq(['child'])
+    end
+
     it 'sends nothing from a forked child that captured nothing' do
       # Keeps the first event in flight, so the child inherits a queue that is not empty.
       @response_delay = 0.5
