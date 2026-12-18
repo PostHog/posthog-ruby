@@ -1506,7 +1506,7 @@ module PostHog
       !@queue.empty? || @worker.is_requesting?
     end
 
-    # A forked child inherits the parent's queue, but the parent still sends those events. Call with @queue_mutex held.
+    # A forked child inherits the parent's queue. Only the parent may send those events. Call with @queue_mutex held.
     def drop_events_inherited_from_parent
       return if @queue_pid == Process.pid
 
