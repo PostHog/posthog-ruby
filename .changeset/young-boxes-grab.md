@@ -1,6 +1,6 @@
 ---
-'posthog-ruby': patch
-'posthog-rails': patch
+'posthog-ruby': minor
+'posthog-rails': minor
 ---
 
 Send events still in the queue, for up to 5 seconds, when a Ruby process ends without calling `shutdown`. This also covers `exit`, SIGTERM and SIGINT. If PostHog can't be reached, a process with queued events can take up to 5 seconds longer to end. Call `shutdown` yourself to wait longer. `shutdown(timeout:)` now returns within its timeout instead of waiting up to one more second for the worker to stop.
