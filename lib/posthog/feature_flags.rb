@@ -538,24 +538,7 @@ module PostHog
       @task.shutdown
       return unless @flag_definition_cache_provider
 
-      waiter = Thread.current
-      handoff = Mutex.new
-      abandoned = false
-      shutdown_thread = Thread.new do
-        _shutdown_cache_provider
-      rescue *CACHE_PROVIDER_UNCONTAINED_ERRORS => e
-        # Once the caller has stopped waiting, join won't raise this for it, so hand it over as an
-        # inline call would have.
-        raise unless handoff.synchronize { abandoned }
-
-        (waiter.alive? ? waiter : Thread.main).raise(e)
-      end
-      shutdown_thread.report_on_exception = false
-      return if shutdown_thread.join(timeout)
-
-      handoff.synchronize { abandoned = true }
-      # Raises an error the thread ended with before the handoff above.
-      shutdown_thread.join(0)
+      Thread.new { _shutdown_cache_provider }.join(timeout)
     rescue ThreadError => e
       logger.error("[FEATURE FLAGS] Cache provider shutdown error: #{e}")
     end

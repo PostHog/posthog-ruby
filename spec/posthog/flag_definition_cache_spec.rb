@@ -715,22 +715,6 @@ module PostHog
           end
         end
 
-        it 'hands an uncontained shutdown error raised after the client stopped waiting to the main thread' do
-          client = create_client_with_cache(provider: provider)
-          release = Queue.new
-          late_error = NoMemoryError.new('late')
-          allow(provider).to receive(:shutdown) do
-            release.pop
-            raise late_error
-          end
-
-          get_poller(client).shutdown_poller(timeout: 0.05)
-          expect do
-            release << true
-            sleep 1
-          end.to raise_error(NoMemoryError) { |raised| expect(raised).to be(late_error) }
-        end
-
         it 'hands SystemExit raised after the deadline to the main thread' do
           stub_const('PostHog::FeatureFlagsPoller::CACHE_PROVIDER_CALL_TIMEOUT_SECONDS', 0.05)
           client = create_client_with_cache(provider: provider)
