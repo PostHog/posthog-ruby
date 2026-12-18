@@ -1,6 +1,9 @@
 # frozen_string_literal: true
 
 require 'English'
+require 'posthog/internal/exit_flush'
+require 'posthog/logging'
+require 'posthog/utils'
 require 'posthog/rails/facade'
 
 module PostHog

@@ -41,6 +41,28 @@ RSpec.describe PostHog::Rails::Railtie do
     end
   end
 
+  describe 'direct require' do
+    it 'boots an application that requires posthog/rails without requiring posthog first' do
+      script = <<~RUBY
+        require 'rails'
+        require 'action_controller/railtie'
+        require 'posthog/rails'
+
+        class BootApp < Rails::Application
+          config.eager_load = false
+          config.secret_key_base = 'secret'
+          config.logger = Logger.new(File::NULL)
+        end
+
+        Rails.application.initialize!
+      RUBY
+      stdout, stderr, status = Open3.capture3(RbConfig.ruby, '-Ilib', '-Iposthog-rails/lib', '-e', script)
+
+      expect(status).to be_success, "#{stdout}\n#{stderr}"
+      expect(stderr).not_to include('NameError')
+    end
+  end
+
   describe 'posthog.set_configs initializer' do
     before do
       initializer = PostHog::Rails::Railtie.initializers.find { |i| i.name == 'posthog.set_configs' }
