@@ -44,6 +44,10 @@ module PostHog
         end
       end
 
+      def delete(session_id)
+        @mutex.synchronize { @cache.delete(session_id) }
+      end
+
       def has?(session_id)
         @mutex.synchronize { @cache.key?(session_id) }
       end
@@ -60,8 +64,10 @@ module PostHog
     module Identity
       module_function
 
+      # Properties and groups carry over only within one person: a session can
+      # change hands, such as an account switch under one conversation handle.
       def merge_identities(previous, nxt)
-        return nxt if previous.nil?
+        return nxt if previous.nil? || previous.distinct_id != nxt.distinct_id
 
         UserIdentity.new(
           distinct_id: nxt.distinct_id,
@@ -77,8 +83,9 @@ module PostHog
       # {IdentityCache} later. The cache is keyed by session, and a request's
       # events are built after its handler returns, so a concurrent request on
       # the same session would otherwise decide who this one is attributed to.
-      # When resolution yields nothing the cache is read once, here, so whatever
-      # a request is attributed to it is attributed to consistently.
+      # When resolution yields nothing the request is anonymous, and the
+      # session's cached identity is dropped: whoever used the session before
+      # may not be the one calling now.
       #
       # @return [UserIdentity, nil]
       def resolve(data, session_id, request, extra)
@@ -94,13 +101,15 @@ module PostHog
         identity = UserIdentity.coerce(result)
         unless identity
           Log.debug(data.options, "Warning: Supplied identify function returned null for session #{session_id}")
-          return data.identified_sessions.get(session_id)
+          data.identified_sessions.delete(session_id)
+          return nil
         end
 
         data.identified_sessions.merge!(session_id, identity)
       rescue StandardError => e
         Log.debug(data.options, "Error: identify function threw while identifying session #{session_id} - #{e.message}")
-        data.identified_sessions.get(session_id)
+        data.identified_sessions.delete(session_id)
+        nil
       end
     end
 
