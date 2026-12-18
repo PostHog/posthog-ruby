@@ -5893,6 +5893,17 @@ module PostHog
       expect(timer_task_interval(client)).to eq(5)
     end
 
+    it "disables polling for '0' and 0.0 like 0" do
+      expect(Concurrent::TimerTask).not_to receive(:new)
+
+      ['0', 0.0].each do |value|
+        client = track(Client.new(api_key: API_KEY, secret_key: API_KEY, test_mode: true,
+                                  feature_flags_polling_interval: value))
+
+        expect(client.instance_variable_get(:@feature_flags_poller).instance_variable_get(:@task)).to be_nil
+      end
+    end
+
     it 'uses the 30-second default for false without a warning' do
       expect(PostHog::Logging.logger).not_to receive(:warn)
 
@@ -6024,6 +6035,10 @@ module PostHog
             stub_request(:get, definitions_endpoint).to_return(status: 500, body: 'error')
           end
 
+          let(:beta_flag) do
+            { id: 1, key: 'beta-ui', active: true, filters: { groups: [{ properties: [], rollout_percentage: 100 }] } }
+          end
+
           def read_flag(client)
             client.get_feature_flag('beta-feature', 'some-user', only_evaluate_locally: true)
           end
@@ -6114,7 +6129,8 @@ module PostHog
             client = build_client(feature_flags_async_load: true)
             wait_until { attempts.value == 1 }
             poller = client.instance_variable_get(:@feature_flags_poller)
-            wait_until { poller.instance_variable_get(:@loads_in_flight).zero? }
+            retry_mutex = poller.instance_variable_get(:@initial_load_retry_mutex)
+            wait_until { retry_mutex.synchronize { poller.instance_variable_get(:@loads_in_flight).zero? } }
             expect(client.feature_flags_loaded?).to be(false)
 
             advance(4.9)
@@ -6130,6 +6146,49 @@ module PostHog
             advance(3600)
             read_flag(client)
             expect(attempts.value).to eq(2)
+            client.shutdown
+          end
+
+          it 'retries on evaluate_flags reads and evaluates locally once a retry succeeds' do
+            client = build_client
+            expect(client.evaluate_flags('user-1', only_evaluate_locally: true).get_flag('beta-ui')).to be_nil
+
+            stub_request(:get, definitions_endpoint).to_return(status: 200, body: { flags: [beta_flag] }.to_json)
+            advance(5)
+
+            expect(client.evaluate_flags('user-1', only_evaluate_locally: true).get_flag('beta-ui')).to be(true)
+            expect(WebMock).to have_requested(:get, definitions_endpoint).twice
+            client.shutdown
+          end
+
+          it 'retries after a quota-limited initial load and recovers via get_all_flags once quota is restored' do
+            stub_request(:get, definitions_endpoint).to_return(status: 402, body: { error: 'quota' }.to_json)
+            client = build_client
+            expect(client.get_all_flags('user-1', only_evaluate_locally: true)).to eq({})
+
+            stub_request(:get, definitions_endpoint).to_return(status: 200, body: { flags: [beta_flag] }.to_json)
+            advance(5)
+
+            expect(client.get_all_flags('user-1', only_evaluate_locally: true)).to eq({ 'beta-ui' => true })
+            expect(WebMock).to have_requested(:get, definitions_endpoint).twice
+            client.shutdown
+          end
+
+          it 'resets an in-flight load inherited from a forked parent so reads in the child retry' do
+            parent_pid = Process.pid
+            client = build_client
+            poller = client.instance_variable_get(:@feature_flags_poller)
+            # A fork while the parent's load is in flight leaves the counter set with no thread to clear it.
+            poller.instance_variable_get(:@initial_load_retry_mutex).synchronize do
+              poller.instance_variable_set(:@loads_in_flight, 1)
+            end
+            allow(Process).to receive(:pid).and_return(parent_pid + 1)
+
+            stub_request(:get, definitions_endpoint).to_return(status: 200, body: { flags: [beta_flag] }.to_json)
+            advance(5)
+
+            expect(client.evaluate_flags('user-1', only_evaluate_locally: true).get_flag('beta-ui')).to be(true)
+            expect(WebMock).to have_requested(:get, definitions_endpoint).twice
             client.shutdown
           end
 

@@ -110,6 +110,8 @@ module PostHog
       @initial_load_retry_backoff = INITIAL_LOAD_RETRY_BACKOFF_SECONDS
       @next_initial_load_retry_at = nil
       @loads_in_flight = 0
+      # A fork drops the parent's load threads, so a child resets the load counter it inherited.
+      @initial_load_retry_pid = Process.pid
       @feature_flags_by_key = nil
       @feature_flag_request_timeout_seconds = feature_flag_request_timeout_seconds
       @feature_flag_request_max_retries =
@@ -408,6 +410,8 @@ module PostHog
       only_evaluate_locally = false,
       known_absent: nil, device_id: nil
     )
+      # With polling disabled, a read is the only way to retry after a quota-limited load.
+      load_feature_flags unless @task
       if @quota_limited.true?
         logger.debug 'Not fetching flags from server - quota limited'
         return {}
@@ -2339,6 +2343,10 @@ module PostHog
       return if !force_reload && @definitions_loaded_ever.true?
 
       @initial_load_retry_mutex.synchronize do
+        if @initial_load_retry_pid != Process.pid
+          @initial_load_retry_pid = Process.pid
+          @loads_in_flight = 0
+        end
         unless force_reload
           return if @definitions_loaded_ever.true? || @loads_in_flight.positive?
           return if @next_initial_load_retry_at && monotonic_time < @next_initial_load_retry_at
@@ -2513,6 +2521,7 @@ module PostHog
         @flag_definitions_loaded_at.value = (Time.now.to_f * 1000).to_i
         @loaded_flags_successfully_once.make_true if @loaded_flags_successfully_once.false?
         @definitions_loaded_ever.make_true
+        @quota_limited.make_false
         # Rebuilt from the current definitions, so a flag that is deleted or becomes resolvable is
         # forgotten and warns again if it later returns to an unresolvable definition.
         unwarned_flags = unresolvable_flags.reject { |key, entry| @warned_unresolvable_flags[key] == entry }
