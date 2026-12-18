@@ -36,6 +36,7 @@ module PostHog
       @queue = queue
       @api_key = api_key
       @on_error = options[:on_error] || proc { |status, error| }
+      @upload_progress = options[:_upload_progress]
       batch_size = options[:batch_size] || Defaults::MessageBatch::MAX_SIZE
       flush_interval_seconds = options[:flush_interval_seconds] || Defaults::MessageBatch::FLUSH_INTERVAL_SECONDS
       @flush_interval_seconds = flush_interval_seconds.to_f
@@ -165,9 +166,17 @@ module PostHog
     # @return [Boolean] Whether the server accepted the batch.
     def send_batch
       res = @transport.send @api_key, @batch
-      accepted = res.status.between?(200, 299)
-      handle_error(res.status, res.error) unless accepted
-      accepted
+      success = res.status.between?(200, 299)
+      @upload_progress&.update do |consecutive_failures, failures|
+        [success ? 0 : consecutive_failures + 1, failures + (success ? 0 : 1)].freeze
+      end
+      unless success
+        # Events captured by on_error belong to a later flush cycle. Without
+        # clearing this request, a failing callback can keep forcing new batches.
+        clear_flush_request
+        handle_error(res.status, res.error)
+      end
+      success
     end
 
     def consume_message_from_queue!

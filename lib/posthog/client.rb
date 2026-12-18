@@ -198,12 +198,13 @@ module PostHog
       @shutdown_result = false
       @sync_mode = opts[:sync_mode] == true && !opts[:test_mode] && !@disabled
       @on_error = opts[:on_error] || proc { |status, error| }
+      @upload_progress = Concurrent::AtomicReference.new([0, 0].freeze)
       @worker = if opts[:test_mode] || @disabled
                   NoopWorker.new(@queue)
                 elsif @sync_mode
                   nil
                 else
-                  SendWorker.new(@queue, @api_key, opts.merge(headers: @headers))
+                  SendWorker.new(@queue, @api_key, opts.merge(headers: @headers, _upload_progress: @upload_progress))
                 end
       if @sync_mode
         @transport = Transport.new(
@@ -282,7 +283,8 @@ module PostHog
     # When sync_mode is enabled, waits until any in-flight request completes or
     # timeout is hit.
     #
-    # Otherwise, waits until the worker has cleared the queue or timeout is hit.
+    # Otherwise, waits until the worker has cleared the queue, uploads repeatedly fail,
+    # or timeout is hit.
     # Note: The asynchronous wait polls and can be starved if another thread is
     # actively continuing to enqueue new events.
     #
@@ -294,7 +296,7 @@ module PostHog
     # @param timeout [Numeric, nil] Maximum seconds to wait for pending events
     #   to be sent, or +nil+ to wait indefinitely.
     # @return [Boolean] +true+ if all pending events were sent, +false+ if the
-    #   timeout elapsed first.
+    #   timeout elapsed first or an upload failed during this flush.
     def flush(timeout: nil)
       deadline = timeout && (monotonic_time + timeout)
       return synchronized_within?(deadline) {} if @sync_mode # rubocop:disable Lint/EmptyBlock
@@ -305,7 +307,12 @@ module PostHog
       end
 
       @queue_mutex.synchronize { drop_events_inherited_from_parent }
-      while events_pending?
+      initial_failures = @upload_progress.value.last
+      loop do
+        consecutive_failures, failures = @upload_progress.value
+        return false if !shutdown? && consecutive_failures >= 2 && failures - initial_failures >= 2
+        return @upload_progress.value.last == initial_failures unless events_pending?
+
         ensure_worker_running
         @worker.request_flush
         remaining = deadline && (deadline - monotonic_time)
@@ -313,7 +320,6 @@ module PostHog
 
         sleep(remaining ? remaining.clamp(0, 0.1) : 0.1)
       end
-      true
     end
 
     # Clears the queue without waiting.
@@ -1061,7 +1067,7 @@ module PostHog
     # @param timeout [Numeric, nil] Maximum seconds to wait for pending events
     #   to be sent, or +nil+ to wait indefinitely.
     # @return [Boolean] +true+ if all pending events were sent, +false+ if the
-    #   timeout elapsed first.
+    #   timeout elapsed first or an upload failed during this flush.
     def shutdown(timeout: nil)
       deadline = timeout && (monotonic_time + timeout)
       shutdown_result = @shutdown_mutex.synchronize do
