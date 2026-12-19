@@ -101,13 +101,14 @@ jobs:
         with:
           client-id: ${{ secrets.GH_APP_POSTHOG_RUBY_RELEASER_APP_ID }}
           private-key: ${{ secrets.GH_APP_POSTHOG_RUBY_RELEASER_PRIVATE_KEY }}
+          permission-contents: write
 
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
           fetch-depth: 0
-          token: ${{ steps.releaser.outputs.token }}
+          persist-credentials: false
 
       - name: Configure Git
         run: |
@@ -120,7 +121,7 @@ jobs:
           # TODO: pnpm/setup does not read .nvmrc yet. Keep this in sync with .nvmrc
           # until https://github.com/jasongin/nvs/pull/315 lands.
           # pnpm/setup installs runtimes via pnpm runtime, which requires pnpm >=11.1.0.
-          version: 11.7.0
+          version: 11.29.0
           runtime: node@24
           cache: true
           install: false
@@ -135,7 +136,7 @@ jobs:
         run: ./scripts/bump-version.sh
 
       - name: Set up Ruby
-        uses: ruby/setup-ruby@20eb24b0d509e2b9ed9b6d42ddfeb992915e0564 # v1.341.0
+        uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1.349.0
         with:
           ruby-version: ruby
           bundler: 4.0.13
@@ -206,7 +207,7 @@ jobs:
       - name: Send failure event to PostHog
         if: ${{ failure() }}
         continue-on-error: true
-        uses: PostHog/posthog-github-action@9a6a19d360820ab4d95ecc4a5a7564062c895f84 # v1.3.0
+        uses: PostHog/posthog-github-action@e2b4660315e1cdf938f7917358f25e47f566535e # v2.0.0
         with:
           posthog-token: "${{ secrets.POSTHOG_PROJECT_API_KEY }}"
           event: "posthog-sdk-github-release-workflow-failure"
@@ -294,6 +295,7 @@ jobs:
         with:
           ref: ${{ needs.version-bump.outputs.commit-hash }}
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Configure Git
         run: |
@@ -304,19 +306,19 @@ jobs:
         run: git fetch --tags --force
 
       - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
 
       - name: Set up Ruby
-        uses: ruby/setup-ruby@20eb24b0d509e2b9ed9b6d42ddfeb992915e0564 # v1.341.0
+        uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1.349.0
         with:
           ruby-version: ruby
+          # No bundler-cache: gem build/push need no Gemfile dependencies, so we skip bundle install in this OIDC job.
           bundler: 4.0.13
-          bundler-cache: true
 
       - name: Configure trusted publishing credentials
-        uses: rubygems/configure-rubygems-credentials@dc5a8d8553e6ee01fc26761a49e99e733d17954a # v2.1.0
+        uses: rubygems/configure-rubygems-credentials@c6ca7f4bac0e29c9bde8eeae0a0a986b27efa05f # v2.2.0
 
       - name: Detect version change for ${{ matrix.package.name }}
         id: detect-version
@@ -367,19 +369,24 @@ jobs:
         # RubyGems' full index can take longer than the 5-minute default to update.
         # rubygems-await 0.5.4 crashes on its compact index check with Bundler 4.1+,
         # so activate an older Bundler before loading it.
+        # The SHA-256 comes from the RubyGems versions API for rubygems-await 0.5.4.
         run: |
-          gem install --no-document rubygems-await -v 0.5.4
+          set -euo pipefail
+          curl -fsSL --connect-timeout 10 --max-time 60 -o "$RUNNER_TEMP/rubygems-await-0.5.4.gem" https://rubygems.org/downloads/rubygems-await-0.5.4.gem
+          echo "b9f37de928c19226e2143ac539e41a33aa1d0b9b6d1628ad986e1c328a036b7f  $RUNNER_TEMP/rubygems-await-0.5.4.gem" | shasum -a 256 -c -
+          gem install --local --no-document "$RUNNER_TEMP/rubygems-await-0.5.4.gem"
           ruby -e 'gem "bundler", "< 4.1"; load Gem.bin_path("rubygems-await", "rubygems-await")' -- --timeout 900 ${{ matrix.package.name }}-*.gem
 
       - name: Tag ${{ matrix.package.name }}
         if: steps.detect-version.outputs.has-new-version == 'true'
         env:
+          GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ steps.detect-version.outputs.tag }}
           RELEASE_VERSION: ${{ steps.detect-version.outputs.version }}
           PACKAGE_NAME: ${{ matrix.package.name }}
         run: |
           git tag -a "$RELEASE_TAG" -m "$PACKAGE_NAME $RELEASE_VERSION"
-          git push origin "$RELEASE_TAG"
+          git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$RELEASE_TAG"
 
       - name: Create GitHub Release for ${{ matrix.package.name }}
         if: steps.detect-version.outputs.has-new-version == 'true'
@@ -406,7 +413,7 @@ jobs:
       - name: Send failure event to PostHog
         if: ${{ failure() }}
         continue-on-error: true
-        uses: PostHog/posthog-github-action@9a6a19d360820ab4d95ecc4a5a7564062c895f84 # v1.3.0
+        uses: PostHog/posthog-github-action@e2b4660315e1cdf938f7917358f25e47f566535e # v2.0.0
         with:
           posthog-token: "${{ secrets.POSTHOG_PROJECT_API_KEY }}"
           event: "posthog-sdk-github-release-workflow-failure"

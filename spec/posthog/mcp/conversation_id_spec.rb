@@ -29,7 +29,7 @@ RSpec.describe PostHog::MCP::ConversationId do
       end
     end
 
-    it 'is inert when disabled or for the missing-capability tool' do
+    it 'is inert when disabled' do
       expect(described_class.resolve(false, handle)).to eq([nil, false])
     end
   end

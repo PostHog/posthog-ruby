@@ -146,7 +146,8 @@ PostHog.init do |config|
   # Maximum number of events to queue before dropping (default: 10000)
   config.max_queue_size = 10_000
 
-  # Feature flags polling interval in seconds (default: 30)
+  # Feature flags polling interval in seconds (default: 30, minimum: 5).
+  # Set to 0 or nil to disable automatic polling; definitions still load once at startup.
   config.feature_flags_polling_interval = 30
 
   # Feature flag request timeout in seconds (default: 3)
@@ -179,6 +180,10 @@ PostHog.init do |config|
   #
   #   event
   # }
+
+  # Link exceptions to a release created with `posthog-cli release resolve`, by the
+  # name and version it was created with, or by its id: { release: { id: release_id } }
+  # config.error_tracking = { release: { name: 'my-app', version: ENV['GIT_SHA'] } }
 
   # ============================================================================
   # ENVIRONMENT-SPECIFIC CONFIGURATION

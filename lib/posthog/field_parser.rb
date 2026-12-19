@@ -64,7 +64,9 @@ module PostHog
             type: 'identify',
             event: '$identify',
             '$set': properties,
-            properties: properties.merge(common[:properties] || {})
+            # Person properties belong in "$set" only. The event's own properties carry the SDK metadata
+            # from the common fields, like the "$groupidentify" event keeps group traits inside "$group_set".
+            properties: common[:properties] || {}
           }
         )
       end

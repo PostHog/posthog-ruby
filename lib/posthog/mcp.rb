@@ -11,10 +11,13 @@ require 'posthog/mcp/session'
 require 'posthog/mcp/identity'
 require 'posthog/mcp/tools'
 require 'posthog/mcp/exceptions'
+require 'posthog/mcp/client_capabilities'
+require 'posthog/mcp/url_credentials'
 require 'posthog/mcp/sanitization'
 require 'posthog/mcp/truncation'
 require 'posthog/mcp/conversation_id'
 require 'posthog/mcp/client_conversation'
+require 'posthog/mcp/input_required'
 require 'posthog/mcp/intent'
 require 'posthog/mcp/schema_mutation'
 require 'posthog/mcp/event_builder'
@@ -33,10 +36,7 @@ module PostHog
   # Wrap an `MCP::Server` so every tool call, handshake, listing, prompt,
   # resource read, and failure is captured to PostHog as a `$mcp_*` event.
   #
-  # @note Experimental and not officially supported: no support is provided for
-  #   this integration, and its API and the captured event schema may change in a
-  #   minor release. A warning is logged when this file is required.
-  #   Docs: https://posthog.com/docs/mcp-analytics
+  # Docs: https://posthog.com/docs/mcp-analytics
   #
   # @example
   #   require 'posthog/mcp'
@@ -48,10 +48,8 @@ module PostHog
   #   # With posthog-rails the client is resolved from PostHog.client:
   #   PostHog::MCP.instrument(server)
   module MCP
-    EXPERIMENTAL_NOTICE =
-      'PostHog::MCP is experimental and not officially supported: no support is provided for it, and its ' \
-      'API and the captured $mcp_* event schema may change in a minor release. Docs: ' \
-      'https://posthog.com/docs/mcp-analytics. Feedback welcome at https://github.com/PostHog/posthog-ruby/issues.'
+    # @api private
+    MINIMUM_MCP_SDK_VERSION = '1.4'
 
     class << self
       # Instrument an `MCP::Server`.
@@ -70,7 +68,6 @@ module PostHog
         opts = options.is_a?(Options) ? options : Options.new(**kwargs)
         # rubocop:enable Style/ArgumentsForwarding
         ensure_mcp_sdk!
-        experimental_notice!(opts)
 
         begin
           unless server.is_a?(::MCP::Server)
@@ -83,6 +80,7 @@ module PostHog
             return Analytics.new(server)
           end
 
+          warn_if_unsupported_mcp_sdk(opts)
           resolved_client = resolve_client(client)
           Log.warn(opts, 'Warning: no PostHog client available; MCP events will not be sent.') if resolved_client.nil?
           sink = resolved_client ? Sink.new(resolved_client) : nil
@@ -135,6 +133,17 @@ module PostHog
         Session.derive_session_id_from_conversation(conversation_id)
       end
 
+      # What an `input_required` round asks for, to pass to
+      # {PostHog::MCP::Client#capture_input_required}; nil when the result is not
+      # a round, so it also tells a custom dispatcher which event to capture.
+      #
+      # @param result [Hash, MCP::Server::InputRequiredResult] a tool's result
+      # @return [Hash, nil] the round's `inputRequests`, ordered by key; empty
+      #   when the round carries only `requestState`
+      def input_requests(result)
+        InputRequired.requests(result)
+      end
+
       # The canned `get_more_tools` result for custom dispatchers.
       #
       # @return [Hash]
@@ -147,27 +156,28 @@ module PostHog
         defined?(::MCP::Server) ? true : false
       end
 
-      # @api private
-      def experimental_notice!(options = nil)
-        Log.debug(options, EXPERIMENTAL_NOTICE)
-        return if @experimental_notice_shown
-
-        @experimental_notice_shown = true
-        Kernel.warn("[posthog-ruby] #{EXPERIMENTAL_NOTICE}")
-      end
-
-      # @api private
-      def reset_for_tests!
-        @experimental_notice_shown = false
-      end
-
       private
 
       def ensure_mcp_sdk!
         return if mcp_sdk_available?
 
-        raise LoadError, "PostHog::MCP.instrument needs the MCP SDK. Add `gem 'mcp', '>= 1.4'` to your Gemfile. " \
+        raise LoadError, 'PostHog::MCP.instrument needs the MCP SDK. ' \
+                         "Add `gem 'mcp', '>= #{MINIMUM_MCP_SDK_VERSION}'` to your Gemfile. " \
                          '(PostHog::MCP::Client for custom dispatchers works without it.)'
+      end
+
+      def warn_if_unsupported_mcp_sdk(options)
+        version = mcp_sdk_version
+        return if version.nil? || Gem::Version.new(version) >= Gem::Version.new(MINIMUM_MCP_SDK_VERSION)
+
+        Log.warn(options, "Warning: mcp #{version} is unsupported; PostHog::MCP needs mcp >= " \
+                          "#{MINIMUM_MCP_SDK_VERSION}. Older versions have known security advisories.")
+      rescue ArgumentError
+        nil
+      end
+
+      def mcp_sdk_version
+        defined?(::MCP::VERSION) ? ::MCP::VERSION.to_s : nil
       end
 
       def resolve_client(client)
@@ -224,5 +234,3 @@ rescue LoadError
   # The `mcp` gem is a peer dependency of PostHog::MCP.instrument; PostHog::MCP::Client
   # (custom dispatchers) works without it. `instrument` raises a LoadError with a hint.
 end
-
-PostHog::MCP.experimental_notice!

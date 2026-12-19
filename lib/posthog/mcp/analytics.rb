@@ -4,8 +4,6 @@ module PostHog
   module MCP
     # Handle returned by {PostHog::MCP.instrument}. Emits custom events onto the
     # same pipeline as the auto-captured `$mcp_*` events.
-    #
-    # @note Experimental.
     class Analytics
       FLUSH_TIMEOUT_SECONDS = 10
       private_constant :FLUSH_TIMEOUT_SECONDS
@@ -65,7 +63,7 @@ module PostHog
         flushed = client.flush(timeout: FLUSH_TIMEOUT_SECONDS)
         if flushed == false
           Log.warn(data.options,
-                   "PostHog client flush did not finish within #{FLUSH_TIMEOUT_SECONDS}s")
+                   "PostHog client flush did not finish within #{FLUSH_TIMEOUT_SECONDS}s or an upload failed")
         end
         nil
       rescue StandardError => e

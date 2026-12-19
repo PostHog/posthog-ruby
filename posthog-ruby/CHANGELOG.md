@@ -1,5 +1,159 @@
 # posthog-ruby
 
+## 3.49.0
+
+### Minor Changes
+
+- 1c00ffa: `feature_flags_polling_interval` now has a 5-second minimum: a lower value, including a negative one, is raised to 5 with a warning. `0` or an explicit `nil` disables automatic flag definition polling. The initial load still happens, and `reload_feature_flags` still refreshes the definitions. Disabling polling logs a warning that definitions refresh only through `reload_feature_flags`. If the initial load fails, flag reads retry it no sooner than 5 seconds after the last failed attempt, with the wait doubling up to 60 seconds, until a load succeeds; `reload_feature_flags` is not limited by this wait. A quota-limited (402) response counts as a failed load, and `get_all_flags` takes part in these retries. After a later successful load, `get_all_flags` evaluates flags again instead of returning `{}`. A worker forked while a load is in flight can still retry. With `feature_flags_async_load: true`, these retries run in the background, so the read that starts one does not wait for it. Omitting the option keeps the 30-second default, as does `false`. A numeric string such as `'30'` is converted to a number, and a non-numeric string falls back to the 30-second default with a warning.
+  
+  Billing: because an explicit `nil` now disables polling, definitions refresh only through these retries or `reload_feature_flags`. Each retry and reload is a billed flag definitions request.
+  
+  **Breaking changes:**
+  
+  - `feature_flags_polling_interval: nil` used to mean the 30-second default. An explicit `nil` now disables polling. To keep the default, leave the option out or set it to `30`. In posthog-rails, `config.feature_flags_polling_interval = nil` now disables polling too.
+  - `feature_flags_polling_interval: 0`, or a negative value, used to raise an `ArgumentError` when local evaluation started. `0` now disables polling, and a negative value is raised to 5 seconds.
+  - A value between 0 and 5 seconds used to poll at that rate. It now polls every 5 seconds and logs a warning.
+
+## 3.48.2
+
+### Patch Changes
+
+- eb96c13: Stop `flush` after two failed uploads in a row, so an `on_error` callback that captures events can't keep it running. `flush` and `shutdown` now return `false` if any upload failed.
+
+## 3.48.1
+
+### Patch Changes
+
+- 808f87a: `PostHog::MCP` attributes each request to the identity its `identify` callback resolves for that request. A session's cached properties and groups now carry over only to the same `distinct_id`, and a request whose `identify` returns nil or raises stays anonymous instead of inheriting the session's earlier identity. Before, a second account that echoed the first account's conversation handle got the first account's `$set` properties, or was attributed to the first account outright.
+
+## 3.48.0
+
+### Minor Changes
+
+- 64eda07: `PostHog::MCP`'s `get_more_tools` virtual tool now follows the conversation handle like any tool: it advertises `conversation_id`, files a report under a handle the agent echoes, and mints and returns one when nothing else groups the call. `$mcp_missing_capability` no longer carries `$mcp_parameters`; the report is already its `$mcp_intent`.
+
+## 3.47.2
+
+### Patch Changes
+
+- 70ada9a: `PostHog::MCP` keeps `$mcp_client_capabilities` on an oversized `$mcp_input_required` event, or on a retry `$mcp_tool_call` event carrying `$mcp_input_responses`, when cutting the round's request keys and methods to 32 characters makes it fit. The capabilities are dropped, still whole, only when the event does not fit even then, as the spec orders. A method name is never cut below 32 characters to keep them.
+
+## 3.47.1
+
+### Patch Changes
+
+- 38433ee: fix(identify): stop copying person properties onto the `$identify` event's `properties`. They are still set on the person profile through `$set`, but the event properties now carry only the SDK metadata, like `$groupidentify` keeps group traits inside `$group_set`. If you filter `$identify` events on these properties in insights, filter on person properties instead.
+
+## 3.47.0
+
+### Minor Changes
+
+- f15edd7: `PostHog::MCP` records the optional capabilities a request declares as `$mcp_client_capabilities`.
+  
+  - The value is a sorted array of up to 32 tokens built from the keys of the request's `_meta["io.modelcontextprotocol/clientCapabilities"]`, such as `["elicitation", "elicitation.form", "sampling"]`. It is never built from the values.
+  - A request that declares an empty object sends `[]`. A request without the key, or with a value that is not an object, sends no property.
+  - Every event of a client request carries it, `$exception` never does, and parameter capture does not affect it.
+  - Custom dispatchers pass the request's `_meta` to any `PostHog::MCP::Client` capture method as `request_meta:`.
+
+## 3.46.1
+
+### Patch Changes
+
+- 654fd24: `PostHog::MCP.instrument` now logs a warning when the installed `mcp` gem is older than the supported minimum (1.4). Instrumentation still proceeds.
+
+## 3.46.0
+
+### Minor Changes
+
+- b58b774: feat(mcp): add `capture_parameters`, `capture_responses` and `capture_error_messages` to `PostHog::MCP::Options` (and `capture_error_messages` to `PostHog::MCP::Client`); all default to `true`, and a payload that is off is not built.
+
+## 3.45.0
+
+### Minor Changes
+
+- 5f8deb1: `PostHog::MCP` records a tool that asks the user for input as `$mcp_input_required`, not as a `$mcp_tool_call`. Tools that ask the user show fewer tool calls, because the question no longer counts as one.
+  
+  - The question is `$mcp_input_requests`. Personal data in its `message` is masked, and pre-filled form values are dropped. A request that is not a question to the user, such as sampling, keeps only its `method`.
+  - The retry carries `$mcp_input_responses`, with only `accept`, `decline` or `cancel`. What the user typed and `requestState` are never sent, and `$mcp_parameters` no longer holds them.
+  - A client on an earlier revision cannot get the question. If the `mcp` gem cannot ask it another way, the call fails with `$mcp_error_type: "input_required"`.
+  - Custom dispatchers use `PostHog::MCP.input_requests`, `capture_input_required` and `capture_tool_call(input_responses:)`. A question passed to `capture_tool_call` logs one warning and sends nothing.
+
+## 3.44.0
+
+### Minor Changes
+
+- 05f8527: Send the same transactional email to many recipients with `emails.batch`, one email each, from a template made in PostHog with `template_data` per recipient, or from content your code rendered. The client sends at most 100 recipients in one request, refusing more before anything is sent, and returns a result per recipient in order: `queued`, `failed` or `unconfirmed`. Each recipient has its own `idempotency_key`, given or made by the client, so the client's own retries never send an email twice. To rerun a batch that was cut off, pass the keys you stored: a rerun with the same keys within 24 hours replays the emails that went out. A request that fails as a whole raises `EmailBatchError` with every recipient's result, such as a 413 `content_too_large` when PostHog finds the batch too large to take at once, with PostHog's fix to split it into smaller batches, or, for a batch of one recipient, the advice to make the email smaller. A recipient that any attempt may have queued stays `unconfirmed`, also when a retry is refused, and its message says PostHog didn't confirm it and it may still go out. A failed batch never calls the logger, and a logger that raises while logging an accepted batch's warnings doesn't lose its results.
+- 9ce7972: Schedule a transactional email with `scheduled_at` on `emails.send`, at most 7 days ahead, on PostHog Cloud. The result's `status` is `scheduled` with the confirmed `scheduled_at`, or `queued` when the time had passed. `emails.get` reads `scheduled` until the email goes out. The client rounds a finer time up to the next millisecond and refuses a time without an offset. It refuses to schedule on any host other than PostHog Cloud US or EU, and raises `schedule_not_confirmed` with `EmailError#message_id` when PostHog accepts the email without confirming its time, also when PostHog would send now an email due more than a minute ahead. That error carries the reply's warnings on the new `EmailError#warnings`, and the client logs warnings only for a send that succeeds. `SendResult` gains a `scheduled_at` member, so a `SendResult` marshaled by an earlier version, such as one in a Rails cache, doesn't load in this version, and one marshaled by this version doesn't load in an earlier one. The new member also changes code that takes `SendResult` apart by position: a pattern match on three elements, such as `in [id, replayed, warnings]`, no longer matches, and `to_h` and `to_a` gain `scheduled_at`. A hash pattern such as `in { id: }` still matches.
+
+## 3.43.1
+
+### Patch Changes
+
+- 4965c2c: Percent-encode the flag key in `get_remote_config_payload` so it stays one URL path segment. An empty, `.` or `..` flag key is logged and returns `nil` without sending a request.
+
+## 3.43.0
+
+### Minor Changes
+
+- 548e33d: feat(error-tracking): add the `error_tracking: { release: }` option, which gives the release of captured exceptions as a name and version, such as a Git commit SHA, or as a PostHog release id. In Rails, set it with `config.error_tracking`. On `$exception` events, `POSTHOG_RELEASE_ID` is no longer added when the event already carries `$app_namespace` with `$app_version` or `$app_build`, or when the `error_tracking` release uses a name and version. Other events still get `POSTHOG_RELEASE_ID` as before.
+
+## 3.42.0
+
+### Minor Changes
+
+- adf6291: feat(emails): a code send takes `headers`, email headers PostHog puts on the email, and `tags`, names and values PostHog adds to the email's events
+
+### Patch Changes
+
+- 5c555c7: Local flag evaluation now reads each property filter from the properties of its own type, as `/flags` does. A `type: "person"` filter in a condition aggregated on a group reads the person properties and the person known-absent keys instead of the group's. A `group` filter whose `group_type_index` names another group type reads that group type's properties and known-absent keys. Without a key for that group type, the supplied properties for it count as complete, and an unmapped index resolves without context and doesn't match with it. A `group` filter without `group_type_index` in a person condition is now unresolved with `unsupported_definition` and falls back to `/flags`. Group properties passed without a group key are kept for local evaluation and sent to `/flags`. A filter without a `type` still reads the condition's properties.
+
+## 3.41.0
+
+### Minor Changes
+
+- 4de6ae3: Add `person_property_keys_known_absent:` and `group_property_keys_known_absent:` to flag evaluation methods and `SendFeatureFlagsOptions`. A listed key is treated as absent during local evaluation, even when a value for it is passed, so `is_not_set` and the negated operators match and other operators the SDK evaluates locally don't, without a remote request. An operator the SDK can't evaluate locally, or a missing condition value on an operator that needs one, still falls back to `/flags`. A listed `$feature_enrollment/<flag key>` means not enrolled, so the flag's release conditions decide it. Fallback `/flags` requests carry the same keys. Each list allows at most 1000 keys, per group type for groups. A longer list raises `ArgumentError`, except on `capture(send_feature_flags:)`, which logs a warning and captures the event without flags.
+
+### Patch Changes
+
+- 4de6ae3: Local evaluation now evaluates a flag dependency like a standalone flag, with its own aggregation, properties and bucketing identifier. A group-aggregated dependency reads its group's properties, and its conditions on a group that isn't passed are skipped, matching `/flags`.
+- 4de6ae3: Local flag evaluation now skips a group condition without a usable group key one condition at a time, as the server does. A group flag with a person condition (`aggregation_group_type_index: null`) is no longer `false` without the group key: the person condition still decides, also when the flag is a dependency. A group flag with a holdout that excludes anyone and no usable group key is now unresolved with `missing_context` and falls back to `/flags`.
+- 4de6ae3: Treat an empty, `nil`, boolean, array, hash, or non-finite number group key as no group key during local flag evaluation, as the server does. A condition aggregated on that group type is skipped, and a flag whose conditions are all skipped resolves to `false` locally instead of bucketing on the key's string form. A non-empty Symbol group key stays usable.
+- 3d6193c: Feature flag payloads that aren't valid JSON now read as no payload instead of being returned as a raw string. `evaluate_flags(...).get_flag_payload`, `get_feature_flag_result(...).payload` and the deprecated `get_feature_flag_payload` return `nil` and log a warning when a flag's stored payload can't be parsed, including empty and whitespace-only payloads. The flag's value and other flags' payloads are unaffected.
+
+## 3.40.0
+
+### Minor Changes
+
+- 4afdc89: Local feature flag evaluation supports flags that bucket on device id. Pass `device_id:` to `evaluate_flags` and the other flag methods, or set the `$device_id` person property. Person conditions of these flags hash the device id, and so does the holdout of a person-level flag; group conditions and a group flag's holdout keep the group key. Without a device id, every person condition of such a flag whose filters match is inconclusive, whatever its rollout or variants, and so is a person-level holdout above 0%. The flag falls back to `/flags` (or is reported as `missing_context` in local-only evaluation) instead of bucketing on the distinct id; a later group condition can still decide it. An explicit `device_id:` is sent to `/flags` as `device_id`.
+
+### Patch Changes
+
+- bdeb5a9: Fix local evaluation of flag dependencies that hit the dependency depth limit or evaluation budget. A dependency's fallback value computed while the limit cut off part of its chain is now reused only at the same depth, never deeper or past the limit. It is evaluated again once a flag that was cut off resolves, including through its own later conditions or a static cohort that requires the server. Caching unrelated flags no longer makes a too-deep chain be evaluated again until the budget runs out, so other dependencies of the same flag still resolve.
+
+## 3.39.0
+
+### Minor Changes
+
+- 81dccb6: Evaluate early-access feature enrollment locally, so local flag results match /flags. A flag with `feature_enrollment` resolves from the person property `$feature_enrollment/<flag key>` before its holdout and release conditions, and without that property it falls back to /flags (or stays unresolved with `missing_context` in local-only evaluation).
+
+## 3.38.0
+
+### Minor Changes
+
+- 13468cb: `PostHog::MCP` is now supported. It no longer prints an experimental warning to stderr when you require it or call `instrument`, and `PostHog::MCP::EXPERIMENTAL_NOTICE` is removed.
+
+## 3.37.1
+
+### Patch Changes
+
+- 8d096fb: Local flag evaluation now treats a `flag_evaluates_to` leaf inside a cohort as a non-match, as the flags service does, instead of falling back to the server. A negated leaf matches. A cohort flag leaf whose key isn't a string or number makes the cohort fall back to the server, wherever the leaf sits in the cohort, and a numeric key matches person properties.
+
+## 3.37.0
+
+### Minor Changes
+
+- 4b319f5: `PostHog::MCP` no longer sends a standalone `$identify` event. Every event already carries the identity your `identify` option resolves, as its `distinct_id`, `$set`, and `$groups`, and `$exception` now carries `$set` too.
+
 ## 3.36.0
 
 ### Minor Changes

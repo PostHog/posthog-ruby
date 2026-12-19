@@ -21,6 +21,33 @@ module PostHog
         batch
       end
 
+      # Runs after sanitizing and truncating, so the name in the message is the
+      # one the event sends. The type is pinned first because a dispatch wrapper
+      # is recognised by its text.
+      def without_error_text(event)
+        error = event['error']
+        subject = tool_call?(event) ? "Tool #{event['resource_name']}" : event['event_type'].to_s.delete_prefix('mcp:')
+        placeholder = "#{subject} returned an error"
+        list = error['$exception_list']
+        list = list.map { |entry| entry.is_a?(Hash) ? without_text(entry, placeholder) : entry } if list.is_a?(Array)
+        error_type = present(event['error_type']) || present(Exceptions.primary_exception(error)['type'])
+        event.merge('error_type' => error_type, 'error' => error.merge('$exception_list' => list))
+      end
+
+      # A frame's source lines can hold the literal text of a `raise`.
+      def without_text(entry, placeholder)
+        stacktrace = entry['stacktrace']
+        frames = stacktrace['frames'] if stacktrace.is_a?(Hash)
+        entry = entry.merge('value' => placeholder)
+        return entry unless frames.is_a?(Array)
+
+        entry.merge('stacktrace' => stacktrace.merge('frames' => frames.map { |frame| without_source(frame) }))
+      end
+
+      def without_source(frame)
+        frame.is_a?(Hash) ? frame.except(*Sanitization::SOURCE_CONTEXT_FIELDS) : frame
+      end
+
       def distinct_id(event)
         present(event['identify_actor_given_id']) || present(event['session_id']) || 'anonymous'
       end
@@ -37,6 +64,7 @@ module PostHog
         add_groups(event, properties)
         add_common_properties(event, properties)
         add_custom_properties(event, properties)
+        add_client_capabilities(event, properties)
 
         name = present(event['event_name']) || EventType::EVENT_NAME_BY_TYPE.fetch(event['event_type'], Event::CUSTOM)
         { 'event' => name, 'distinct_id' => distinct_id(event), 'properties' => properties,
@@ -74,10 +102,18 @@ module PostHog
         event['event_type'] == EventType::MCP_UNKNOWN_TOOL
       end
 
+      def input_required?(event)
+        event['event_type'] == EventType::MCP_INPUT_REQUIRED
+      end
+
       def add_common_properties(event, properties)
+        add_input_required_properties(event, properties)
         if present(event['resource_name'])
-          properties[Property::RESOURCE_NAME] = event['resource_name']
-          properties[Property::TOOL_NAME] = event['resource_name'] if tool_call?(event) || unknown_tool?(event)
+          # A round is not a tool call, so it names the tool without `$mcp_resource_name`.
+          properties[Property::RESOURCE_NAME] = event['resource_name'] unless input_required?(event)
+          if tool_call?(event) || unknown_tool?(event) || input_required?(event)
+            properties[Property::TOOL_NAME] = event['resource_name']
+          end
         end
         if present(event['tool_description']) && tool_call?(event)
           properties[Property::TOOL_DESCRIPTION] =
@@ -109,6 +145,17 @@ module PostHog
         add_person_properties(event, properties)
       end
 
+      def add_input_required_properties(event, properties)
+        if input_required?(event)
+          properties[Property::INPUT_REQUEST_METHODS] = event['input_request_methods'] || []
+          properties[Property::INPUT_REQUESTS] = event['input_requests'] || {}
+        end
+        # A retry answers the round before it, whether it ends the call or asks again.
+        return if event['input_responses'].nil? || !(tool_call?(event) || input_required?(event))
+
+        properties[Property::INPUT_RESPONSES] = event['input_responses']
+      end
+
       def add_person_properties(event, properties)
         actor_data = event['identify_actor_data']
         properties['$set'] = actor_data.dup if actor_data.is_a?(Hash) && !actor_data.empty?
@@ -124,11 +171,22 @@ module PostHog
         properties[Property::ERROR_MESSAGE] = message if present(message)
       end
 
+      # The SDK alone sets `$mcp_client_capabilities`, from the request's `_meta`.
       def add_custom_properties(event, properties)
         custom = event['properties']
         return unless custom.is_a?(Hash)
 
-        custom.each { |key, value| properties[key.to_s] = value }
+        custom.each do |key, value|
+          name = key.to_s
+          properties[name] = value unless name == Property::CLIENT_CAPABILITIES
+        end
+      end
+
+      # `[]` is sent: it says the request declared no optional capability. Never
+      # on `$exception`, since the failed call's own event carries it.
+      def add_client_capabilities(event, properties)
+        capabilities = event['client_capabilities']
+        properties[Property::CLIENT_CAPABILITIES] = capabilities if capabilities.is_a?(Array)
       end
 
       def build_exception_event(event)

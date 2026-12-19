@@ -393,8 +393,11 @@ module PostHog
         @base_options[:on_error] = value
       end
 
-      # @param value [Integer]
-      # @return [Integer]
+      # Seconds between flag definition polls. Values below 5 are raised to 5; +0+ or +nil+ disables
+      # automatic polling. Leaving it unset keeps the 30-second default.
+      #
+      # @param value [Numeric, nil]
+      # @return [Numeric, nil]
       def feature_flags_polling_interval=(value)
         @base_options[:feature_flags_polling_interval] = value
       end
@@ -419,6 +422,15 @@ module PostHog
       # @return [Object, nil]
       def flag_definition_cache_provider=(value)
         @base_options[:flag_definition_cache_provider] = value
+      end
+
+      # Error tracking configuration, such as `{ release: { name: 'my-app', version: git_sha } }`. See the
+      # +:error_tracking+ option of {PostHog::Client#initialize}.
+      #
+      # @param value [Hash, nil]
+      # @return [Hash, nil]
+      def error_tracking=(value)
+        @base_options[:error_tracking] = value
       end
 
       # @return [Hash] Core SDK options suitable for {PostHog::Client.new}.

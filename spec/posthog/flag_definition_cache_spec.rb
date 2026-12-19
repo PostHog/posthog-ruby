@@ -202,6 +202,7 @@ module PostHog
       end
 
       it 'refreshes cached definitions through the existing polling task and stops on shutdown' do
+        stub_const('PostHog::Defaults::FeatureFlags::MIN_POLLING_INTERVAL_SECONDS', 0)
         client = build_cache_consumer(feature_flags_polling_interval: 0.05)
         provider.stored_data = disabled_flags_data
 

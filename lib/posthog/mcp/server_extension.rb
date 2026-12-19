@@ -24,6 +24,20 @@ module PostHog
           instrumentation.dispatch { handler.call(params) }
         end
       end
+
+      # Notes a round returned to a request with no 2026-07-28 envelope. The gem
+      # answers it through the session or fails the call, and the note is what
+      # tells that failure apart from any other.
+      def call_tool(*args, **kwargs)
+        data = PostHog::MCP.tracking_data(self)
+        scope = RequestScope.current
+        return super unless data && scope && scope[:owner].equal?(data)
+
+        scope[:unsent_round] = false
+        result = super
+        scope[:unsent_round] = kwargs[:envelope].nil? && InputRequired.round_object?(result)
+        result
+      end
     end
 
     # Prepended onto `MCP::Server::Transports::StreamableHTTPTransport` once.

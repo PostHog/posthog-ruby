@@ -31,6 +31,8 @@ module PostHog
       MAX_ERROR_MESSAGE_LENGTH = 2048
       MAX_RESOURCE_NAME_LENGTH = 256
       MAX_METADATA_LENGTH = 256
+      MAX_NAME_LENGTH = 256
+      MAX_REQUEST_MESSAGE_LENGTH = 2048
       MAX_STACK_FRAMES = 50
       MAX_CONTENT_TEXT_LENGTH = 32_768
 
@@ -53,7 +55,23 @@ module PostHog
       # `capture_tool_call`): a large numeric array cannot be shrunk by string
       # trimming, so it must take part in depth/breadth reduction or the core
       # client drops the whole message at batch time.
-      NORMALIZED_FIELDS = %w[parameters response identify_actor_data error properties].freeze
+      NORMALIZED_FIELDS = %w[parameters response input_requests input_responses identify_actor_data error
+                             properties].freeze
+      # Depth reduction stops where each request still shows its method and each answer its action.
+      MIN_DEPTHS = { 'input_requests' => 2, 'input_responses' => 2 }.freeze
+      # Who and what an event belongs to. A shorter id would file it under someone else,
+      # so these are never cut: an event that cannot fit without them is dropped whole.
+      IDENTITY_FIELDS = %w[identify_actor_given_id session_id groups distinct_id].freeze
+      # The same, inside a built payload's properties.
+      IDENTITY_PROPERTIES = %w[$session_id $groups].freeze
+      # Sent whole or not at all: an event that cannot fit with them drops them, never a part.
+      WHOLE_FIELD = 'client_capabilities'
+      WHOLE_PROPERTY = Property::CLIENT_CAPABILITIES
+      # What the keys and methods of a round are cut to, when they alone are too big.
+      ROUND_SHRINK_STEPS = [64, 32, 16, 8].freeze
+      # How far they are cut to make room for the client capabilities: a standard
+      # method name such as `sampling/createMessage` stays whole for an optional property.
+      ROUND_SHRINK_STEPS_WITH_CAPABILITIES = [64, 32].freeze
 
       module_function
 
@@ -131,6 +149,13 @@ module PostHog
         value[0, max_length] + TRUNCATION_SUFFIX
       end
 
+      # At most `max_length` characters, the suffix included.
+      def truncate_text(value, max_length)
+        return value unless value.is_a?(String) && value.length > max_length
+
+        value[0, max_length - TRUNCATION_SUFFIX.length] + TRUNCATION_SUFFIX
+      end
+
       def truncate_stack_frames(frames)
         return frames unless frames.is_a?(Array) && frames.length > MAX_STACK_FRAMES
 
@@ -198,8 +223,20 @@ module PostHog
         when Array
           obj.each_with_index { |item, i| collect_string_paths(item, current_path + [i.to_s], results) }
         when Hash
-          obj.each { |key, value| collect_string_paths(value, current_path + [key.to_s], results) }
+          obj.each do |key, value|
+            next if identity?(current_path, key.to_s) || whole?(current_path, key.to_s)
+
+            collect_string_paths(value, current_path + [key.to_s], results)
+          end
         end
+      end
+
+      def identity?(path, key)
+        (path.empty? && IDENTITY_FIELDS.include?(key)) || (path == ['properties'] && IDENTITY_PROPERTIES.include?(key))
+      end
+
+      def whole?(path, key)
+        (path.empty? && key == WHOLE_FIELD) || (path == ['properties'] && key == WHOLE_PROPERTY)
       end
 
       def get_nested_value(obj, path)
@@ -277,16 +314,65 @@ module PostHog
         (MAX_DEPTH - 1).downto(1) do |depth|
           reduced = event.dup
           fields.each do |field|
-            reduced[field] = normalize(reduced[field], depth) unless reduced[field].nil?
+            floor = MIN_DEPTHS.fetch(field, 1)
+            reduced[field] = normalize(reduced[field], [depth, floor].max) unless reduced[field].nil?
           end
           return reduced if json_byte_size(reduced) <= MAX_EVENT_BYTES
         end
 
         minimal = event.dup
         fields.each do |field|
-          minimal[field] = normalize(minimal[field], 1) unless minimal[field].nil?
+          minimal[field] = normalize(minimal[field], MIN_DEPTHS.fetch(field, 1)) unless minimal[field].nil?
         end
         truncate_largest_fields(minimal, MAX_EVENT_BYTES)
+      end
+
+      # The last resort for an event that carries a round, because one that is still
+      # too big would be lost whole. Never for a payload `before_send` returned, whose
+      # `properties` is the whole event. The parameters and the response go first,
+      # then the round's names. Each request keeps its method. The host's own
+      # properties are never dropped: they can hold `$process_person_profile: false`.
+      def shrink_round(event, steps = ROUND_SHRINK_STEPS)
+        return event if event['input_requests'].nil? && event['input_responses'].nil?
+        return event if json_byte_size(event) <= MAX_EVENT_BYTES
+
+        shrunk = event.merge(event.slice('parameters', 'response').compact.transform_values { |v| normalize(v, 0) })
+        steps.each do |step|
+          return shrunk if json_byte_size(shrunk) <= MAX_EVENT_BYTES
+
+          shrunk = shrunk.merge(shorten_names(shrunk, step))
+        end
+        shrunk
+      end
+
+      def shorten_names(event, length)
+        fields = {}
+        methods = event['input_request_methods']
+        fields['input_request_methods'] = methods.map { |method| truncate_text(method, length) } if methods
+        requests = event['input_requests']&.transform_values do |request|
+          request.key?('method') ? request.merge('method' => truncate_text(request['method'], length)) : request
+        end
+        fields['input_requests'] = shorten_keys(requests, length) if requests
+        fields['input_responses'] = shorten_keys(event['input_responses'], length) if event['input_responses']
+        fields
+      end
+
+      # A cut key ends in a number no other key has, so no entry is lost.
+      def shorten_keys(entries, length)
+        taken = entries.keys.reject { |key| key.length > length }
+        entries.each_with_index.to_h do |(key, entry), index|
+          next [key, entry] if key.length <= length
+
+          number = index
+          number += entries.size while taken.include?(cut_key(key, length, number))
+          taken << cut_key(key, length, number)
+          [taken.last, entry]
+        end
+      end
+
+      def cut_key(key, length, number)
+        suffix = "~#{number}"
+        key[0, length - suffix.length] + suffix
       end
 
       # Re-apply the byte budget to a built payload a `before_send` hook returned.
@@ -300,12 +386,47 @@ module PostHog
         return payload unless payload.is_a?(Hash)
 
         key = payload.key?(:properties) && !payload.key?('properties') ? :properties : 'properties'
-        truncate_to_size(payload, [key])
+        properties = payload[key]
+        return truncate_to_size(payload, [key]) unless properties.is_a?(Hash) && properties.key?(WHOLE_PROPERTY)
+        return payload if json_byte_size(payload) <= MAX_EVENT_BYTES
+
+        # String cuts skip the capabilities, so other strings make room for them.
+        # Depth reduction would turn the array into a placeholder, so then the
+        # other properties are fitted alone and the array goes back if it fits.
+        capabilities = properties[WHOLE_PROPERTY]
+        kept = truncate_to_size(payload, [key])
+        intact = kept[key].is_a?(Hash) && kept[key][WHOLE_PROPERTY] == capabilities
+        return kept if intact && json_byte_size(kept) <= MAX_EVENT_BYTES
+
+        without = truncate_to_size(payload.merge(key => properties.except(WHOLE_PROPERTY)), [key])
+        return without unless without[key].is_a?(Hash)
+
+        restored = without.merge(key => without[key].merge(WHOLE_PROPERTY => capabilities))
+        json_byte_size(restored) <= MAX_EVENT_BYTES ? restored : without
       end
 
       # @param event [Hash] internal event with string keys
       # @return [Hash] new event within the byte budget
       def truncate_event(event)
+        # A host property of that name is never sent, so it takes no room.
+        custom = event['properties']
+        if custom.is_a?(Hash) && custom.key?(WHOLE_PROPERTY)
+          event = event.merge('properties' => custom.except(WHOLE_PROPERTY))
+        end
+        return fit_event(event) if event[WHOLE_FIELD].nil?
+
+        # The capabilities are the optional property that goes last, as the spec
+        # orders: every other field shrinks first to make room for them, the
+        # last-resort shrink of a round's keys and methods included, down to 32
+        # characters. No step cuts them, so they go whole when the event still does
+        # not fit, and only then are the round's names cut further.
+        with = fit_event(event, ROUND_SHRINK_STEPS_WITH_CAPABILITIES)
+        return with if json_byte_size(with) <= MAX_EVENT_BYTES
+
+        fit_event(event.except(WHOLE_FIELD))
+      end
+
+      def fit_event(event, round_steps = ROUND_SHRINK_STEPS)
         result = event.dup
 
         METADATA_FIELDS.each do |key, max_length|
@@ -319,7 +440,7 @@ module PostHog
           result[field] = normalize(result[field]) unless result[field].nil?
         end
 
-        truncate_to_size(result)
+        shrink_round(truncate_to_size(result), round_steps)
       end
     end
   end

@@ -1,5 +1,170 @@
 # posthog-rails
 
+## 3.29.0
+
+### Minor Changes
+
+- 1c00ffa: `config.feature_flags_polling_interval` follows the new posthog-ruby rules. Values below 5, including negative values, are raised to 5 with a warning. `0` or an explicit `nil` disables automatic polling and logs a warning that definitions refresh only through `reload_feature_flags`, and leaving it unset keeps the 30-second default. The setter docs and the generated initializer describe these rules.
+  
+  Billing: with polling disabled, definitions refresh only when flag reads retry a failed initial load (backing off from 5 to 60 seconds) or when `reload_feature_flags` is called. Each retry and reload is a billed flag definitions request.
+  
+  **Breaking change:** `config.feature_flags_polling_interval = nil` used to mean the 30-second default and now disables polling. Leave the setting out, or set it to `30`, to keep the default.
+
+### Patch Changes
+
+- Updated dependencies [1c00ffa]
+  - posthog-ruby@3.49.0
+
+## 3.28.11
+
+### Patch Changes
+
+- Updated dependencies [eb96c13]
+  - posthog-ruby@3.48.2
+
+## 3.28.10
+
+### Patch Changes
+
+- Updated dependencies [808f87a]
+  - posthog-ruby@3.48.1
+
+## 3.28.9
+
+### Patch Changes
+
+- Updated dependencies [64eda07]
+  - posthog-ruby@3.48.0
+
+## 3.28.8
+
+### Patch Changes
+
+- Updated dependencies [70ada9a]
+  - posthog-ruby@3.47.2
+
+## 3.28.7
+
+### Patch Changes
+
+- Updated dependencies [38433ee]
+  - posthog-ruby@3.47.1
+
+## 3.28.6
+
+### Patch Changes
+
+- Updated dependencies [f15edd7]
+  - posthog-ruby@3.47.0
+
+## 3.28.5
+
+### Patch Changes
+
+- Updated dependencies [654fd24]
+  - posthog-ruby@3.46.1
+
+## 3.28.4
+
+### Patch Changes
+
+- Updated dependencies [b58b774]
+  - posthog-ruby@3.46.0
+
+## 3.28.3
+
+### Patch Changes
+
+- Updated dependencies [5f8deb1]
+  - posthog-ruby@3.45.0
+
+## 3.28.2
+
+### Patch Changes
+
+- Updated dependencies [05f8527]
+- Updated dependencies [9ce7972]
+  - posthog-ruby@3.44.0
+
+## 3.28.1
+
+### Patch Changes
+
+- Updated dependencies [4965c2c]
+  - posthog-ruby@3.43.1
+
+## 3.28.0
+
+### Minor Changes
+
+- 548e33d: feat(error-tracking): add the `error_tracking: { release: }` option, which gives the release of captured exceptions as a name and version, such as a Git commit SHA, or as a PostHog release id. In Rails, set it with `config.error_tracking`. On `$exception` events, `POSTHOG_RELEASE_ID` is no longer added when the event already carries `$app_namespace` with `$app_version` or `$app_build`, or when the `error_tracking` release uses a name and version. Other events still get `POSTHOG_RELEASE_ID` as before.
+
+### Patch Changes
+
+- Updated dependencies [548e33d]
+  - posthog-ruby@3.43.0
+
+## 3.27.14
+
+### Patch Changes
+
+- Updated dependencies [adf6291]
+- Updated dependencies [5c555c7]
+  - posthog-ruby@3.42.0
+
+## 3.27.13
+
+### Patch Changes
+
+- Updated dependencies [4de6ae3]
+- Updated dependencies [4de6ae3]
+- Updated dependencies [4de6ae3]
+- Updated dependencies [4de6ae3]
+- Updated dependencies [3d6193c]
+  - posthog-ruby@3.41.0
+
+## 3.27.12
+
+### Patch Changes
+
+- Updated dependencies [bdeb5a9]
+- Updated dependencies [4afdc89]
+  - posthog-ruby@3.40.0
+
+## 3.27.11
+
+### Patch Changes
+
+- Updated dependencies [81dccb6]
+  - posthog-ruby@3.39.0
+
+## 3.27.10
+
+### Patch Changes
+
+- Updated dependencies [13468cb]
+  - posthog-ruby@3.38.0
+
+## 3.27.9
+
+### Patch Changes
+
+- Updated dependencies [8d096fb]
+  - posthog-ruby@3.37.1
+
+## 3.27.8
+
+### Patch Changes
+
+- 833051f: Allocate fewer objects on requests without PostHog tracing headers, by skipping Rack env keys that can't match a tracing header before normalizing them.
+
+## 3.27.7
+
+### Patch Changes
+
+- Updated dependencies [4b319f5]
+  - posthog-ruby@3.37.0
+
 ## 3.27.6
 
 ### Patch Changes

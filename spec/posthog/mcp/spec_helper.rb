@@ -43,5 +43,4 @@ end
 
 RSpec.configure do |config|
   config.include MCPSpecHelpers
-  config.before(:each) { PostHog::MCP.reset_for_tests! }
 end

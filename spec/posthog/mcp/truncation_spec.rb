@@ -119,4 +119,15 @@ RSpec.describe PostHog::MCP::Truncation do
       expect(described_class.truncate_event(event)).to eq(event)
     end
   end
+
+  describe '.shorten_keys' do
+    it 'never gives a cut key the name of another key' do
+      entries = { 'a' * 256 => 1, "#{'a' * 61}~0" => 2, 'b' * 300 => 3 }
+      shortened = described_class.shorten_keys(entries, 64)
+
+      expect(shortened.size).to eq(3)
+      expect(shortened.values).to contain_exactly(1, 2, 3)
+      expect(shortened.keys.map(&:length).max).to be <= 64
+    end
+  end
 end

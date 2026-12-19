@@ -581,6 +581,46 @@ module PostHog
       expect(result[:test]).to eq('payload')
       expect(WebMock).to have_requested(:get, remote_config_endpoint)
     end
+
+    [
+      ['a/b?c#d e', 'a%2Fb%3Fc%23d%20e'],
+      ['50%', '50%25'],
+      ['a%2Fb', 'a%252Fb'],
+      ['café', 'caf%C3%A9'],
+      ['a-b.c_d~e', 'a-b.c_d~e'],
+      ['../../../users/@me/#', '..%2F..%2F..%2Fusers%2F%40me%2F%23']
+    ].each do |flag_key, segment|
+      ['', '/posthog'].each do |host_path|
+        it "keeps flag key #{flag_key.inspect} in one path segment for host path #{host_path.inspect}" do
+          endpoint = "https://us.i.posthog.com#{host_path}/api/projects/@current/feature_flags/#{segment}" \
+                     '/remote_config?token=testsecret'
+          stub_request(:get, endpoint).to_return(status: 200, body: { test: 'payload' }.to_json)
+          stub_request(:get, "https://us.i.posthog.com#{host_path}/flags/definitions?token=testsecret&send_cohorts=true")
+            .to_return(status: 200, body: { flags: [] }.to_json)
+          host_client = Client.new(
+            api_key: 'testsecret', secret_key: 'personal_key', host: "https://us.i.posthog.com#{host_path}",
+            test_mode: true
+          )
+
+          result = host_client.get_remote_config_payload(flag_key)
+
+          expect(result[:test]).to eq('payload')
+          expect(WebMock).to have_requested(:get, endpoint).once
+        end
+      end
+    end
+
+    ['', '.', '..', "\u2E2E".encode('UTF-16LE')].each do |flag_key|
+      it "refuses flag key #{flag_key.inspect} without sending a request" do
+        stub_request(:get, %r{/remote_config}).to_return(status: 200, body: { test: 'payload' }.to_json)
+
+        expect(poller.get_remote_config_payload(flag_key)).to be_nil
+        expect(WebMock).not_to have_requested(:get, %r{/remote_config})
+
+        expect(poller.get_remote_config_payload('test-flag')[:test]).to eq('payload')
+        expect(WebMock).to have_requested(:get, remote_config_endpoint).once
+      end
+    end
   end
 
   describe 'Cohort evaluation' do
@@ -2308,16 +2348,17 @@ module PostHog
       end
     end
 
-    it 'caches nothing for a dependency that requires the server' do
+    it 'requires the server again on a later lookup without re-evaluating the dependency' do
       poller._apply_flag_definitions(flags: [flag('base', [static_cohort])], cohorts: {})
       evaluation_cache = {}
+      allow(poller).to receive(:match_feature_flag_properties).and_call_original
 
       2.times do
         expect_unresolved(RequiresServerEvaluation, UnresolvedFlagReason::UNRESOLVED_DEPENDENCY) do
           poller.evaluate_flag_dependency(depends_on('base'), evaluation_cache, 'user-123', {}, {})
         end
       end
-      expect(evaluation_cache).to eq({})
+      expect(poller).to have_received(:match_feature_flag_properties).once
     end
 
     it 'reports a dependency with experience continuity as unresolved_dependency' do
@@ -2353,6 +2394,17 @@ module PostHog
       expect(evaluation_cache).to eq({})
     end
 
+    it 'reports a referenced flag missing from the definitions as unsupported_definition' do
+      dependency = depends_on('missing').merge(dependency_chain: %w[base])
+
+      expect_unresolved(InconclusiveMatchError, UnresolvedFlagReason::UNSUPPORTED_DEFINITION) do
+        evaluate(flag('checkout', [dependency]), {}, flags: [flag('base', [])])
+      end
+      expect(FeatureFlagsPoller.definition_unresolved_reason(flag('checkout', [dependency]),
+                                                             { 'base' => flag('base', []) }, {}, {}))
+        .to eq(UnresolvedFlagReason::UNSUPPORTED_DEFINITION)
+    end
+
     [['a circular chain', []], ['a chain that is not a list', nil]].each do |description, dependency_chain|
       it "reports #{description} as unsupported_definition" do
         dependency = depends_on('base').merge(dependency_chain: dependency_chain)
@@ -2363,15 +2415,48 @@ module PostHog
       end
     end
 
-    it 'reports missing group properties as missing_context' do
-      checkout = flag('checkout', [])
-      checkout[:filters][:groups][0][:aggregation_group_type_index] = 0
-      poller._apply_flag_definitions(flags: [checkout], group_type_mapping: { '0' => 'company' })
-      snapshot = poller._evaluation_snapshot
+    describe 'a mixed-targeting group condition with a group key and no group properties' do
+      def group_filter(key, operator, value = nil)
+        filter = { key: key, operator: operator, type: 'group', group_type_index: 0 }
+        filter[:value] = value unless value.nil?
+        filter
+      end
 
-      expect_unresolved(InconclusiveMatchError, UnresolvedFlagReason::MISSING_CONTEXT) do
-        poller.match_feature_flag_properties(snapshot[:flags_by_key]['checkout'], 'user-123', {}, {}, {},
-                                             groups: { company: 'acme' }, group_properties: {})
+      def evaluate_mixed(properties, known_absent: nil)
+        checkout = flag('checkout', properties)
+        checkout[:filters][:groups][0][:aggregation_group_type_index] = 0
+        poller._apply_flag_definitions(flags: [checkout], group_type_mapping: { '0' => 'company' })
+        snapshot = poller._evaluation_snapshot
+        poller._compute_flag_locally(snapshot[:flags_by_key]['checkout'], 'user-123', { company: 'acme' }, {}, {},
+                                     snapshot: snapshot, known_absent: known_absent)
+      end
+
+      it 'resolves a rollout-only condition by the group key' do
+        expect(evaluate_mixed([])).to be(true)
+      end
+
+      it 'resolves a $group_key filter against the group key' do
+        expect(evaluate_mixed([group_filter('$group_key', 'exact', 'acme')])).to be(true)
+        expect(evaluate_mixed([group_filter('$group_key', 'exact', 'other')])).to be(false)
+      end
+
+      it 'reports a group filter on an unsupplied, unlisted key as missing_context' do
+        expect_unresolved(InconclusiveMatchError, UnresolvedFlagReason::MISSING_CONTEXT) do
+          evaluate_mixed([group_filter('tier', 'exact', 'pro')])
+        end
+      end
+
+      it 'resolves a group filter on a listed known-absent key' do
+        known_absent = KnownAbsentPropertyKeys.build(nil, { company: ['tier'] })
+
+        expect(evaluate_mixed([group_filter('tier', 'is_not_set')], known_absent: known_absent)).to be(true)
+        expect(evaluate_mixed([group_filter('tier', 'exact', 'pro')], known_absent: known_absent)).to be(false)
+      end
+
+      it 'reports an unsupported operator as unsupported_definition' do
+        expect_unresolved(InconclusiveMatchError, UnresolvedFlagReason::UNSUPPORTED_DEFINITION) do
+          evaluate_mixed([group_filter('tier', 'bogus', 'pro')])
+        end
       end
     end
 

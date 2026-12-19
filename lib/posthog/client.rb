@@ -103,8 +103,13 @@ module PostHog
     # @option opts [Boolean] :sync_mode +true+ to send events synchronously on the calling thread. Useful in
     #   forking environments like Sidekiq and Resque. Defaults to +false+.
     # @option opts [Proc] :on_error Callback invoked as `on_error.call(status, error)` for API or serialization errors.
-    # @option opts [Integer] :feature_flags_polling_interval How often to poll for feature flag definition changes,
-    #   in seconds. Defaults to 30.
+    # @option opts [Numeric, nil] :feature_flags_polling_interval How often to poll for feature flag definition
+    #   changes, in seconds. Defaults to 30 when omitted. Values below 5 (including negatives) are raised to 5
+    #   with a warning. +0+ or an explicit +nil+ disables automatic polling and logs a warning: definitions still
+    #   load once at startup and on {#reload_feature_flags}. If the startup load fails, flag reads retry it no
+    #   sooner than 5 seconds after the last failed attempt, doubling up to 60 seconds, until a load succeeds.
+    #   A numeric String such as +'30'+ is converted to a number. +false+, or a String that is not a number, uses
+    #   the 30-second default; a non-numeric String also logs a warning.
     # @option opts [Integer] :feature_flag_request_timeout_seconds How long to wait for feature flag evaluation,
     #   in seconds. Defaults to 3.
     # @option opts [Integer] :max_retries How many times to retry batch uploads after the first send attempt.
@@ -115,7 +120,8 @@ module PostHog
     # @option opts [Boolean] :feature_flags_async_load +true+ to fetch feature flag definitions for local
     #   evaluation only on the poller's background thread instead of the calling thread. The constructor
     #   returns without waiting for definitions: the poller fetches immediately on boot and, if that fails,
-    #   keeps retrying on its regular polling interval until a load succeeds. Until then local evaluation
+    #   keeps retrying on its regular polling interval until a load succeeds (with polling disabled, flag reads
+    #   retry a failed boot fetch in the background with the backoff described above). Until then local evaluation
     #   treats definitions as absent (check {#feature_flags_loaded?}), so evaluations return nil with
     #   +only_evaluate_locally: true+, or fall back to the remote flags endpoint (which still runs on the
     #   calling thread) without it. Defaults to +false+.
@@ -139,6 +145,17 @@ module PostHog
     # @option opts [Boolean] :is_server +true+ to stamp captured events with `$is_server => true` so PostHog
     #   attributes them as server-side. Defaults to +true+. Set to +false+ when running posthog-ruby as a
     #   client/CLI so the device OS is attributed normally and `$is_server` is omitted.
+    # @option opts [Hash] :error_tracking Error tracking configuration. +:release+ is the release that
+    #   `$exception` events report, as one of two forms:
+    #   - +{ id: release_id }+, the id that `posthog-cli release resolve` prints.
+    #   - +{ name: name, version: version, build: build }+, the `--release-name`, `--release-version`
+    #     and optional `--build` that the release was created with. A Git commit SHA can be the version.
+    #   The release must already exist in the project, because this option does not create it. Values are
+    #   strings, and surrounding whitespace is trimmed. An option that matches neither form is ignored with a
+    #   warning. A release that the exception or the request context already sets has precedence over this
+    #   option. A +$release_id+ key set to +nil+ also has precedence, so the exception gets no release from
+    #   this option. This option has precedence over +POSTHOG_RELEASE_ID+. Other events do not get it.
+    #   e.g. `error_tracking: { release: { name: 'my-app', version: ENV.fetch('GIT_SHA') } }`.
     def initialize(opts = {})
       symbolize_keys!(opts)
 
@@ -184,12 +201,13 @@ module PostHog
       @shutdown_result = false
       @sync_mode = opts[:sync_mode] == true && !opts[:test_mode] && !@disabled
       @on_error = opts[:on_error] || proc { |status, error| }
+      @upload_progress = Concurrent::AtomicReference.new([0, 0].freeze)
       @worker = if opts[:test_mode] || @disabled
                   NoopWorker.new(@queue)
                 elsif @sync_mode
                   nil
                 else
-                  SendWorker.new(@queue, @api_key, opts.merge(headers: @headers))
+                  SendWorker.new(@queue, @api_key, opts.merge(headers: @headers, _upload_progress: @upload_progress))
                 end
       if @sync_mode
         @transport = Transport.new(
@@ -234,7 +252,11 @@ module PostHog
       unless @disabled
         @feature_flags_poller =
           FeatureFlagsPoller.new(
-            opts[:feature_flags_polling_interval],
+            if opts.key?(:feature_flags_polling_interval)
+              opts[:feature_flags_polling_interval]
+            else
+              Defaults::FeatureFlags::POLLING_INTERVAL_SECONDS
+            end,
             secret_key,
             @api_key,
             opts[:host],
@@ -251,7 +273,9 @@ module PostHog
 
       @before_send = opts[:before_send]
       @is_server = opts.fetch(:is_server, true) != false
-      @release_id = normalize_string_option(ENV.fetch(RELEASE_ID_ENV_VAR, nil), blank_as_nil: true)
+      release_id = normalize_string_option(ENV.fetch(RELEASE_ID_ENV_VAR, nil), blank_as_nil: true)
+      @env_release_properties = ({ '$release_id' => release_id }.freeze if release_id)
+      @error_tracking_release_properties = error_tracking_release_properties(opts[:error_tracking])
       @deprecation_emitted_for = Concurrent::Set.new
     end
 
@@ -265,14 +289,15 @@ module PostHog
     # When sync_mode is enabled, waits until any in-flight request completes or
     # timeout is hit.
     #
-    # Otherwise, waits until the worker has cleared the queue or timeout is hit.
+    # Otherwise, waits until the worker has cleared the queue, uploads repeatedly fail,
+    # or timeout is hit.
     # Note: The asynchronous wait polls and can be starved if another thread is
     # actively continuing to enqueue new events.
     #
     # @param timeout [Numeric, nil] Maximum seconds to wait for pending events
     #   to be sent, or +nil+ to wait indefinitely.
     # @return [Boolean] +true+ if all pending events were sent, +false+ if the
-    #   timeout elapsed first.
+    #   timeout elapsed first or an upload failed during this flush.
     def flush(timeout: nil)
       deadline = timeout && (monotonic_time + timeout)
       return synchronized_within?(deadline) {} if @sync_mode # rubocop:disable Lint/EmptyBlock
@@ -282,7 +307,12 @@ module PostHog
         return true
       end
 
-      while !@queue.empty? || @worker.is_requesting?
+      initial_failures = @upload_progress.value.last
+      loop do
+        consecutive_failures, failures = @upload_progress.value
+        return false if !shutdown? && consecutive_failures >= 2 && failures - initial_failures >= 2
+        return @upload_progress.value.last == initial_failures if @queue.empty? && !@worker.is_requesting?
+
         ensure_worker_running
         @worker.request_flush
         remaining = deadline && (deadline - monotonic_time)
@@ -290,7 +320,6 @@ module PostHog
 
         sleep(remaining ? remaining.clamp(0, 0.1) : 0.1)
       end
-      true
     end
 
     # Clears the queue without waiting.
@@ -379,35 +408,12 @@ module PostHog
           'avoids a second `/flags` request per capture and guarantees the event carries the ' \
           'exact flag values your code branched on.'
         )
-        # Handle different types of send_feature_flags parameter
-        case send_feature_flags_param
-        when true
-          # Backward compatibility: simple boolean
-          feature_variants = @feature_flags_poller.get_feature_variants(attrs[:distinct_id], attrs[:groups] || {})
-        when Hash
-          # Hash with options
-          options = SendFeatureFlagsOptions.from_hash(send_feature_flags_param)
-          feature_variants = @feature_flags_poller.get_feature_variants(
-            attrs[:distinct_id],
-            attrs[:groups] || {},
-            options ? options.person_properties : {},
-            options ? options.group_properties : {},
-            options ? options.only_evaluate_locally : false
-          )
-        when SendFeatureFlagsOptions
-          # SendFeatureFlagsOptions object
-          feature_variants = @feature_flags_poller.get_feature_variants(
-            attrs[:distinct_id],
-            attrs[:groups] || {},
-            send_feature_flags_param.person_properties,
-            send_feature_flags_param.group_properties,
-            send_feature_flags_param.only_evaluate_locally || false
-          )
-        else
-          # Invalid type, treat as false
-          feature_variants = nil
-        end
-
+        options = case send_feature_flags_param
+                  when true then SendFeatureFlagsOptions.new
+                  when Hash then SendFeatureFlagsOptions.from_hash(send_feature_flags_param)
+                  when SendFeatureFlagsOptions then send_feature_flags_param
+                  end
+        feature_variants = options && _capture_feature_variants(attrs[:distinct_id], attrs[:groups], options)
         attrs[:feature_variants] = feature_variants if feature_variants
       end
 
@@ -530,7 +536,13 @@ module PostHog
     # @param person_properties [Hash] Properties to use when evaluating the user locally or remotely.
     # @param group_properties [Hash] Properties to use when evaluating groups locally or remotely.
     # @param only_evaluate_locally [Boolean] Skip the remote /flags call.
+    # @param person_property_keys_known_absent [Array<String, Symbol>, Set<String, Symbol>, nil] Person property
+    #   keys known to be absent. See {#evaluate_flags}.
+    # @param group_property_keys_known_absent [Hash{String, Symbol => Array<String, Symbol>, Set<String, Symbol>}, nil]
+    #   Group property keys known to be absent, by group type. See {#evaluate_flags}.
     # @param send_feature_flag_events [Boolean] Whether to capture `$feature_flag_called` for this access.
+    # @param device_id [String, nil] Device id for flags that bucket on device id. Defaults to the `$device_id`
+    #   person property. An explicit device id is sent to /flags.
     # @return [Boolean, nil] Whether the flag is enabled, or nil when the flag could not be evaluated.
     # TODO: In future version, rename to `feature_flag_enabled?`
     def is_feature_enabled( # rubocop:disable Naming/PredicatePrefix
@@ -540,7 +552,10 @@ module PostHog
       person_properties: {},
       group_properties: {},
       only_evaluate_locally: false,
-      send_feature_flag_events: true
+      send_feature_flag_events: true,
+      device_id: nil,
+      person_property_keys_known_absent: nil,
+      group_property_keys_known_absent: nil
     )
       _emit_deprecation(
         :is_feature_enabled,
@@ -553,7 +568,10 @@ module PostHog
       result = _get_feature_flag_result(
         flag_key, distinct_id,
         groups: groups, person_properties: person_properties, group_properties: group_properties,
-        only_evaluate_locally: only_evaluate_locally, send_feature_flag_events: send_feature_flag_events
+        only_evaluate_locally: only_evaluate_locally, send_feature_flag_events: send_feature_flag_events,
+        device_id: device_id,
+        person_property_keys_known_absent: person_property_keys_known_absent,
+        group_property_keys_known_absent: group_property_keys_known_absent
       )
       response = result&.value
       return nil if response.nil?
@@ -577,7 +595,13 @@ module PostHog
     # @param [Hash] person_properties key-value pairs of properties to associate with the user.
     # @param [Hash] group_properties
     # @param only_evaluate_locally [Boolean] Skip the remote /flags call.
+    # @param person_property_keys_known_absent [Array<String, Symbol>, Set<String, Symbol>, nil] Person property
+    #   keys known to be absent. See {#evaluate_flags}.
+    # @param group_property_keys_known_absent [Hash{String, Symbol => Array<String, Symbol>, Set<String, Symbol>}, nil]
+    #   Group property keys known to be absent, by group type. See {#evaluate_flags}.
     # @param send_feature_flag_events [Boolean] Whether to capture `$feature_flag_called` for this access.
+    # @param device_id [String, nil] Device id for flags that bucket on device id. Defaults to the `$device_id`
+    #   person property. An explicit device id is sent to /flags.
     #
     # @return [String, Boolean, nil] The value of the feature flag
     #
@@ -600,7 +624,10 @@ module PostHog
       person_properties: {},
       group_properties: {},
       only_evaluate_locally: false,
-      send_feature_flag_events: true
+      send_feature_flag_events: true,
+      device_id: nil,
+      person_property_keys_known_absent: nil,
+      group_property_keys_known_absent: nil
     )
       _emit_deprecation(
         :get_feature_flag,
@@ -612,7 +639,10 @@ module PostHog
       result = _get_feature_flag_result(
         key, distinct_id,
         groups: groups, person_properties: person_properties, group_properties: group_properties,
-        only_evaluate_locally: only_evaluate_locally, send_feature_flag_events: send_feature_flag_events
+        only_evaluate_locally: only_evaluate_locally, send_feature_flag_events: send_feature_flag_events,
+        device_id: device_id,
+        person_property_keys_known_absent: person_property_keys_known_absent,
+        group_property_keys_known_absent: group_property_keys_known_absent
       )
       result&.value
     end
@@ -625,7 +655,13 @@ module PostHog
     # @param person_properties [Hash] Properties to use when evaluating the user locally or remotely.
     # @param group_properties [Hash] Properties to use when evaluating groups locally or remotely.
     # @param only_evaluate_locally [Boolean] Skip the remote /flags call.
+    # @param person_property_keys_known_absent [Array<String, Symbol>, Set<String, Symbol>, nil] Person property
+    #   keys known to be absent. See {#evaluate_flags}.
+    # @param group_property_keys_known_absent [Hash{String, Symbol => Array<String, Symbol>, Set<String, Symbol>}, nil]
+    #   Group property keys known to be absent, by group type. See {#evaluate_flags}.
     # @param send_feature_flag_events [Boolean] Whether to capture `$feature_flag_called` for this access.
+    # @param device_id [String, nil] Device id for flags that bucket on device id. Defaults to the `$device_id`
+    #   person property. An explicit device id is sent to /flags.
     # @return [PostHog::FeatureFlagResult, nil]
     def get_feature_flag_result(
       key,
@@ -634,7 +670,10 @@ module PostHog
       person_properties: {},
       group_properties: {},
       only_evaluate_locally: false,
-      send_feature_flag_events: true
+      send_feature_flag_events: true,
+      device_id: nil,
+      person_property_keys_known_absent: nil,
+      group_property_keys_known_absent: nil
     )
       _emit_deprecation(
         :get_feature_flag_result,
@@ -648,7 +687,10 @@ module PostHog
       _get_feature_flag_result(
         key, distinct_id,
         groups: groups, person_properties: person_properties, group_properties: group_properties,
-        only_evaluate_locally: only_evaluate_locally, send_feature_flag_events: send_feature_flag_events
+        only_evaluate_locally: only_evaluate_locally, send_feature_flag_events: send_feature_flag_events,
+        device_id: device_id,
+        person_property_keys_known_absent: person_property_keys_known_absent,
+        group_property_keys_known_absent: group_property_keys_known_absent
       )
     end
 
@@ -671,6 +713,19 @@ module PostHog
     # @param [Array<String, Symbol>, nil] flag_keys When set, scopes evaluation to only these flag keys.
     #   An empty array returns an empty snapshot without evaluating flags; +nil+ evaluates all flags.
     #   Distinct from {FeatureFlagEvaluations#only}, which filters the already-fetched snapshot in memory.
+    # @param device_id [String, nil] Device id for flags that bucket on device id. Defaults to the `$device_id`
+    #   person property. An explicit device id is sent to /flags.
+    # @param [Array<String, Symbol>, Set<String, Symbol>, nil] person_property_keys_known_absent Person property keys
+    #   the caller knows are absent for this evaluation. A listed key is absent even when +person_properties+
+    #   has a value for it, so local evaluation resolves it definitively: +is_not_set+ and the negated operators
+    #   (+is_not+, +not_icontains+, +not_starts_with+, +not_ends_with+, +not_regex+) match, and every other
+    #   operator the SDK evaluates locally doesn't. An operator it can't evaluate locally, or a filter without a
+    #   condition value on an operator that needs one, still falls back to +/flags+. Keys starting with
+    #   +__posthog_person_metadata__+ are ignored. Sent to +/flags+ on remote evaluation. At most 1000 keys,
+    #   counting duplicates; a longer list raises +ArgumentError+ and is never truncated.
+    # @param [Hash{String, Symbol => Array<String, Symbol>, Set<String, Symbol>}, nil] group_property_keys_known_absent
+    #   Group property keys known to be absent, by group type name. Each group type's keys apply only to that
+    #   group type and follow the same rules and 1000-key limit as +person_property_keys_known_absent+.
     # @return [PostHog::FeatureFlagEvaluations]
     def evaluate_flags(
       distinct_id,
@@ -679,7 +734,10 @@ module PostHog
       group_properties: {},
       only_evaluate_locally: false,
       disable_geoip: nil,
-      flag_keys: nil
+      flag_keys: nil,
+      device_id: nil,
+      person_property_keys_known_absent: nil,
+      group_property_keys_known_absent: nil
     )
       host = _feature_flag_evaluations_host
 
@@ -688,6 +746,9 @@ module PostHog
       end
 
       return FeatureFlagEvaluations.new(host: host, distinct_id: distinct_id, flags: {}, groups: groups) if @disabled
+
+      known_absent = KnownAbsentPropertyKeys.build(person_property_keys_known_absent,
+                                                   group_property_keys_known_absent)
 
       if flag_keys && flag_keys.empty?
         return FeatureFlagEvaluations.new(
@@ -714,7 +775,8 @@ module PostHog
         begin
           match = @feature_flags_poller.send(
             :_compute_flag_locally,
-            definition, distinct_id, groups, person_properties, group_properties, snapshot: definition_snapshot
+            definition, distinct_id, groups, person_properties, group_properties,
+            snapshot: definition_snapshot, known_absent: known_absent, device_id: device_id
           )
         rescue PostHog::RequiresServerEvaluation, PostHog::InconclusiveMatchError => e
           unresolved_flags[key.to_s] = e.reason
@@ -765,7 +827,8 @@ module PostHog
         minimal_flag_called_events = false
         begin
           flags_response = @feature_flags_poller.get_flags(
-            distinct_id, groups, person_properties, group_properties, flag_keys, disable_geoip
+            distinct_id, groups, person_properties, group_properties, flag_keys, disable_geoip,
+            known_absent: known_absent, device_id: device_id
           )
           minimal_flag_called_events = flags_response[:minimalFlagCalledEvents] == true
           request_id = flags_response[:requestId]
@@ -822,6 +885,12 @@ module PostHog
     # @param [Hash] person_properties key-value pairs of properties to associate with the user.
     # @param [Hash] group_properties
     # @param only_evaluate_locally [Boolean] Skip the remote /flags call.
+    # @param device_id [String, nil] Device id for flags that bucket on device id. Defaults to the `$device_id`
+    #   person property. An explicit device id is sent to /flags.
+    # @param person_property_keys_known_absent [Array<String, Symbol>, Set<String, Symbol>, nil] Person property
+    #   keys known to be absent. See {#evaluate_flags}.
+    # @param group_property_keys_known_absent [Hash{String, Symbol => Array<String, Symbol>, Set<String, Symbol>}, nil]
+    #   Group property keys known to be absent, by group type. See {#evaluate_flags}.
     #
     # @return [Hash] String (not symbol) key value pairs of flag and their values
     def get_all_flags(
@@ -829,15 +898,20 @@ module PostHog
       groups: {},
       person_properties: {},
       group_properties: {},
-      only_evaluate_locally: false
+      only_evaluate_locally: false,
+      device_id: nil,
+      person_property_keys_known_absent: nil,
+      group_property_keys_known_absent: nil
     )
       return {} if @disabled
 
+      known_absent = KnownAbsentPropertyKeys.build(person_property_keys_known_absent,
+                                                   group_property_keys_known_absent)
       groups, person_properties, group_properties = add_local_person_and_group_properties(
         groups, person_properties, group_properties
       )
       @feature_flags_poller.get_all_flags(distinct_id, groups, person_properties, group_properties,
-                                          only_evaluate_locally)
+                                          only_evaluate_locally, known_absent: known_absent, device_id: device_id)
     end
 
     # Returns payload for a given feature flag
@@ -852,6 +926,12 @@ module PostHog
     # @param person_properties [Hash] key-value pairs of properties to associate with the user.
     # @param group_properties [Hash]
     # @param only_evaluate_locally [Boolean]
+    # @param device_id [String, nil] Device id for flags that bucket on device id. Defaults to the `$device_id`
+    #   person property. An explicit device id is sent to /flags.
+    # @param person_property_keys_known_absent [Array<String, Symbol>, Set<String, Symbol>, nil] Person property
+    #   keys known to be absent. See {#evaluate_flags}.
+    # @param group_property_keys_known_absent [Hash{String, Symbol => Array<String, Symbol>, Set<String, Symbol>}, nil]
+    #   Group property keys known to be absent, by group type. See {#evaluate_flags}.
     # @return [Object, nil] The parsed payload for the matched flag value.
     #
     # @deprecated Use {#evaluate_flags} and {FeatureFlagEvaluations#get_flag_payload} instead.
@@ -862,7 +942,10 @@ module PostHog
       groups: {},
       person_properties: {},
       group_properties: {},
-      only_evaluate_locally: false
+      only_evaluate_locally: false,
+      device_id: nil,
+      person_property_keys_known_absent: nil,
+      group_property_keys_known_absent: nil
     )
       _emit_deprecation(
         :get_feature_flag_payload,
@@ -874,11 +957,14 @@ module PostHog
       return nil if @disabled
 
       key = key.to_s
+      known_absent = KnownAbsentPropertyKeys.build(person_property_keys_known_absent,
+                                                   group_property_keys_known_absent)
       groups, person_properties, group_properties = add_local_person_and_group_properties(
         groups, person_properties, group_properties
       )
       @feature_flags_poller.get_feature_flag_payload(key, distinct_id, match_value, groups, person_properties,
-                                                     group_properties, only_evaluate_locally)
+                                                     group_properties, only_evaluate_locally,
+                                                     known_absent: known_absent, device_id: device_id)
     end
 
     # Returns all flags and payloads for a given user
@@ -892,21 +978,33 @@ module PostHog
     # @param person_properties [Hash] key-value pairs of properties to associate with the user.
     # @param group_properties [Hash]
     # @param only_evaluate_locally [Boolean] Skip the remote /flags call.
+    # @param device_id [String, nil] Device id for flags that bucket on device id. Defaults to the `$device_id`
+    #   person property. An explicit device id is sent to /flags.
+    # @param person_property_keys_known_absent [Array<String, Symbol>, Set<String, Symbol>, nil] Person property
+    #   keys known to be absent. See {#evaluate_flags}.
+    # @param group_property_keys_known_absent [Hash{String, Symbol => Array<String, Symbol>, Set<String, Symbol>}, nil]
+    #   Group property keys known to be absent, by group type. See {#evaluate_flags}.
     #
     def get_all_flags_and_payloads(
       distinct_id,
       groups: {},
       person_properties: {},
       group_properties: {},
-      only_evaluate_locally: false
+      only_evaluate_locally: false,
+      device_id: nil,
+      person_property_keys_known_absent: nil,
+      group_property_keys_known_absent: nil
     )
       return { featureFlags: {}, featureFlagPayloads: {} } if @disabled
 
+      known_absent = KnownAbsentPropertyKeys.build(person_property_keys_known_absent,
+                                                   group_property_keys_known_absent)
       groups, person_properties, group_properties = add_local_person_and_group_properties(
         groups, person_properties, group_properties
       )
       response = @feature_flags_poller.get_all_flags_and_payloads(
-        distinct_id, groups, person_properties, group_properties, only_evaluate_locally
+        distinct_id, groups, person_properties, group_properties, only_evaluate_locally,
+        known_absent: known_absent, device_id: device_id
       )
 
       # Remove internal information
@@ -966,7 +1064,7 @@ module PostHog
     # @param timeout [Numeric, nil] Maximum seconds to wait for pending events
     #   to be sent, or +nil+ to wait indefinitely.
     # @return [Boolean] +true+ if all pending events were sent, +false+ if the
-    #   timeout elapsed first.
+    #   timeout elapsed first or an upload failed during this flush.
     def shutdown(timeout: nil)
       deadline = timeout && (monotonic_time + timeout)
       shutdown_result = @shutdown_mutex.synchronize do
@@ -1152,18 +1250,24 @@ module PostHog
       person_properties: {},
       group_properties: {},
       only_evaluate_locally: false,
-      send_feature_flag_events: true
+      send_feature_flag_events: true,
+      device_id: nil,
+      person_property_keys_known_absent: nil,
+      group_property_keys_known_absent: nil
     )
       return nil if @disabled
 
       key = key.to_s
+      known_absent = KnownAbsentPropertyKeys.build(person_property_keys_known_absent,
+                                                   group_property_keys_known_absent)
       groups, person_properties, group_properties = add_local_person_and_group_properties(
         groups, person_properties, group_properties
       )
       feature_flag_response, flag_was_locally_evaluated, request_id, evaluated_at, feature_flag_error, payload,
         has_experiment, minimal_flag_called_events =
         @feature_flags_poller.get_feature_flag(
-          key, distinct_id, groups, person_properties, group_properties, only_evaluate_locally
+          key, distinct_id, groups, person_properties, group_properties, only_evaluate_locally,
+          known_absent: known_absent, device_id: device_id
         )
       if send_feature_flag_events
         properties = {
@@ -1229,8 +1333,8 @@ module PostHog
     def enqueue(action)
       return false if @disabled || shutdown?
 
-      # Every event type passes through here, and before_send still sees the id.
-      action = add_release_id(action)
+      # Every event type passes through here, and before_send still sees the release.
+      action = add_release(action)
       action = process_before_send(action)
       return false if action.nil? || action.empty?
 
@@ -1259,15 +1363,71 @@ module PostHog
       end
     end
 
-    # A `$release_id` the caller or the request context already set wins.
-    def add_release_id(action)
-      return action if @release_id.nil?
-
+    # A `$release_id` key that the caller or the request context set wins on every event, even with a nil
+    # value. An exception also keeps app properties that name a release. Otherwise an exception gets the
+    # `error_tracking` release, and any event gets the POSTHOG_RELEASE_ID release. An exception with an
+    # `error_tracking` name and version does not also get the env id, because Cymbal reads `$release_id`
+    # before the app properties.
+    def add_release(action)
       properties = action[:properties]
       return action unless properties.is_a?(Hash)
-      return action if properties.key?('$release_id') || properties.key?(:$release_id)
 
-      action.merge(properties: properties.merge('$release_id' => @release_id))
+      exception = action[:event] == '$exception'
+      release = (@error_tracking_release_properties if exception) || @env_release_properties
+      return action if release.nil?
+      return action if property_key?(properties, '$release_id')
+      return action if exception && app_release_set?(properties)
+
+      # Replaces a symbol key with the string key, because json 3 refuses to serialize both.
+      action.merge(properties: Internal::Context.merge_properties(properties, release))
+    end
+
+    # Without `$release_id`, Cymbal finds the release from `$app_namespace` with `$app_version` or `$app_build`.
+    def app_release_set?(properties)
+      property_set?(properties, '$app_namespace') &&
+        (property_set?(properties, '$app_version') || property_set?(properties, '$app_build'))
+    end
+
+    def property_set?(properties, key)
+      !properties[key].nil? || !properties[key.to_sym].nil?
+    end
+
+    # Returns the properties that the `error_tracking` release adds to an exception, or nil.
+    def error_tracking_release_properties(error_tracking)
+      release = error_tracking.is_a?(Hash) ? symbolize_keys(error_tracking)[:release] : error_tracking
+      return nil if release.nil?
+
+      properties = release_properties(release) if release.is_a?(Hash)
+      if properties.nil?
+        logger.warn(
+          'Ignoring the error_tracking option: give it as { release: { id: release_id } } or as ' \
+          '{ release: { name: name, version: version } } with an optional build, with non-blank string values.'
+        )
+      end
+      properties
+    end
+
+    def release_properties(release)
+      id, name, version, build = symbolize_keys(release).values_at(:id, :name, :version, :build)
+      if id.nil?
+        name = release_value(name)
+        version = release_value(version)
+        return nil if name.nil? || version.nil? || !(build.nil? || build.is_a?(String))
+
+        properties = { '$app_namespace' => name, '$app_version' => version }
+        build = release_value(build)
+        properties['$app_build'] = build if build
+        properties.freeze
+      else
+        id = release_value(id)
+        return nil if id.nil? || !name.nil? || !version.nil? || !build.nil?
+
+        { '$release_id' => id }.freeze
+      end
+    end
+
+    def release_value(value)
+      normalize_string_option(value, blank_as_nil: true) if value.is_a?(String)
     end
 
     def normalize_string_option(value, blank_as_nil: false)
@@ -1346,12 +1506,32 @@ module PostHog
       @shutdown_mutex.synchronize { @shutdown }
     end
 
+    def _capture_feature_variants(distinct_id, groups, options)
+      begin
+        known_absent = KnownAbsentPropertyKeys.build(options.person_property_keys_known_absent,
+                                                     options.group_property_keys_known_absent)
+      rescue ArgumentError => e
+        # Capture is fire-and-forget, so an invalid listing drops the flags rather than the event.
+        logger.warn("[FEATURE FLAGS] Ignoring send_feature_flags on capture(): #{e.message}")
+        return nil
+      end
+
+      groups, person_properties, group_properties = add_local_person_and_group_properties(
+        groups, options.person_properties, options.group_properties
+      )
+      @feature_flags_poller.get_feature_variants(
+        distinct_id, groups, person_properties, group_properties, options.only_evaluate_locally || false,
+        known_absent: known_absent
+      )
+    end
+
     def add_local_person_and_group_properties(groups, person_properties, group_properties)
       groups, person_properties, group_properties = normalize_flag_evaluation_inputs(
         groups, person_properties, group_properties
       )
 
-      all_group_properties = {}
+      # Group properties without a group key are kept: a filter on that group type still reads them.
+      all_group_properties = group_properties.dup
       groups&.each do |group_name, group_key|
         all_group_properties[group_name] = {
           '$group_key': group_key

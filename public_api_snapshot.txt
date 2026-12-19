@@ -12,18 +12,18 @@ instance_method PostHog::Client#clear()
 instance_method PostHog::Client#dequeue_last_message()
 instance_method PostHog::Client#emails()
 instance_method PostHog::Client#enabled?()
-instance_method PostHog::Client#evaluate_flags(distinct_id, groups: ..., person_properties: ..., group_properties: ..., only_evaluate_locally: ..., disable_geoip: ..., flag_keys: ...)
+instance_method PostHog::Client#evaluate_flags(distinct_id, groups: ..., person_properties: ..., group_properties: ..., only_evaluate_locally: ..., disable_geoip: ..., flag_keys: ..., device_id: ..., person_property_keys_known_absent: ..., group_property_keys_known_absent: ...)
 instance_method PostHog::Client#feature_flags_loaded?()
 instance_method PostHog::Client#flush(timeout: ...)
-instance_method PostHog::Client#get_all_flags(distinct_id, groups: ..., person_properties: ..., group_properties: ..., only_evaluate_locally: ...)
-instance_method PostHog::Client#get_all_flags_and_payloads(distinct_id, groups: ..., person_properties: ..., group_properties: ..., only_evaluate_locally: ...)
-instance_method PostHog::Client#get_feature_flag(key, distinct_id, groups: ..., person_properties: ..., group_properties: ..., only_evaluate_locally: ..., send_feature_flag_events: ...)
-instance_method PostHog::Client#get_feature_flag_payload(key, distinct_id, match_value: ..., groups: ..., person_properties: ..., group_properties: ..., only_evaluate_locally: ...)
-instance_method PostHog::Client#get_feature_flag_result(key, distinct_id, groups: ..., person_properties: ..., group_properties: ..., only_evaluate_locally: ..., send_feature_flag_events: ...)
+instance_method PostHog::Client#get_all_flags(distinct_id, groups: ..., person_properties: ..., group_properties: ..., only_evaluate_locally: ..., device_id: ..., person_property_keys_known_absent: ..., group_property_keys_known_absent: ...)
+instance_method PostHog::Client#get_all_flags_and_payloads(distinct_id, groups: ..., person_properties: ..., group_properties: ..., only_evaluate_locally: ..., device_id: ..., person_property_keys_known_absent: ..., group_property_keys_known_absent: ...)
+instance_method PostHog::Client#get_feature_flag(key, distinct_id, groups: ..., person_properties: ..., group_properties: ..., only_evaluate_locally: ..., send_feature_flag_events: ..., device_id: ..., person_property_keys_known_absent: ..., group_property_keys_known_absent: ...)
+instance_method PostHog::Client#get_feature_flag_payload(key, distinct_id, match_value: ..., groups: ..., person_properties: ..., group_properties: ..., only_evaluate_locally: ..., device_id: ..., person_property_keys_known_absent: ..., group_property_keys_known_absent: ...)
+instance_method PostHog::Client#get_feature_flag_result(key, distinct_id, groups: ..., person_properties: ..., group_properties: ..., only_evaluate_locally: ..., send_feature_flag_events: ..., device_id: ..., person_property_keys_known_absent: ..., group_property_keys_known_absent: ...)
 instance_method PostHog::Client#get_remote_config_payload(flag_key)
 instance_method PostHog::Client#group_identify(attrs)
 instance_method PostHog::Client#identify(attrs)
-instance_method PostHog::Client#is_feature_enabled(flag_key, distinct_id, groups: ..., person_properties: ..., group_properties: ..., only_evaluate_locally: ..., send_feature_flag_events: ...)
+instance_method PostHog::Client#is_feature_enabled(flag_key, distinct_id, groups: ..., person_properties: ..., group_properties: ..., only_evaluate_locally: ..., send_feature_flag_events: ..., device_id: ..., person_property_keys_known_absent: ..., group_property_keys_known_absent: ...)
 instance_method PostHog::Client#queued_messages()
 instance_method PostHog::Client#reload_feature_flags()
 instance_method PostHog::Client#shutdown(timeout: ...)
@@ -46,6 +46,7 @@ constant PostHog::Defaults::Emails::REQUEST_TIMEOUT_SECONDS: Integer
 module PostHog::Defaults::FeatureFlags
 constant PostHog::Defaults::FeatureFlags::FLAG_REQUEST_MAX_RETRIES: Integer
 constant PostHog::Defaults::FeatureFlags::FLAG_REQUEST_TIMEOUT_SECONDS: Integer
+constant PostHog::Defaults::FeatureFlags::MIN_POLLING_INTERVAL_SECONDS: Integer
 constant PostHog::Defaults::FeatureFlags::POLLING_INTERVAL_SECONDS: Integer
 constant PostHog::Defaults::MAX_HASH_SIZE: Integer
 module PostHog::Defaults::Message
@@ -63,24 +64,62 @@ constant PostHog::Defaults::Request::PATH: String
 constant PostHog::Defaults::Request::PORT: Integer
 constant PostHog::Defaults::Request::RETRIES: Integer
 constant PostHog::Defaults::Request::SSL: Boolean
+class PostHog::EmailBatchError < PostHog::EmailError
+instance_method PostHog::EmailBatchError#results()
 class PostHog::EmailError < StandardError
 instance_method PostHog::EmailError#code()
 instance_method PostHog::EmailError#docs_url()
 instance_method PostHog::EmailError#field()
 instance_method PostHog::EmailError#fix()
+instance_method PostHog::EmailError#message_id()
 instance_method PostHog::EmailError#name()
 instance_method PostHog::EmailError#retry_after()
 instance_method PostHog::EmailError#status_code()
+instance_method PostHog::EmailError#warnings()
 instance_method PostHog::EmailError#why()
 class PostHog::Emails
+instance_method PostHog::Emails#batch(recipients:, template_id: ..., template_data: ..., template_key: ..., subject: ..., html: ..., text: ..., from: ..., reply_to: ..., sensitive: ..., tracking: ..., capture_engagement: ..., max_retries: ...)
 instance_method PostHog::Emails#get(message_id)
-instance_method PostHog::Emails#send(to:, template_id: ..., template_data: ..., template_key: ..., subject: ..., html: ..., text: ..., from: ..., reply_to: ..., cc: ..., bcc: ..., attachments: ..., sensitive: ..., tracking: ..., capture_engagement: ..., distinct_id: ..., idempotency_key: ..., max_retries: ...)
+instance_method PostHog::Emails#send(to:, template_id: ..., template_data: ..., template_key: ..., subject: ..., html: ..., text: ..., from: ..., reply_to: ..., cc: ..., bcc: ..., attachments: ..., sensitive: ..., tracking: ..., capture_engagement: ..., headers: ..., tags: ..., distinct_id: ..., idempotency_key: ..., max_retries: ..., scheduled_at: ...)
 class_method PostHog::Emails.logger()
+class PostHog::Emails::BatchEmailResult < Struct
+instance_method PostHog::Emails::BatchEmailResult#error()
+instance_method PostHog::Emails::BatchEmailResult#error=(_)
+instance_method PostHog::Emails::BatchEmailResult#idempotency_key()
+instance_method PostHog::Emails::BatchEmailResult#idempotency_key=(_)
+instance_method PostHog::Emails::BatchEmailResult#index()
+instance_method PostHog::Emails::BatchEmailResult#index=(_)
+instance_method PostHog::Emails::BatchEmailResult#message_id()
+instance_method PostHog::Emails::BatchEmailResult#message_id=(_)
+instance_method PostHog::Emails::BatchEmailResult#replayed()
+instance_method PostHog::Emails::BatchEmailResult#replayed=(_)
+instance_method PostHog::Emails::BatchEmailResult#status()
+instance_method PostHog::Emails::BatchEmailResult#status=(_)
+instance_method PostHog::Emails::BatchEmailResult#to()
+instance_method PostHog::Emails::BatchEmailResult#to=(_)
+class_method PostHog::Emails::BatchEmailResult.[](*arg0)
+class_method PostHog::Emails::BatchEmailResult.inspect()
+class_method PostHog::Emails::BatchEmailResult.keyword_init?()
+class_method PostHog::Emails::BatchEmailResult.members()
+class_method PostHog::Emails::BatchEmailResult.new(*arg0)
+class PostHog::Emails::BatchResult < Struct
+instance_method PostHog::Emails::BatchResult#results()
+instance_method PostHog::Emails::BatchResult#results=(_)
+instance_method PostHog::Emails::BatchResult#warnings()
+instance_method PostHog::Emails::BatchResult#warnings=(_)
+class_method PostHog::Emails::BatchResult.[](*arg0)
+class_method PostHog::Emails::BatchResult.inspect()
+class_method PostHog::Emails::BatchResult.keyword_init?()
+class_method PostHog::Emails::BatchResult.members()
+class_method PostHog::Emails::BatchResult.new(*arg0)
 class PostHog::Emails::SendResult < Struct
 instance_method PostHog::Emails::SendResult#id()
 instance_method PostHog::Emails::SendResult#id=(_)
 instance_method PostHog::Emails::SendResult#replayed()
 instance_method PostHog::Emails::SendResult#replayed=(_)
+instance_method PostHog::Emails::SendResult#scheduled_at()
+instance_method PostHog::Emails::SendResult#scheduled_at=(_)
+instance_method PostHog::Emails::SendResult#status()
 instance_method PostHog::Emails::SendResult#warnings()
 instance_method PostHog::Emails::SendResult#warnings=(_)
 class_method PostHog::Emails::SendResult.[](*arg0)
@@ -188,15 +227,17 @@ class_method PostHog::MCP.derive_session_id_from_conversation(conversation_id)
 class_method PostHog::MCP.derive_session_id_from_mcp_session(mcp_session_id)
 class_method PostHog::MCP.encode_session_id(payload)
 class_method PostHog::MCP.get_more_tools_result()
+class_method PostHog::MCP.input_requests(result)
 class_method PostHog::MCP.instrument(server, client = ..., options: ..., **kwargs)
 class PostHog::MCP::Analytics
 instance_method PostHog::MCP::Analytics#capture(event, properties = ...)
 instance_method PostHog::MCP::Analytics#flush()
 class PostHog::MCP::Client < PostHog::Client
-instance_method PostHog::MCP::Client#capture_initialize(client_name: ..., client_version: ..., protocol_version: ..., parameters: ..., response: ..., duration_ms: ..., distinct_id: ..., session_id: ..., client_user_agent: ..., vendor_client: ..., set_properties: ..., groups: ..., properties: ..., timestamp: ...)
-instance_method PostHog::MCP::Client#capture_missing_capability(context: ..., parameters: ..., protocol_version: ..., distinct_id: ..., session_id: ..., client_user_agent: ..., vendor_client: ..., set_properties: ..., groups: ..., properties: ..., timestamp: ..., llm_model: ..., llm_model_source: ...)
-instance_method PostHog::MCP::Client#capture_tool_call(tool_name, intent: ..., intent_source: ..., parameters: ..., response: ..., duration_ms: ..., is_error: ..., error: ..., error_type: ..., category: ..., tool_description: ..., protocol_version: ..., distinct_id: ..., session_id: ..., client_user_agent: ..., vendor_client: ..., set_properties: ..., groups: ..., properties: ..., timestamp: ..., llm_model: ..., llm_model_source: ..., request_meta: ..., client_name: ...)
-instance_method PostHog::MCP::Client#capture_tools_list(tool_names: ..., parameters: ..., response: ..., duration_ms: ..., is_error: ..., error: ..., error_type: ..., protocol_version: ..., distinct_id: ..., session_id: ..., client_user_agent: ..., vendor_client: ..., set_properties: ..., groups: ..., properties: ..., timestamp: ...)
+instance_method PostHog::MCP::Client#capture_initialize(client_name: ..., client_version: ..., protocol_version: ..., parameters: ..., response: ..., duration_ms: ..., distinct_id: ..., session_id: ..., client_user_agent: ..., vendor_client: ..., set_properties: ..., groups: ..., properties: ..., timestamp: ..., request_meta: ...)
+instance_method PostHog::MCP::Client#capture_input_required(tool_name, input_requests: ..., input_responses: ..., parameters: ..., duration_ms: ..., protocol_version: ..., distinct_id: ..., session_id: ..., client_user_agent: ..., vendor_client: ..., set_properties: ..., groups: ..., properties: ..., timestamp: ..., request_meta: ...)
+instance_method PostHog::MCP::Client#capture_missing_capability(context: ..., parameters: ..., protocol_version: ..., distinct_id: ..., session_id: ..., client_user_agent: ..., vendor_client: ..., set_properties: ..., groups: ..., properties: ..., timestamp: ..., llm_model: ..., llm_model_source: ..., request_meta: ...)
+instance_method PostHog::MCP::Client#capture_tool_call(tool_name, intent: ..., intent_source: ..., parameters: ..., response: ..., duration_ms: ..., is_error: ..., error: ..., error_type: ..., category: ..., tool_description: ..., protocol_version: ..., distinct_id: ..., session_id: ..., client_user_agent: ..., vendor_client: ..., set_properties: ..., groups: ..., properties: ..., timestamp: ..., llm_model: ..., llm_model_source: ..., input_responses: ..., request_meta: ..., client_name: ...)
+instance_method PostHog::MCP::Client#capture_tools_list(tool_names: ..., parameters: ..., response: ..., duration_ms: ..., is_error: ..., error: ..., error_type: ..., protocol_version: ..., distinct_id: ..., session_id: ..., client_user_agent: ..., vendor_client: ..., set_properties: ..., groups: ..., properties: ..., timestamp: ..., request_meta: ...)
 instance_method PostHog::MCP::Client#prepare_tool_call(name, args = ..., input_schema: ...)
 instance_method PostHog::MCP::Client#prepare_tool_list(tools, context: ..., report_missing: ..., capture_model: ...)
 class PostHog::MCP::ContextOptions < Struct
@@ -210,12 +251,12 @@ class_method PostHog::MCP::ContextOptions.new(*arg0)
 constant PostHog::MCP::DEFAULT_CONTEXT_PARAMETER_DESCRIPTION: String
 constant PostHog::MCP::DEFAULT_CONVERSATION_ID_DESCRIPTION: String
 constant PostHog::MCP::DEFAULT_MODEL_PARAMETER_DESCRIPTION: String
-constant PostHog::MCP::EXPERIMENTAL_NOTICE: String
 module PostHog::MCP::Event
 constant PostHog::MCP::Event::CUSTOM: String
 constant PostHog::MCP::Event::EXCEPTION: String
 constant PostHog::MCP::Event::IDENTIFY: String
 constant PostHog::MCP::Event::INITIALIZE: String
+constant PostHog::MCP::Event::INPUT_REQUIRED: String
 constant PostHog::MCP::Event::MISSING_CAPABILITY: String
 constant PostHog::MCP::Event::PROMPTS_LIST: String
 constant PostHog::MCP::Event::PROMPT_GET: String
@@ -236,8 +277,11 @@ class_method PostHog::MCP::ModelOptions.members()
 class_method PostHog::MCP::ModelOptions.new(*arg0)
 class PostHog::MCP::Options
 instance_method PostHog::MCP::Options#before_send()
+instance_method PostHog::MCP::Options#capture_error_messages()
 instance_method PostHog::MCP::Options#capture_model()
 instance_method PostHog::MCP::Options#capture_model_enabled?()
+instance_method PostHog::MCP::Options#capture_parameters()
+instance_method PostHog::MCP::Options#capture_responses()
 instance_method PostHog::MCP::Options#context()
 instance_method PostHog::MCP::Options#context_description()
 instance_method PostHog::MCP::Options#context_enabled?()
@@ -269,6 +313,7 @@ class_method PostHog::MCP::PreparedToolCall.keyword_init?()
 class_method PostHog::MCP::PreparedToolCall.members()
 class_method PostHog::MCP::PreparedToolCall.new(*arg0)
 module PostHog::MCP::Property
+constant PostHog::MCP::Property::CLIENT_CAPABILITIES: String
 constant PostHog::MCP::Property::CLIENT_NAME: String
 constant PostHog::MCP::Property::CLIENT_USER_AGENT: String
 constant PostHog::MCP::Property::CLIENT_VERSION: String
@@ -276,6 +321,9 @@ constant PostHog::MCP::Property::CONVERSATION_ID: String
 constant PostHog::MCP::Property::DURATION_MS: String
 constant PostHog::MCP::Property::ERROR_MESSAGE: String
 constant PostHog::MCP::Property::ERROR_TYPE: String
+constant PostHog::MCP::Property::INPUT_REQUESTS: String
+constant PostHog::MCP::Property::INPUT_REQUEST_METHODS: String
+constant PostHog::MCP::Property::INPUT_RESPONSES: String
 constant PostHog::MCP::Property::INTENT: String
 constant PostHog::MCP::Property::INTENT_SOURCE: String
 constant PostHog::MCP::Property::IS_ERROR: String
@@ -332,8 +380,10 @@ class PostHog::RequiresServerEvaluation < StandardError
 instance_method PostHog::RequiresServerEvaluation#reason()
 class PostHog::SendFeatureFlagsOptions
 instance_method PostHog::SendFeatureFlagsOptions#group_properties()
+instance_method PostHog::SendFeatureFlagsOptions#group_property_keys_known_absent()
 instance_method PostHog::SendFeatureFlagsOptions#only_evaluate_locally()
 instance_method PostHog::SendFeatureFlagsOptions#person_properties()
+instance_method PostHog::SendFeatureFlagsOptions#person_property_keys_known_absent()
 instance_method PostHog::SendFeatureFlagsOptions#to_h()
 class_method PostHog::SendFeatureFlagsOptions.from_hash(hash)
 module PostHog::UnresolvedFlagReason
@@ -408,6 +458,7 @@ class PostHog::Rails::InitConfig
 instance_method PostHog::Rails::InitConfig#api_key=(value)
 instance_method PostHog::Rails::InitConfig#before_send=(value)
 instance_method PostHog::Rails::InitConfig#compress_request=(value)
+instance_method PostHog::Rails::InitConfig#error_tracking=(value)
 instance_method PostHog::Rails::InitConfig#feature_flag_request_timeout_seconds=(value)
 instance_method PostHog::Rails::InitConfig#feature_flags_polling_interval=(value)
 instance_method PostHog::Rails::InitConfig#flag_definition_cache_provider=(value)
