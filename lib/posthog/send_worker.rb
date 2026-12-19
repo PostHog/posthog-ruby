@@ -14,9 +14,6 @@ module PostHog
     include PostHog::Defaults
     include PostHog::Logging
 
-    # @return [Integer] Batches the server accepted.
-    attr_reader :delivered_batches
-
     # public: Creates a new worker
     #
     # The worker continuously takes messages off the queue
@@ -85,6 +82,11 @@ module PostHog
       end
     ensure
       shutdown_transport
+    end
+
+    # @return [Integer] Batches the server accepted.
+    def delivered_batches
+      @lock.synchronize { @delivered_batches }
     end
 
     # Request the worker to send any pending events without waiting for the
