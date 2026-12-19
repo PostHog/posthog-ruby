@@ -253,9 +253,9 @@ module PostHog
         'malformed cache' => proc { |cache| cache.stored_data = { 'flags' => 'invalid' } },
         'cache without flags' => proc { |cache| cache.stored_data = {} }
       }.each do |scenario, configure_provider|
-        it "skips direct fetches and warns on an initial #{scenario}" do
+        it "skips direct fetches without an auth warning on an initial #{scenario}" do
           configure_provider.call(provider)
-          expect(Logging.logger).to receive(:warn).with(/secret_key.*fetch flag definitions/)
+          expect(Logging.logger).not_to receive(:warn).with(/secret_key/)
           client = build_cache_consumer
 
           expect(client.feature_flags_loaded?).to be(false)
@@ -276,6 +276,26 @@ module PostHog
           expect(get_poller(client)._evaluation_snapshot[:property_matching_version]).to eq(2)
           expect(provider.get_call_count).to eq(reads_before_reload + 1)
           expect(provider.on_received_call_count).to eq(0)
+        end
+      end
+
+      it 'logs a cache miss at debug level only' do
+        provider.stored_data = nil
+        expect(Logging.logger).not_to receive(:warn)
+        expect(Logging.logger).not_to receive(:error)
+        client = build_cache_consumer
+
+        expect(client.feature_flags_loaded?).to be(false)
+      end
+
+      {
+        'cache read failure' => proc { |cache| cache.get_error = RuntimeError.new('Redis timeout') },
+        'malformed cache' => proc { |cache| cache.stored_data = { 'flags' => 'invalid' } }
+      }.each do |scenario, configure_provider|
+        it "logs the provider error on a #{scenario}" do
+          configure_provider.call(provider)
+          expect(Logging.logger).to receive(:error).with(/Cache provider get error/)
+          build_cache_consumer
         end
       end
 
@@ -459,7 +479,7 @@ module PostHog
         provider.stored_data = nil
 
         poller.send(:_load_feature_flags)
-        # Flags should be preserved (no emergency fallback since flags exist)
+        # Flags should be preserved (no emergency fallback since definitions are loaded)
         expect(poller.instance_variable_get(:@feature_flags).length).to eq(2)
         # API should have been called only once (during init), not during the second load
         expect(stub).to have_been_requested.once
@@ -548,7 +568,44 @@ module PostHog
         expect(poller.instance_variable_get(:@feature_flags).length).to eq(2)
       end
 
-      it 'falls back to API fetch when flag_definitions raises' do
+      {
+        'cache read failure' => proc { |cache| cache.get_error = RuntimeError.new('Redis timeout') },
+        'cache read NotImplementedError' => proc { |cache| cache.get_error = NotImplementedError.new('todo') },
+        'malformed cache' => proc { |cache| cache.stored_data = { 'flags' => 'invalid' } }
+      }.each do |scenario, configure_provider|
+        it "keeps loaded definitions without a direct fetch on a #{scenario}" do
+          provider.should_fetch_return_value = true
+          stub = stub_request(:get, local_eval_url)
+                 .to_return(status: 200, body: sample_flags_data.to_json)
+          client = create_client_with_cache(provider: provider, stub_api: false)
+          expect(stub).to have_been_requested.once
+
+          provider.should_fetch_return_value = false
+          configure_provider.call(provider)
+          expect(Logging.logger).to receive(:error).with(/Cache provider get error/)
+          client.reload_feature_flags
+
+          expect(stub).to have_been_requested.once
+          expect(client.feature_flags_loaded?).to be(true)
+          expect(get_poller(client).instance_variable_get(:@feature_flags).length).to eq(2)
+        end
+      end
+
+      it 'does not fetch again on a cache miss once a project with zero flags is loaded' do
+        provider.should_fetch_return_value = true
+        stub = stub_request(:get, local_eval_url)
+               .to_return(status: 200, body: { flags: [], group_type_mapping: {}, cohorts: {} }.to_json)
+        client = create_client_with_cache(provider: provider, stub_api: false)
+        expect(client.feature_flags_loaded?).to be(true)
+
+        provider.should_fetch_return_value = false
+        provider.stored_data = nil
+        client.reload_feature_flags
+
+        expect(stub).to have_been_requested.once
+      end
+
+      it 'falls back to API fetch when flag_definitions raises before any definitions load' do
         provider.should_fetch_return_value = false
         provider.get_error = RuntimeError.new('Redis timeout')
 
@@ -583,6 +640,601 @@ module PostHog
 
         expect { client.shutdown }.not_to raise_error
         expect(provider.shutdown_call_count).to eq(1)
+      end
+
+      context 'when a provider method raises an error outside StandardError' do
+        before { allow(Logging.logger).to receive(:error) }
+
+        it 'fetches from the API when should_fetch? raises NotImplementedError' do
+          provider.should_fetch_error = NotImplementedError.new('not yet')
+          stub = stub_request(:get, local_eval_url).to_return(status: 200, body: sample_flags_data.to_json)
+
+          client = create_client_with_cache(provider: provider, stub_api: false)
+
+          expect(stub).to have_been_requested.once
+          expect(client.feature_flags_loaded?).to be(true)
+          expect(Logging.logger).to have_received(:error)
+            .with('[FEATURE FLAGS] Cache provider should_fetch error: NotImplementedError: not yet')
+        end
+
+        it 'treats a flag_definitions NotImplementedError as a cache miss' do
+          provider.should_fetch_return_value = false
+          provider.get_error = NotImplementedError.new('not yet')
+          stub = stub_request(:get, local_eval_url).to_return(status: 200, body: sample_flags_data.to_json)
+
+          client = create_client_with_cache(provider: provider, stub_api: false)
+
+          expect(stub).to have_been_requested.once
+          expect(client.feature_flags_loaded?).to be(true)
+          expect(Logging.logger).to have_received(:error)
+            .with('[FEATURE FLAGS] Cache provider get error: NotImplementedError: not yet')
+        end
+
+        it 'keeps fetched flags in memory when on_flag_definitions_received raises NotImplementedError' do
+          provider.on_received_error = NotImplementedError.new('not yet')
+
+          client = create_client_with_cache(provider: provider)
+
+          expect(get_poller(client).instance_variable_get(:@feature_flags).length).to eq(2)
+          expect(Logging.logger).to have_received(:error)
+            .with('[FEATURE FLAGS] Cache provider store error: NotImplementedError: not yet')
+        end
+
+        it 'still flushes queued events when provider shutdown raises NotImplementedError' do
+          provider.shutdown_error = NotImplementedError.new('not yet')
+          client = create_client_with_cache(provider: provider)
+          expect(client).to receive(:flush).and_call_original
+
+          expect { client.shutdown }.not_to raise_error
+          expect(provider.shutdown_call_count).to eq(1)
+          expect(Logging.logger).to have_received(:error)
+            .with('[FEATURE FLAGS] Cache provider shutdown error: NotImplementedError: not yet')
+        end
+
+        it 'keeps the original error as the cause' do
+          client = create_client_with_cache(provider: provider)
+          provider.get_error = LoadError.new('cannot load redis')
+
+          expect { get_poller(client).send(:_call_cache_provider, :flag_definitions) }.to raise_error(
+            FeatureFlagsPoller::CacheProviderCallError, 'LoadError: cannot load redis'
+          ) { |error| expect(error.cause).to be(provider.get_error) }
+        end
+
+        [SystemExit.new(1), Interrupt.new, SignalException.new('TERM'), NoMemoryError.new('oom'),
+         SystemStackError.new('deep')].each do |error|
+          it "contains #{error.class} as a provider error" do
+            client = create_client_with_cache(provider: provider)
+            provider.get_error = error
+
+            expect { get_poller(client).send(:_call_cache_provider, :flag_definitions) }.to raise_error(
+              FeatureFlagsPoller::CacheProviderCallError, /\A#{error.class}/
+            ) { |raised| expect(raised.cause).to be(error) }
+          end
+        end
+
+        it 'keeps loaded definitions and stays usable when a provider read raises SystemExit' do
+          client = create_client_with_cache(provider: provider)
+          provider.should_fetch_return_value = false
+          provider.get_error = SystemExit.new(1)
+
+          expect { client.reload_feature_flags }.not_to raise_error
+          expect(get_poller(client).instance_variable_get(:@feature_flags).length).to eq(2)
+          expect(Logging.logger).to have_received(:error).with(/Cache provider get error: SystemExit/)
+        end
+
+        it 'logs an error the provider raises after the SDK stopped waiting, without raising it anywhere' do
+          stub_const('PostHog::FeatureFlagsPoller::CACHE_PROVIDER_CALL_TIMEOUT_SECONDS', 0.05)
+          client = create_client_with_cache(provider: provider)
+          release = Queue.new
+          allow(provider).to receive(:flag_definitions) do
+            release.pop
+            raise SystemExit, 1
+          end
+
+          expect { get_poller(client).send(:_call_cache_provider, :flag_definitions) }
+            .to raise_error(FeatureFlagsPoller::CacheProviderCallError, /did not return/)
+          expect do
+            release << true
+            sleep 0.3
+          end.not_to raise_error
+          expect(Logging.logger).to have_received(:error)
+            .with(/Cache provider flag_definitions failed after the SDK stopped waiting: SystemExit/)
+        end
+
+        it 'logs a fatal error raised by provider shutdown after the client stopped waiting' do
+          client = create_client_with_cache(provider: provider)
+          release = Queue.new
+          allow(provider).to receive(:shutdown) do
+            release.pop
+            raise NoMemoryError, 'late'
+          end
+
+          get_poller(client).shutdown_poller(timeout: 0.05)
+          expect do
+            release << true
+            sleep 0.3
+          end.not_to raise_error
+          expect(Logging.logger).to have_received(:error).with(/Cache provider shutdown error: NoMemoryError: late/)
+        end
+      end
+    end
+
+    describe 'cache provider call time limit' do
+      # Blocks the named provider methods until released.
+      let(:hanging_provider_class) do
+        Class.new(MockCacheProvider) do
+          attr_reader :release, :started
+
+          def initialize(*hanging_methods)
+            super()
+            @hanging_methods = hanging_methods
+            @release = Queue.new
+            @started = Queue.new
+            @running = 0
+            @max_running = 0
+            @lock = Mutex.new
+          end
+
+          attr_accessor :hanging_methods
+          attr_reader :max_running
+
+          %i[flag_definitions should_fetch_flag_definitions? on_flag_definitions_received shutdown].each do |name|
+            define_method(name) do |*args|
+              @lock.synchronize { @max_running = [@max_running, @running += 1].max }
+              begin
+                if @hanging_methods.include?(name)
+                  @started << name
+                  @release.pop
+                end
+                super(*args)
+              ensure
+                @lock.synchronize { @running -= 1 }
+              end
+            end
+          end
+        end
+      end
+
+      before do
+        stub_const('PostHog::FeatureFlagsPoller::CACHE_PROVIDER_CALL_TIMEOUT_SECONDS', 0.2)
+        allow(Logging.logger).to receive(:error)
+      end
+
+      after { hanging&.release&.close }
+
+      let(:hanging) { nil }
+
+      def timed
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        yield
+        Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+      end
+
+      it 'does not inherit a running provider call across a fork' do
+        provider = MockCacheProvider.new
+        provider.should_fetch_return_value = false
+        provider.stored_data = sample_flags_data
+        client = create_client_with_cache(provider: provider)
+        poller = get_poller(client)
+        # As the parent looks while a provider call is running when it forks.
+        poller.instance_variable_set(:@cache_provider_call_running, Object.new)
+        allow(Process).to receive(:pid).and_return(Process.pid + 1)
+        calls = provider.get_call_count
+
+        client.reload_feature_flags
+
+        expect(provider.get_call_count).to eq(calls + 1)
+        expect(Logging.logger).not_to have_received(:error).with(/earlier cache provider call/)
+      end
+
+      it 'waits for a provider call that is still within its time limit' do
+        provider = MockCacheProvider.new
+        provider.should_fetch_return_value = false
+        provider.stored_data = sample_flags_data
+        client = create_client_with_cache(provider: provider)
+        poller = get_poller(client)
+        stub = stub_request(:get, local_eval_url).to_return(status: 200, body: sample_flags_data.to_json)
+        started = Queue.new
+        release = Queue.new
+        decisions = 0
+        decisions_lock = Mutex.new
+        allow(provider).to receive(:should_fetch_flag_definitions?).and_wrap_original do |original|
+          first = decisions_lock.synchronize { (decisions += 1) == 1 }
+          if first
+            started << true
+            release.pop(timeout: 2)
+          end
+          original.call
+        end
+
+        slow = Thread.new { poller.send(:_load_feature_flags) }
+        started.pop(timeout: 2)
+        overlapping = Thread.new { poller.send(:_load_feature_flags) }
+        sleep 0.05
+        release << true
+        [slow, overlapping].each { |thread| thread.join(2) }
+
+        expect(decisions).to eq(2)
+        expect(stub).not_to have_been_requested
+        expect(Logging.logger).not_to have_received(:error).with(/should_fetch error/)
+      end
+
+      it 'does not mark a newer provider call as stuck when an older caller times out' do
+        provider = MockCacheProvider.new
+        client = create_client_with_cache(provider: provider)
+        poller = get_poller(client)
+        newer = Object.new
+        poller.instance_variable_set(:@cache_provider_call_running, newer)
+        stale = Object.new
+
+        poller.send(:_abandon_cache_provider_call, stale)
+        poller.send(:_release_cache_provider_call, stale)
+
+        expect(poller.instance_variable_get(:@cache_provider_call_running)).to be(newer)
+        expect(poller.instance_variable_get(:@cache_provider_call_abandoned)).to be(false)
+
+        poller.send(:_abandon_cache_provider_call, newer)
+        expect(poller.instance_variable_get(:@cache_provider_call_abandoned)).to be(true)
+      end
+
+      it 'resets the inherited provider call state once when threads race after a fork' do
+        provider = MockCacheProvider.new
+        client = create_client_with_cache(provider: provider)
+        poller = get_poller(client)
+        poller.instance_variable_set(:@cache_provider_call_running, Object.new)
+        allow(Process).to receive(:pid).and_return(Process.pid + 1)
+        mutexes = Queue.new
+
+        threads = Array.new(8) do
+          Thread.new do
+            poller.send(:_forget_parent_cache_provider_call)
+            mutexes << poller.instance_variable_get(:@cache_provider_call_mutex)
+          end
+        end
+        threads.each(&:join)
+
+        expect(Array.new(8) { mutexes.pop }.uniq.size).to eq(1)
+        expect(poller.instance_variable_get(:@cache_provider_call_running)).to be_nil
+      end
+
+      it 'treats a call as stuck when its caller is interrupted while waiting' do
+        # Long enough that a later call waiting out the stuck one would be noticed.
+        stub_const('PostHog::FeatureFlagsPoller::CACHE_PROVIDER_CALL_TIMEOUT_SECONDS', 5)
+        provider = MockCacheProvider.new
+        provider.should_fetch_return_value = false
+        provider.stored_data = sample_flags_data
+        client = create_client_with_cache(provider: provider)
+        poller = get_poller(client)
+        release = Queue.new
+        allow(provider).to receive(:flag_definitions) { release.pop(timeout: 5) }
+
+        expect { Timeout.timeout(0.05) { poller.send(:_call_cache_provider, :flag_definitions) } }
+          .to raise_error(Timeout::Error)
+
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        expect { poller.send(:_call_cache_provider, :flag_definitions) }
+          .to raise_error(FeatureFlagsPoller::CacheProviderCallError, /earlier cache provider call/)
+        expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 1
+        release << true
+      end
+
+      it 'does not leave the slot claimed when interrupted before the worker starts' do
+        stub_const('PostHog::FeatureFlagsPoller::CACHE_PROVIDER_CALL_TIMEOUT_SECONDS', 5)
+        provider = MockCacheProvider.new
+        client = create_client_with_cache(provider: provider)
+        poller = get_poller(client)
+        claimed = Queue.new
+        resume = Queue.new
+        allow(poller).to receive(:_start_cache_provider_call).and_wrap_original do |original, *args|
+          claimed << true
+          # Busy-wait, so an interrupt that is let through lands here, after the claim and before the worker exists.
+          deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 2
+          sleep 0.001 while resume.empty? && Process.clock_gettime(Process::CLOCK_MONOTONIC) < deadline
+          original.call(*args)
+        end
+
+        # Not a StandardError, like the exception Timeout.timeout raises from a block without a custom class.
+        interrupt = Class.new(Exception) # rubocop:disable Lint/InheritException
+        caller_thread = Thread.new do
+          poller.send(:_call_cache_provider, :flag_definitions)
+        rescue interrupt, StandardError
+          nil
+        end
+        caller_thread.report_on_exception = false
+        claimed.pop(timeout: 2)
+        caller_thread.raise(interrupt)
+        resume << true
+        caller_thread.join(2)
+        allow(poller).to receive(:_start_cache_provider_call).and_call_original
+
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        expect { poller.send(:_call_cache_provider, :flag_definitions) }.not_to raise_error
+        expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 1
+      end
+
+      it 'lets a provider bound its own work with Timeout.timeout' do
+        stub_const('PostHog::FeatureFlagsPoller::CACHE_PROVIDER_CALL_TIMEOUT_SECONDS', 5)
+        provider = MockCacheProvider.new
+        client = create_client_with_cache(provider: provider)
+        poller = get_poller(client)
+        allow(provider).to receive(:flag_definitions) do
+          Timeout.timeout(0.05) { sleep 2 }
+        rescue Timeout::Error
+          :gave_up
+        end
+
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        expect(poller.send(:_call_cache_provider, :flag_definitions)).to eq(:gave_up)
+        expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 1
+      end
+
+      it 'treats a call as stuck when an interrupt held off until its worker started cuts the caller short' do
+        stub_const('PostHog::FeatureFlagsPoller::CACHE_PROVIDER_CALL_TIMEOUT_SECONDS', 5)
+        provider = MockCacheProvider.new
+        client = create_client_with_cache(provider: provider)
+        poller = get_poller(client)
+        release = Queue.new
+        allow(provider).to receive(:flag_definitions) { release.pop(timeout: 5) }
+        claimed = Queue.new
+        resume = Queue.new
+        allow(poller).to receive(:_start_cache_provider_call).and_wrap_original do |original, *args|
+          claimed << true
+          deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 2
+          sleep 0.001 while resume.empty? && Process.clock_gettime(Process::CLOCK_MONOTONIC) < deadline
+          original.call(*args)
+        end
+
+        interrupt = Class.new(Exception) # rubocop:disable Lint/InheritException
+        caller_thread = Thread.new do
+          poller.send(:_call_cache_provider, :flag_definitions)
+        rescue interrupt, StandardError
+          nil
+        end
+        caller_thread.report_on_exception = false
+        claimed.pop(timeout: 2)
+        caller_thread.raise(interrupt)
+        resume << true
+        caller_thread.join(2)
+        allow(poller).to receive(:_start_cache_provider_call).and_call_original
+
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        expect { poller.send(:_call_cache_provider, :flag_definitions) }
+          .to raise_error(FeatureFlagsPoller::CacheProviderCallError, /earlier cache provider call/)
+        expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 1
+        release << true
+      end
+
+      it 'frees the call slot before the caller sees the result' do
+        provider = MockCacheProvider.new
+        provider.should_fetch_return_value = false
+        provider.stored_data = sample_flags_data
+        client = create_client_with_cache(provider: provider)
+        poller = get_poller(client)
+        # Delays the worker's exit, so a slot freed only after the result is
+        # published is still busy when the caller makes its next call.
+        mutex = poller.instance_variable_get(:@cache_provider_call_mutex)
+        allow(mutex).to receive(:synchronize).and_wrap_original do |original, &block|
+          sleep 0.05 unless Thread.current == Thread.main
+          original.call(&block)
+        end
+        calls = provider.get_call_count
+
+        client.reload_feature_flags
+
+        expect(provider.get_call_count).to eq(calls + 1)
+        expect(Logging.logger).not_to have_received(:error).with(/earlier cache provider call/)
+      end
+
+      it 'discards a result the provider returns after the deadline' do
+        provider = MockCacheProvider.new
+        provider.should_fetch_return_value = false
+        provider.stored_data = sample_flags_data
+        client = create_client_with_cache(provider: provider)
+        poller = get_poller(client)
+        provider.stored_data = { 'flags' => [], 'group_type_mapping' => {}, 'cohorts' => {} }
+        read_returned = false
+        allow(provider).to receive(:flag_definitions).and_wrap_original do |original|
+          original.call.tap { read_returned = true }
+        end
+        # Only the worker's clock jumps, and only once the read has returned, so the
+        # read finishes past its deadline while the caller is still waiting.
+        allow(poller).to receive(:monotonic_time).and_wrap_original do |original|
+          now = original.call
+          read_returned && Thread.current != Thread.main ? now + 60 : now
+        end
+
+        client.reload_feature_flags
+
+        expect(read_returned).to be(true)
+        expect(poller.instance_variable_get(:@feature_flags).length).to eq(2)
+        expect(Logging.logger).to have_received(:error).with(/Cache provider get error: .*did not return/)
+      end
+
+      it 'frees the call slot when the worker thread cannot be created' do
+        provider = MockCacheProvider.new
+        provider.should_fetch_return_value = false
+        provider.stored_data = sample_flags_data
+        client = create_client_with_cache(provider: provider)
+        poller = get_poller(client)
+
+        allow(Thread).to receive(:new).and_raise(ThreadError, "can't create Thread")
+        client.reload_feature_flags
+        allow(Thread).to receive(:new).and_call_original
+
+        expect(poller.instance_variable_get(:@cache_provider_call_running)).to be_nil
+        calls = provider.get_call_count
+        client.reload_feature_flags
+        expect(provider.get_call_count).to eq(calls + 1)
+      end
+
+      it 'still flushes queued events when the shutdown thread cannot be created' do
+        client = create_client_with_cache(provider: MockCacheProvider.new)
+        allow(Thread).to receive(:new).and_raise(ThreadError, "can't create Thread")
+        expect(client).to receive(:flush).and_call_original
+
+        expect { client.shutdown }.not_to raise_error
+        expect(Logging.logger).to have_received(:error).with(/Cache provider shutdown error: can't create Thread/)
+      end
+
+      context 'when should_fetch_flag_definitions? hangs' do
+        let(:hanging) { hanging_provider_class.new(:should_fetch_flag_definitions?) }
+
+        it 'fetches from the API after the time limit' do
+          stub = stub_request(:get, local_eval_url).to_return(status: 200, body: sample_flags_data.to_json)
+
+          client = nil
+          elapsed = timed { client = create_client_with_cache(provider: hanging, stub_api: false) }
+
+          expect(elapsed).to be < 2
+          expect(stub).to have_been_requested.once
+          expect(client.feature_flags_loaded?).to be(true)
+          expect(Logging.logger).to have_received(:error).with(/Cache provider should_fetch error: .*did not return/)
+        end
+      end
+
+      context 'when flag_definitions hangs' do
+        let(:hanging) { hanging_provider_class.new(:flag_definitions) }
+
+        it 'does not block client construction beyond the time limit' do
+          hanging.should_fetch_return_value = false
+          hanging.stored_data = sample_flags_data
+          stub = stub_request(:get, local_eval_url).to_return(status: 200, body: sample_flags_data.to_json)
+
+          client = nil
+          elapsed = timed { client = create_client_with_cache(provider: hanging, stub_api: false) }
+
+          expect(elapsed).to be < 2
+          # A timed-out read is a miss: with nothing loaded, the keyed client falls back to the API.
+          expect(stub).to have_been_requested.once
+          expect(client.feature_flags_loaded?).to be(true)
+        end
+
+        it 'keeps loaded definitions and ignores the late result' do
+          hanging.hanging_methods = []
+          hanging.should_fetch_return_value = true
+          stub = stub_request(:get, local_eval_url).to_return(status: 200, body: sample_flags_data.to_json)
+          client = create_client_with_cache(provider: hanging, stub_api: false)
+          poller = get_poller(client)
+
+          hanging.hanging_methods = [:flag_definitions]
+          hanging.should_fetch_return_value = false
+          hanging.stored_data = { 'flags' => [], 'group_type_mapping' => {}, 'cohorts' => {} }
+          elapsed = timed { client.reload_feature_flags }
+
+          expect(elapsed).to be < 2
+          hanging.release << true
+          sleep 0.1 until hanging.get_call_count == 1 && !poller.instance_variable_get(:@cache_provider_call_running)
+          expect(stub).to have_been_requested.once
+          expect(poller.instance_variable_get(:@feature_flags).length).to eq(2)
+          expect(Logging.logger).to have_received(:error).with(/Cache provider get error: .*did not return/)
+        end
+      end
+
+      context 'when on_flag_definitions_received hangs' do
+        let(:hanging) { hanging_provider_class.new(:on_flag_definitions_received) }
+
+        it 'keeps the fetched definitions in memory' do
+          stub_request(:get, local_eval_url).to_return(status: 200, body: sample_flags_data.to_json)
+
+          client = nil
+          elapsed = timed { client = create_client_with_cache(provider: hanging, stub_api: false) }
+
+          expect(elapsed).to be < 2
+          expect(get_poller(client).instance_variable_get(:@feature_flags).length).to eq(2)
+          expect(Logging.logger).to have_received(:error).with(/Cache provider store error: .*did not return/)
+        end
+
+        it 'fails later calls instead of overlapping the abandoned call' do
+          stub = stub_request(:get, local_eval_url).to_return(status: 200, body: sample_flags_data.to_json)
+          client = create_client_with_cache(provider: hanging, stub_api: false)
+          expect(hanging.started.pop).to eq(:on_flag_definitions_received)
+
+          expect { client.reload_feature_flags }.not_to(change { hanging.should_fetch_call_count })
+          expect(hanging.max_running).to eq(1)
+          expect(stub).to have_been_requested.twice
+          expect(Logging.logger).to have_received(:error).with(/Cache provider should_fetch error: .*has not returned/)
+        end
+      end
+
+      context 'when shutdown hangs' do
+        let(:hanging) { hanging_provider_class.new(:shutdown) }
+
+        it 'logs and finishes client shutdown after the time limit' do
+          stub_request(:get, local_eval_url).to_return(status: 200, body: sample_flags_data.to_json)
+          client = create_client_with_cache(provider: hanging, stub_api: false)
+
+          elapsed = timed { client.shutdown }
+
+          expect(elapsed).to be < 2
+          expect(hanging.shutdown_call_count).to eq(0)
+          expect(Logging.logger).to have_received(:error).with(/Cache provider shutdown error: .*did not return/)
+        end
+
+        it 'stops waiting at the client shutdown timeout' do
+          stub_const('PostHog::FeatureFlagsPoller::CACHE_PROVIDER_CALL_TIMEOUT_SECONDS', 30)
+          stub_request(:get, local_eval_url).to_return(status: 200, body: sample_flags_data.to_json)
+          client = create_client_with_cache(provider: hanging, stub_api: false)
+
+          elapsed = timed { client.shutdown(timeout: 0.2) }
+
+          expect(elapsed).to be < 2
+        end
+
+        it 'bounds provider shutdown and event flushing by one shared shutdown timeout' do
+          stub_const('PostHog::FeatureFlagsPoller::CACHE_PROVIDER_CALL_TIMEOUT_SECONDS', 30)
+          stub_request(:get, local_eval_url).to_return(status: 200, body: sample_flags_data.to_json)
+          stub_request(:post, 'https://us.i.posthog.com/batch/').to_return do
+            sleep 0.05
+            { status: 200, body: '{"status":1}' }
+          end
+          client = Client.new(
+            api_key: API_KEY, secret_key: API_KEY, batch_size: 1, flag_definition_cache_provider: hanging
+          )
+          30.times { |i| client.capture(distinct_id: 'u', event: "ev_#{i}") }
+
+          elapsed = timed { expect(client.shutdown(timeout: 0.3)).to be(false) }
+
+          expect(elapsed).to be < 0.5
+        end
+      end
+
+      context 'when an earlier call is still running at shutdown' do
+        let(:hanging) { hanging_provider_class.new(:on_flag_definitions_received) }
+
+        it 'skips provider shutdown and logs it' do
+          stub_request(:get, local_eval_url).to_return(status: 200, body: sample_flags_data.to_json)
+          client = create_client_with_cache(provider: hanging, stub_api: false)
+
+          client.shutdown
+
+          expect(hanging.shutdown_call_count).to eq(0)
+          expect(hanging.max_running).to eq(1)
+          expect(Logging.logger).to have_received(:error).with(/Cache provider shutdown error: .*has not returned/)
+        end
+
+        it 'runs provider shutdown once the earlier call returns within the limit' do
+          stub_const('PostHog::FeatureFlagsPoller::CACHE_PROVIDER_CALL_TIMEOUT_SECONDS', 0.5)
+          stub_request(:get, local_eval_url).to_return(status: 200, body: sample_flags_data.to_json)
+          client = create_client_with_cache(provider: hanging, stub_api: false)
+          Thread.new do
+            sleep 0.1
+            hanging.release << true
+          end
+
+          client.shutdown
+
+          expect(hanging.shutdown_call_count).to eq(1)
+          expect(hanging.max_running).to eq(1)
+        end
+      end
+
+      it 'still reports provider errors raised in the provider thread' do
+        provider.should_fetch_return_value = false
+        provider.get_error = RuntimeError.new('Redis timeout')
+        stub_request(:get, local_eval_url).to_return(status: 200, body: sample_flags_data.to_json)
+
+        create_client_with_cache(provider: provider, stub_api: false)
+        expect(Logging.logger).to have_received(:error).with('[FEATURE FLAGS] Cache provider get error: Redis timeout')
       end
     end
 
