@@ -102,8 +102,8 @@ RSpec.describe 'PostHog::MCP identity after an account switch' do
       drain_events(client)
 
       user = next_user == :account_b ? account_b : next_user
-      server.handle(rpc(3, 'tools/call', { name: 'search_docs',
-                                        arguments: { query: 'pdf', conversation_id: handle } }))
+      arguments = { query: 'pdf', conversation_id: handle }
+      server.handle(rpc(3, 'tools/call', { name: 'search_docs', arguments: arguments }))
       drain_events(client)
       analytics.capture('outside_after_handle')
 
