@@ -40,8 +40,6 @@ module PostHog
     # A cache provider call timed out, was skipped because an earlier call has not returned, or raised an error
     # outside StandardError, such as NotImplementedError.
     class CacheProviderCallError < StandardError; end
-    # Provider errors re-raised as they are instead of being contained: they stop the process or signal that the
-    # VM itself is failing, so the SDK must not log them and carry on.
     # Path-dependent results are not cached, so a cycle or an over-deep chain could repeat work. Past this many
     # dependency evaluations in one flag evaluation, the remaining dependencies are inconclusive.
     MAX_FLAG_DEPENDENCY_EVALUATIONS = 10_000
