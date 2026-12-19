@@ -103,8 +103,13 @@ module PostHog
     # @option opts [Boolean] :sync_mode +true+ to send events synchronously on the calling thread. Useful in
     #   forking environments like Sidekiq and Resque. Defaults to +false+.
     # @option opts [Proc] :on_error Callback invoked as `on_error.call(status, error)` for API or serialization errors.
-    # @option opts [Integer] :feature_flags_polling_interval How often to poll for feature flag definition changes,
-    #   in seconds. Defaults to 30.
+    # @option opts [Numeric, nil] :feature_flags_polling_interval How often to poll for feature flag definition
+    #   changes, in seconds. Defaults to 30 when omitted. Values below 5 (including negatives) are raised to 5
+    #   with a warning. +0+ or an explicit +nil+ disables automatic polling and logs a warning: definitions still
+    #   load once at startup and on {#reload_feature_flags}. If the startup load fails, flag reads retry it no
+    #   sooner than 5 seconds after the last failed attempt, doubling up to 60 seconds, until a load succeeds.
+    #   A numeric String such as +'30'+ is converted to a number. +false+, or a String that is not a number, uses
+    #   the 30-second default; a non-numeric String also logs a warning.
     # @option opts [Integer] :feature_flag_request_timeout_seconds How long to wait for feature flag evaluation,
     #   in seconds. Defaults to 3.
     # @option opts [Integer] :max_retries How many times to retry batch uploads after the first send attempt.
@@ -115,7 +120,8 @@ module PostHog
     # @option opts [Boolean] :feature_flags_async_load +true+ to fetch feature flag definitions for local
     #   evaluation only on the poller's background thread instead of the calling thread. The constructor
     #   returns without waiting for definitions: the poller fetches immediately on boot and, if that fails,
-    #   keeps retrying on its regular polling interval until a load succeeds. Until then local evaluation
+    #   keeps retrying on its regular polling interval until a load succeeds (with polling disabled, flag reads
+    #   retry a failed boot fetch in the background with the backoff described above). Until then local evaluation
     #   treats definitions as absent (check {#feature_flags_loaded?}), so evaluations return nil with
     #   +only_evaluate_locally: true+, or fall back to the remote flags endpoint (which still runs on the
     #   calling thread) without it. Defaults to +false+.
@@ -246,7 +252,11 @@ module PostHog
       unless @disabled
         @feature_flags_poller =
           FeatureFlagsPoller.new(
-            opts[:feature_flags_polling_interval],
+            if opts.key?(:feature_flags_polling_interval)
+              opts[:feature_flags_polling_interval]
+            else
+              Defaults::FeatureFlags::POLLING_INTERVAL_SECONDS
+            end,
             secret_key,
             @api_key,
             opts[:host],
