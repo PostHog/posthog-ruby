@@ -417,7 +417,8 @@ RSpec.describe 'Exit flush' do
     RUBY
 
     expect(status).to be_success, stderr
-    expect(output).to eq(%w[50 0])
+    # CRuby scans the C stack conservatively, so a stray pointer can keep a few unreferenced clients pinned.
+    expect(output.map { |line| Integer(line, 10) }).to match([50, be < 5])
   end
 
   it "logs a failed flush and still sends the other client's event" do
