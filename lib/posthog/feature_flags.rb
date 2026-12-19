@@ -581,13 +581,22 @@ module PostHog
     # @param timeout [Numeric, nil] Maximum seconds to wait for the cache provider shutdown, which is
     #   also bounded by {CACHE_PROVIDER_CALL_TIMEOUT_SECONDS} and may finish after this method returns.
     def shutdown_poller(timeout: nil)
+      start_poller_shutdown&.join(timeout)
+    end
+
+    # Stops polling at once and starts the cache provider shutdown without waiting for it.
+    #
+    # @return [Thread, nil] the thread running the cache provider shutdown, bounded by
+    #   {CACHE_PROVIDER_CALL_TIMEOUT_SECONDS}, or nil without a provider.
+    def start_poller_shutdown
       @shut_down.make_true
       @task&.shutdown
       return unless @flag_definition_cache_provider
 
-      Thread.new { _shutdown_cache_provider }.join(timeout)
+      Thread.new { _shutdown_cache_provider }
     rescue ThreadError => e
       logger.error("[FEATURE FLAGS] Cache provider shutdown error: #{e}")
+      nil
     end
 
     # Class methods

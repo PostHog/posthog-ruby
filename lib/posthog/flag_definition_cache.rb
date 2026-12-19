@@ -47,8 +47,9 @@ module PostHog
   #   Called when the PostHog client shuts down. Release any distributed
   #   locks and clean up resources. If a call the SDK stopped waiting for is
   #   still running 10 seconds after shutdown starts, +shutdown+ is skipped and
-  #   the skip is logged. +Client#shutdown(timeout:)+ stops waiting at its own
-  #   deadline; provider shutdown may then finish after it returns.
+  #   the skip is logged. It runs alongside the client's event and email
+  #   delivery, and +Client#shutdown(timeout:)+ stops waiting for all of them
+  #   at the same deadline; provider shutdown may then finish after it returns.
   #   @return [void]
   #
   # == Time Limit

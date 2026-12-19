@@ -1179,6 +1179,23 @@ module PostHog
 
           expect(elapsed).to be < 2
         end
+
+        it 'bounds provider shutdown and event flushing by one shared shutdown timeout' do
+          stub_const('PostHog::FeatureFlagsPoller::CACHE_PROVIDER_CALL_TIMEOUT_SECONDS', 30)
+          stub_request(:get, local_eval_url).to_return(status: 200, body: sample_flags_data.to_json)
+          stub_request(:post, 'https://us.i.posthog.com/batch/').to_return do
+            sleep 0.05
+            { status: 200, body: '{"status":1}' }
+          end
+          client = Client.new(
+            api_key: API_KEY, secret_key: API_KEY, batch_size: 1, flag_definition_cache_provider: hanging
+          )
+          30.times { |i| client.capture(distinct_id: 'u', event: "ev_#{i}") }
+
+          elapsed = timed { expect(client.shutdown(timeout: 0.3)).to be(false) }
+
+          expect(elapsed).to be < 0.5
+        end
       end
 
       context 'when an earlier call is still running at shutdown' do
