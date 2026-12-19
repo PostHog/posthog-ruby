@@ -49,10 +49,44 @@ module PostHog
     NUMERIC_OPERATORS = %w[gt gte lt lte].freeze
     DATE_OPERATORS = %w[is_date_before is_date_after].freeze
     SEMVER_COMPARISON_OPERATORS = %w[semver_eq semver_neq semver_gt semver_gte semver_lt semver_lte].freeze
+    SEMVER_RANGE_OPERATORS = %w[semver_tilde semver_caret semver_wildcard].freeze
     # Every property-filter operator this SDK evaluates locally.
     LOCAL_OPERATORS = (%w[exact is_not is_set is_not_set icontains not_icontains starts_with not_starts_with
-                          ends_with not_ends_with semver_tilde semver_caret semver_wildcard] +
-                       REGEX_OPERATORS + NUMERIC_OPERATORS + DATE_OPERATORS + SEMVER_COMPARISON_OPERATORS).freeze
+                          ends_with not_ends_with] +
+                       REGEX_OPERATORS + NUMERIC_OPERATORS + DATE_OPERATORS +
+                       SEMVER_COMPARISON_OPERATORS + SEMVER_RANGE_OPERATORS).freeze
+
+    SEMVER_MAX_U64 = (1 << 64) - 1
+    # Unicode White_Space characters trimmed by the flags service (Rust str::trim).
+    # Ruby's String#strip trims NUL and omits non-ASCII Unicode whitespace.
+    SEMVER_WHITESPACE_CLASS = "[\u0009-\u000D\u0020\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]"
+    SEMVER_TRIM_REGEX = /\A#{SEMVER_WHITESPACE_CLASS}+|#{SEMVER_WHITESPACE_CLASS}+\z/
+    SEMVER_INTEGER = '(?:0|[1-9][0-9]*)'
+    SEMVER_PRE_RELEASE_PART = "(?:#{SEMVER_INTEGER}|[0-9]*[A-Za-z-][0-9A-Za-z-]*)".freeze
+    SEMVER_PRE_RELEASE = "#{SEMVER_PRE_RELEASE_PART}(?:\\.#{SEMVER_PRE_RELEASE_PART})*".freeze
+    SEMVER_BUILD = '[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*'
+    SEMVER_VERSION_PATTERN = /\A
+      (#{SEMVER_INTEGER})\.(#{SEMVER_INTEGER})\.(#{SEMVER_INTEGER})
+      (?:-(#{SEMVER_PRE_RELEASE}))?
+      (?:\+(#{SEMVER_BUILD}))?
+    \z/x
+    # A version requirement: a version that may end early, or in wildcard components.
+    SEMVER_REQUIREMENT_PATTERN = /\A
+      (?<major>#{SEMVER_INTEGER})
+      (?:
+        (?<any_minor>\.[xX*](?:\.[xX*])?)
+        |\.(?<minor>#{SEMVER_INTEGER})
+        (?:
+          (?<any_patch>\.[xX*])
+          |\.(?<patch>#{SEMVER_INTEGER})(?:-(?<pre>#{SEMVER_PRE_RELEASE}))?(?:\+#{SEMVER_BUILD})?
+        )?
+      )?
+    \z/x
+    SemverVersion = Struct.new(:major, :minor, :patch, :pre, :build)
+    SemverRequirement = Struct.new(:kind, :major, :minor, :patch, :pre)
+    private_constant :SEMVER_RANGE_OPERATORS, :SEMVER_MAX_U64, :SEMVER_WHITESPACE_CLASS, :SEMVER_TRIM_REGEX,
+                     :SEMVER_INTEGER, :SEMVER_PRE_RELEASE_PART, :SEMVER_PRE_RELEASE, :SEMVER_BUILD,
+                     :SEMVER_VERSION_PATTERN, :SEMVER_REQUIREMENT_PATTERN, :SemverVersion, :SemverRequirement
 
     # @param polling_interval [Numeric, String, false, nil] Seconds between local feature flag definition polls.
     #   +0+ or +nil+ disables automatic polling (definitions still load once at startup and on manual reload, and
@@ -697,116 +731,234 @@ module PostHog
     end
     private_class_method :subtract_years
 
-    # Parse a single semver numeric identifier, rejecting empty, non-digit, or
-    # leading-zero values per semver 2.0.0 §2. `reason` names the owner of the value:
-    # UNSUPPORTED_DEFINITION for a filter value, MISSING_CONTEXT for a value the call passed.
-    def self.parse_semver_numeric(part, reason: UnresolvedFlagReason::UNSUPPORTED_DEFINITION)
-      if part.nil? || part.empty? || part !~ /^\d+$/
-        raise InconclusiveMatchError.new('Invalid semver format', reason: reason)
+    # Convert a semver operand to a valid UTF-8 string, or nil when it cannot parse as semver.
+    def self.semver_operand_string(value)
+      case value
+      when String, Symbol
+        text = value.is_a?(Symbol) ? value.name : value
+        return nil unless text.valid_encoding?
+
+        text.encoding == Encoding::UTF_8 ? text : text.encode(Encoding::UTF_8)
+      when Integer
+        value.to_s
+      when Float
+        value.finite? ? value.to_s : nil
       end
-      # Semver 2.0.0 §2: numeric identifiers MUST NOT include leading zeros.
-      raise InconclusiveMatchError.new('Invalid semver format', reason: reason) if part.length > 1 && part[0] == '0'
-
-      part.to_i
+    rescue EncodingError
+      nil
     end
+    private_class_method :semver_operand_string
 
-    # Parse a semver string into a comparable [major, minor, patch] integer array.
-    # Handles v-prefix, whitespace, pre-release suffixes. Defaults missing components to 0.
-    def self.parse_semver(value, reason: UnresolvedFlagReason::UNSUPPORTED_DEFINITION)
-      raise InconclusiveMatchError.new('Invalid semver format', reason: reason) if value.nil?
-
-      text = value.to_s.strip.sub(/^[vV]/, '')
-
-      raise InconclusiveMatchError.new('Invalid semver format', reason: reason) if text.empty?
-
-      # Strip pre-release and build metadata suffixes
-      text = text.split('-')[0].split('+')[0]
-      parts = text.split('.')
-
-      raise InconclusiveMatchError.new('Invalid semver format', reason: reason) if parts.empty? || parts[0].to_s.empty?
-
-      major = parse_semver_numeric(parts[0], reason: reason)
-      minor = parts.length > 1 ? parse_semver_numeric(parts[1], reason: reason) : 0
-      patch = parts.length > 2 ? parse_semver_numeric(parts[2], reason: reason) : 0
-
-      [major, minor, patch]
+    def self.semver_u64?(digits)
+      stripped = digits.sub(/\A0+/, '')
+      stripped.length <= 20 && stripped.to_i <= SEMVER_MAX_U64
     end
+    private_class_method :semver_u64?
 
-    # Returns bounds for tilde (~) range:
-    # ~X       → >=X.0.0 <(X+1).0.0
-    # ~X.Y     → >=X.Y.0 <X.(Y+1).0
-    # ~X.Y.Z   → >=X.Y.Z <X.(Y+1).0
-    def self.semver_tilde_bounds(value)
-      major, minor, patch = parse_semver(value)
-      lower = [major, minor, patch]
-
-      # Determine how many components were provided
-      text = value.to_s.strip.sub(/^[vV]/, '')
-      text = text.split('-')[0].split('+')[0]
-      component_count = text.split('.').length
-
-      upper = if component_count == 1
-                # Major-only: bump major
-                [major + 1, 0, 0]
-              else
-                # Major.minor or major.minor.patch: bump minor
-                [major, minor + 1, 0]
-              end
-
-      [lower, upper]
+    # Drops one leading lowercase 'v' before trimming Unicode White_Space, matching the flags service.
+    def self.trim_semver(text)
+      stripped = text.start_with?('v') ? text.byteslice(1, text.bytesize - 1) : text
+      stripped.gsub(SEMVER_TRIM_REGEX, '')
     end
+    private_class_method :trim_semver
 
-    # Returns bounds for caret (^) range per semver spec:
-    # ^X.Y.Z where X > 0 → >=X.Y.Z <(X+1).0.0
-    # ^0.Y.Z where Y > 0 → >=0.Y.Z <0.(Y+1).0
-    # ^0.0.Z → >=0.0.Z <0.0.(Z+1)
-    def self.semver_caret_bounds(value)
-      major, minor, patch = parse_semver(value)
-      lower = [major, minor, patch]
+    def self.strip_semver_leading_zeros(part)
+      return part unless part.match?(/\A[0-9]+\z/)
 
-      upper = if major.positive?
-                [major + 1, 0, 0]
-              elsif minor.positive?
-                [0, minor + 1, 0]
-              else
-                [0, 0, patch + 1]
-              end
-
-      [lower, upper]
+      stripped = part.sub(/\A0+/, '')
+      stripped.empty? ? '0' : stripped
     end
+    private_class_method :strip_semver_leading_zeros
 
-    # Returns bounds for wildcard (*) range:
-    # X.* or X → >=X.0.0 <(X+1).0.0
-    # X.Y.* → >=X.Y.0 <X.(Y+1).0
-    def self.semver_wildcard_bounds(value)
-      cleaned = value.to_s.strip.sub(/^[vV]/, '').gsub('*', '').chomp('.')
-      parts = cleaned.split('.').reject(&:empty?)
+    def self.canonical_semver(version)
+      suffix_index = version.index(/[-+]/)
+      core = suffix_index ? version[0, suffix_index] : version
+      suffix = suffix_index ? version[suffix_index..] : ''
+      parts = core.empty? ? [''] : core.split('.', -1).map { |part| strip_semver_leading_zeros(part) }
+      parts << '0' while parts.length < 3
+      "#{parts.join('.')}#{suffix}"
+    end
+    private_class_method :canonical_semver
 
-      if parts.empty?
-        raise InconclusiveMatchError.new('Invalid semver wildcard format',
-                                         reason: UnresolvedFlagReason::UNSUPPORTED_DEFINITION)
-      end
+    # Parse a version the way the flags service does, or nil when it is not a valid semver.
+    def self.parse_semver_version(value)
+      text = semver_operand_string(value)
+      return nil if text.nil?
 
-      numeric = parts.map do |part|
-        parse_semver_numeric(part)
-      rescue InconclusiveMatchError
-        raise InconclusiveMatchError.new('Invalid semver wildcard format',
-                                         reason: UnresolvedFlagReason::UNSUPPORTED_DEFINITION)
-      end
+      match = SEMVER_VERSION_PATTERN.match(canonical_semver(trim_semver(text)))
+      return nil unless match
 
-      major = numeric[0]
-      case numeric.length
-      when 1
-        [[major, 0, 0], [major + 1, 0, 0]]
-      when 2
-        minor = numeric[1]
-        [[major, minor, 0], [major, minor + 1, 0]]
-      else
-        minor = numeric[1]
-        patch = numeric[2]
-        [[major, minor, patch], [major, minor, patch + 1]]
+      major_s, minor_s, patch_s, pre, build = match.captures
+      return nil unless semver_u64?(major_s) && semver_u64?(minor_s) && semver_u64?(patch_s)
+
+      SemverVersion.new(major_s.to_i, minor_s.to_i, patch_s.to_i, pre || '', build || '')
+    end
+    private_class_method :parse_semver_version
+
+    # Order pre-releases per SemVer 2.0.0: a release sorts above each of its pre-releases,
+    # numeric identifiers compare numerically and sort below alphanumeric identifiers.
+    def self.semver_pre_release_key(pre)
+      return [1] if pre.empty?
+
+      [
+        0,
+        pre.split('.', -1).map do |part|
+          part.match?(/\A[0-9]+\z/) ? [0, part.length, part] : [1, part]
+        end
+      ]
+    end
+    private_class_method :semver_pre_release_key
+
+    # Order build metadata per the Rust semver crate (used by the flags service):
+    # empty metadata sorts below non-empty; dot-separated identifiers compare numeric parts
+    # numerically (breaking ties by original length) and sort them below non-numeric parts.
+    def self.semver_build_key(build)
+      return [] if build.empty?
+
+      build.split('.', -1).map do |part|
+        if part.match?(/\A[0-9]+\z/)
+          digits = part.sub(/\A0+/, '')
+          [0, digits.length, digits, part.length]
+        else
+          [1, part]
+        end
       end
     end
+    private_class_method :semver_build_key
+
+    def self.semver_version_key(version)
+      [
+        version.major,
+        version.minor,
+        version.patch,
+        semver_pre_release_key(version.pre),
+        semver_build_key(version.build)
+      ]
+    end
+    private_class_method :semver_version_key
+
+    def self.parse_semver_requirement(text, kind)
+      return SemverRequirement.new('wildcard', nil, nil, nil, '') if kind.nil? && %w[* x X].include?(text)
+
+      match = SEMVER_REQUIREMENT_PATTERN.match(text)
+      return nil unless match
+
+      major_s = match[:major]
+      minor_s = match[:minor]
+      patch_s = match[:patch]
+      return nil unless [major_s, minor_s, patch_s].compact.all? { |number| semver_u64?(number) }
+
+      if kind.nil?
+        # Without a wildcard token the flags service reads a bare version as a caret range.
+        kind = match[:any_minor] || match[:any_patch] ? 'wildcard' : 'caret'
+      end
+
+      SemverRequirement.new(
+        kind,
+        major_s.to_i,
+        minor_s&.to_i,
+        patch_s&.to_i,
+        match[:pre] || ''
+      )
+    end
+    private_class_method :parse_semver_requirement
+
+    def self.semver_in_range?(version, requirement)
+      return true if requirement.major.nil?
+      return false unless version.major == requirement.major
+
+      if requirement.kind == 'wildcard'
+        return (requirement.minor.nil? || version.minor == requirement.minor) &&
+               (requirement.patch.nil? || version.patch == requirement.patch) &&
+               version.pre == requirement.pre
+      end
+
+      reached = (semver_pre_release_key(version.pre) <=> semver_pre_release_key(requirement.pre)) >= 0
+      if requirement.kind == 'tilde'
+        return false if !requirement.minor.nil? && version.minor != requirement.minor
+        return version.patch > requirement.patch if !requirement.patch.nil? && version.patch != requirement.patch
+
+        return reached
+      end
+
+      # A caret range keeps the leftmost non-zero component.
+      return true if requirement.minor.nil?
+
+      if requirement.patch.nil?
+        return requirement.major.positive? ? version.minor >= requirement.minor : version.minor == requirement.minor
+      end
+
+      if requirement.major.positive?
+        return version.minor > requirement.minor if version.minor != requirement.minor
+        return version.patch > requirement.patch if version.patch != requirement.patch
+      elsif requirement.minor.positive?
+        return false if version.minor != requirement.minor
+        return version.patch > requirement.patch if version.patch != requirement.patch
+      elsif version.minor != requirement.minor || version.patch != requirement.patch
+        return false
+      end
+
+      reached
+    end
+    private_class_method :semver_in_range?
+
+    def self.semver_satisfies?(version, requirement)
+      return false unless semver_in_range?(version, requirement)
+
+      # A pre-release matches only a range that names a pre-release of the same version.
+      version.pre.empty? ||
+        (!requirement.pre.empty? &&
+          version.major == requirement.major &&
+          version.minor == requirement.minor &&
+          version.patch == requirement.patch)
+    end
+    private_class_method :semver_satisfies?
+
+    # Parse a semver condition/filter value into a version sort key (for comparison operators)
+    # or a SemverRequirement (for range operators), raising UNSUPPORTED_DEFINITION on invalid filters.
+    def self.parse_semver_filter(operator, value)
+      if SEMVER_COMPARISON_OPERATORS.include?(operator)
+        parsed = parse_semver_version(value)
+        if parsed.nil?
+          raise InconclusiveMatchError.new('Invalid semver format',
+                                           reason: UnresolvedFlagReason::UNSUPPORTED_DEFINITION)
+        end
+        return semver_version_key(parsed)
+      end
+
+      requirement =
+        if operator == 'semver_wildcard'
+          text = semver_operand_string(value)
+          if text
+            trimmed = trim_semver(text)
+            normalized = if trimmed.empty?
+                           ''
+                         else
+                           trimmed.split('.', -1).map { |part| strip_semver_leading_zeros(part) }.join('.')
+                         end
+            parse_semver_requirement(normalized.tr('*', 'x'), nil)
+          end
+        else
+          parsed = parse_semver_version(value)
+          if parsed
+            SemverRequirement.new(
+              operator.delete_prefix('semver_'),
+              parsed.major,
+              parsed.minor,
+              parsed.patch,
+              parsed.pre
+            )
+          end
+        end
+
+      if requirement.nil?
+        message = operator == 'semver_wildcard' ? 'Invalid semver wildcard format' : 'Invalid semver format'
+        raise InconclusiveMatchError.new(message, reason: UnresolvedFlagReason::UNSUPPORTED_DEFINITION)
+      end
+
+      requirement
+    end
+    private_class_method :parse_semver_filter
 
     # Service legacy classifies the entire filter, not individual array members.
     def self.boolean_like?(value)
@@ -967,35 +1119,31 @@ module PostHog
           override_date > parsed_date
         end
       when *SEMVER_COMPARISON_OPERATORS
-        flag_parsed = parse_semver(value, reason: UnresolvedFlagReason::UNSUPPORTED_DEFINITION)
-        override_parsed = parse_semver(override_value, reason: UnresolvedFlagReason::MISSING_CONTEXT)
+        flag_key = parse_semver_filter(operator, value)
+        override_parsed = parse_semver_version(override_value)
+        return false if override_parsed.nil?
 
+        override_key = semver_version_key(override_parsed)
         case operator
         when 'semver_eq'
-          override_parsed == flag_parsed
+          override_key == flag_key
         when 'semver_neq'
-          override_parsed != flag_parsed
+          override_key != flag_key
         when 'semver_gt'
-          (override_parsed <=> flag_parsed) == 1
+          (override_key <=> flag_key) == 1
         when 'semver_gte'
-          (override_parsed <=> flag_parsed) >= 0
+          (override_key <=> flag_key) >= 0
         when 'semver_lt'
-          (override_parsed <=> flag_parsed) == -1
+          (override_key <=> flag_key) == -1
         when 'semver_lte'
-          (override_parsed <=> flag_parsed) <= 0
+          (override_key <=> flag_key) <= 0
         end
-      when 'semver_tilde'
-        lower, upper = semver_tilde_bounds(value)
-        override_parsed = parse_semver(override_value, reason: UnresolvedFlagReason::MISSING_CONTEXT)
-        (override_parsed <=> lower) >= 0 && (override_parsed <=> upper) == -1
-      when 'semver_caret'
-        lower, upper = semver_caret_bounds(value)
-        override_parsed = parse_semver(override_value, reason: UnresolvedFlagReason::MISSING_CONTEXT)
-        (override_parsed <=> lower) >= 0 && (override_parsed <=> upper) == -1
-      when 'semver_wildcard'
-        lower, upper = semver_wildcard_bounds(value)
-        override_parsed = parse_semver(override_value, reason: UnresolvedFlagReason::MISSING_CONTEXT)
-        (override_parsed <=> lower) >= 0 && (override_parsed <=> upper) == -1
+      when *SEMVER_RANGE_OPERATORS
+        requirement = parse_semver_filter(operator, value)
+        override_parsed = parse_semver_version(override_value)
+        return false if override_parsed.nil?
+
+        semver_satisfies?(override_parsed, requirement)
       else
         raise InconclusiveMatchError.new("Unknown operator: #{operator}",
                                          reason: UnresolvedFlagReason::UNSUPPORTED_DEFINITION)
@@ -1046,14 +1194,8 @@ module PostHog
         parse_numeric_filter(value)
       when *DATE_OPERATORS
         parse_date_filter(value)
-      when *SEMVER_COMPARISON_OPERATORS
-        parse_semver(value, reason: UnresolvedFlagReason::UNSUPPORTED_DEFINITION)
-      when 'semver_tilde'
-        semver_tilde_bounds(value)
-      when 'semver_caret'
-        semver_caret_bounds(value)
-      when 'semver_wildcard'
-        semver_wildcard_bounds(value)
+      when *SEMVER_COMPARISON_OPERATORS, *SEMVER_RANGE_OPERATORS
+        parse_semver_filter(operator, value)
       end
     end
 

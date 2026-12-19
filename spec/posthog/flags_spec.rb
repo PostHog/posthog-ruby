@@ -2235,7 +2235,6 @@ module PostHog
       ['an invalid date filter and context', 'is_date_after', 'not-a-date', { key: 'nope' },
        UnresolvedFlagReason::UNSUPPORTED_DEFINITION],
       ['an invalid semver filter', 'semver_gt', 'x.y', { key: '1.2.3' }, UnresolvedFlagReason::UNSUPPORTED_DEFINITION],
-      ['an invalid context semver', 'semver_gt', '1.2.3', { key: 'x.y' }, UnresolvedFlagReason::MISSING_CONTEXT],
       ['an invalid semver filter and context', 'semver_gt', 'x.y', { key: 'a.b' },
        UnresolvedFlagReason::UNSUPPORTED_DEFINITION],
       ['an invalid semver filter and a missing property', 'semver_gt', 'x.y', {},
@@ -2244,8 +2243,13 @@ module PostHog
        UnresolvedFlagReason::UNSUPPORTED_DEFINITION],
       ['an invalid wildcard filter and context', 'semver_wildcard', '1x.*', { key: 'a.b' },
        UnresolvedFlagReason::UNSUPPORTED_DEFINITION],
-      ['an invalid context semver for a range', 'semver_tilde', '1.2.3', { key: 'x' },
-       UnresolvedFlagReason::MISSING_CONTEXT],
+      ['a negative semver filter', 'semver_gte', '-1.0.0', { key: '1.2.3' }, UnresolvedFlagReason::UNSUPPORTED_DEFINITION],
+      ['a negative tilde filter', 'semver_tilde', '-1.2', { key: '1.2.3' }, UnresolvedFlagReason::UNSUPPORTED_DEFINITION],
+      ['a bare plus semver filter', 'semver_caret', '+', { key: '1.2.3' }, UnresolvedFlagReason::UNSUPPORTED_DEFINITION],
+      ['a semver filter with empty prerelease', 'semver_eq', '1.2.3-', { key: '1.2.3' },
+       UnresolvedFlagReason::UNSUPPORTED_DEFINITION],
+      ['a semver filter with non-ASCII digits', 'semver_gt', "\u0661\u0662.0.0", { key: '1.2.3' },
+       UnresolvedFlagReason::UNSUPPORTED_DEFINITION],
       ['a regex the server must evaluate', 'regex', '\bfoo', { key: 'foo' }, UnresolvedFlagReason::UNSUPPORTED_DEFINITION],
       ['a regex the server must evaluate and a missing property', 'regex', '\bfoo', {},
        UnresolvedFlagReason::UNSUPPORTED_DEFINITION],
@@ -2261,6 +2265,132 @@ module PostHog
         expect_unresolved(InconclusiveMatchError, reason) do
           FeatureFlagsPoller.match_property(property, property_values)
         end
+      end
+    end
+
+    [
+      ['an invalid context semver', 'semver_gt', '1.2.3', { key: 'x.y' }],
+      ['an invalid context semver for semver_neq', 'semver_neq', '1.2.3', { key: 'not-a-version' }],
+      ['an invalid context semver for a range', 'semver_tilde', '1.2.3', { key: 'x' }],
+      ['a negative number as context semver', 'semver_gt', '1.2.3', { key: -5 }],
+      ['a context semver that is only a pre-release', 'semver_eq', '1.2.3', { key: '-beta' }],
+      ['a context semver that is only build metadata', 'semver_lte', '1.2.3', { key: '+build' }],
+      ['a bare plus as context semver', 'semver_lte', '1.2.3', { key: '+' }],
+      ['a plus-minus as context semver', 'semver_lte', '1.2.3', { key: '+-1' }],
+      ['a negative number as context semver for a range', 'semver_caret', '1.2.3', { key: '-1' }],
+      ['a negative number as context semver for a wildcard', 'semver_wildcard', '1.*', { key: -1 }],
+      ['non-ASCII digits as context semver', 'semver_gt', '1.0.0', { key: "\u0661\u0662.0.0" }]
+    ].each do |cause, operator, value, property_values|
+      it "resolves locally to false for #{cause}" do
+        property = { key: 'key', operator: operator, value: value }
+
+        expect(FeatureFlagsPoller.match_property(property, property_values)).to be(false)
+      end
+    end
+
+    it 'resolves invalid property semvers locally without hitting /flags or calling on_error' do
+      errors = []
+      stub_request(:get, 'https://us.i.posthog.com/flags/definitions?token=testsecret&send_cohorts=true')
+        .to_return(
+          status: 200,
+          body: {
+            flags: [
+              {
+                id: 1,
+                name: 'Semver flag',
+                key: 'semver-flag',
+                active: true,
+                filters: {
+                  groups: [
+                    {
+                      properties: [{ key: 'version', type: 'person', value: '3.8.0', operator: 'semver_gte' }],
+                      rollout_percentage: 100
+                    }
+                  ]
+                }
+              },
+              {
+                id: 2,
+                name: 'Bad semver filter',
+                key: 'semver-bad-filter',
+                active: true,
+                filters: {
+                  groups: [
+                    {
+                      properties: [{ key: 'version', type: 'person', value: '-1.0.0', operator: 'semver_gt' }],
+                      rollout_percentage: 100
+                    }
+                  ]
+                }
+              }
+            ],
+            group_type_mapping: {},
+            cohorts: {}
+          }.to_json,
+          headers: { 'Content-Type' => 'application/json' }
+        )
+
+      semver_client = Client.new(
+        api_key: API_KEY,
+        personal_api_key: 'test_personal_api_key',
+        feature_flags_polling_interval: 0,
+        on_error: ->(status, msg) { errors << [status, msg] },
+        test_mode: true
+      )
+
+      begin
+        [
+          -5, '-beta', :'-beta', "1.2.\xFF".b.to_sym, '+build', '+', 'not-a-version', "\u0661\u0662.0.0"
+        ].each do |bad_version|
+          expect(
+            semver_client.get_feature_flag(
+              'semver-flag',
+              'user-1',
+              person_properties: { version: bad_version },
+              send_feature_flag_events: false
+            )
+          ).to be(false)
+
+          evaluated = semver_client.evaluate_flags(
+            'user-1',
+            person_properties: { version: bad_version },
+            only_evaluate_locally: true
+          )
+          expect(evaluated.get_flag('semver-flag')).to be(false)
+          expect(evaluated.unresolved_flags).to eq('semver-bad-filter' => UnresolvedFlagReason::UNSUPPORTED_DEFINITION)
+        end
+
+        [
+          ['3.08', true],
+          [:'3.08', true],
+          ['v4', true],
+          [:v4, true],
+          ['3.8.0', true],
+          [:'3.8.0', true],
+          ['3.7.9', false],
+          [:'3.7.9', false]
+        ].each do |version_value, expected|
+          expect(
+            semver_client.get_feature_flag(
+              'semver-flag',
+              'user-1',
+              person_properties: { version: version_value },
+              send_feature_flag_events: false
+            )
+          ).to be(expected)
+
+          evaluated = semver_client.evaluate_flags(
+            'user-1',
+            person_properties: { version: version_value },
+            only_evaluate_locally: true
+          )
+          expect(evaluated.get_flag('semver-flag')).to be(expected)
+        end
+
+        expect(errors).to be_empty
+        expect(WebMock).not_to have_requested(:post, %r{/flags})
+      ensure
+        semver_client.shutdown
       end
     end
 
