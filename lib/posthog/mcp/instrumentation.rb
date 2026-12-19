@@ -181,6 +181,7 @@ module PostHog
         if virtual_tool?(name)
           # Run the gem's own handler so validation, in-flight tracking and
           # cancellation behave exactly as for any other tool; only the event differs.
+          safely { prime_session(request, anchored, hold_custom_events: minted) }
           begin
             result = yield
           rescue StandardError
@@ -388,6 +389,7 @@ module PostHog
 
       def record_missing_capability(name, arguments, request, conversation_id)
         session_id = prepare_request(request, conversation_id: conversation_id)
+        release_custom_events(session_id)
         event = base_event(EventType::MCP_MISSING_CAPABILITY, session_id, request)
         event.delete('duration')
         event['resource_name'] = name
