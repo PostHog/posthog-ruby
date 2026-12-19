@@ -87,4 +87,32 @@ RSpec.describe 'PostHog::MCP identity after an account switch' do
     expect(event[:properties]['$set']).to eq('email' => 'a@example.com', 'plan' => 'team')
     expect(event[:properties]['$groups']).to eq('organization' => 'org-a')
   end
+
+  { 'returns nil' => nil, 'raises' => :raise, 'resolves another account' => :account_b }.each do |outcome, next_user|
+    it "keeps an out-of-call capture anonymous after an echoed handle #{outcome}" do
+      user = account_a.merge(groups: { organization: 'org-a' })
+      identify = lambda do |_request|
+        raise 'lookup failed' if user == :raise
+
+        user
+      end
+      analytics = PostHog::MCP.instrument(server, client, identify: identify)
+      first = server.handle(rpc(2, 'tools/call', { name: 'search_docs', arguments: { query: 'csv' } }))
+      handle = JSON.parse(first[:result][:content].last[:text])['conversation_id']
+      drain_events(client)
+
+      user = next_user == :account_b ? account_b : next_user
+      server.handle(rpc(3, 'tools/call', { name: 'search_docs',
+                                        arguments: { query: 'pdf', conversation_id: handle } }))
+      drain_events(client)
+      analytics.capture('outside_after_handle')
+
+      event = events_named(drain_events(client), 'outside_after_handle').first
+      expect(event[:properties]['$session_id']).to eq(PostHog::MCP.tracking_data(server).session_id)
+      expect(event[:distinct_id]).to eq(event[:properties]['$session_id'])
+      expect(event[:properties]['$process_person_profile']).to be(false)
+      expect(event[:properties]).not_to have_key('$set')
+      expect(event[:properties]).not_to have_key('$groups')
+    end
+  end
 end
