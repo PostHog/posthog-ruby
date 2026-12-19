@@ -161,6 +161,26 @@ RSpec.describe PostHog::Rails::Logs::Setup do
 
       described_class.shutdown
     end
+
+    it 'forwards an explicit timeout to the provider' do
+      provider = double('provider')
+      described_class.instance_variable_set(:@provider, provider)
+      expect(provider).to receive(:shutdown).with(timeout: 1.5)
+
+      described_class.shutdown(timeout: 1.5)
+    end
+
+    it 'does not raise when the provider and the logger both raise' do
+      provider = double('provider')
+      allow(provider).to receive(:shutdown).and_raise('export failed')
+      described_class.instance_variable_set(:@provider, provider)
+      logger = instance_double(Logger)
+      allow(logger).to receive(:warn).and_raise('closed stream')
+      PostHog::Logging.logger = logger
+
+      expect { described_class.shutdown }.not_to raise_error
+      expect(provider).to have_received(:shutdown)
+    end
   end
 
   describe '.build_rate_limiter' do

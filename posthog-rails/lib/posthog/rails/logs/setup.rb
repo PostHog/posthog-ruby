@@ -18,10 +18,9 @@ module PostHog
       #
       # @api private
       module Setup
-        # Bounds the at_exit flush. Without a timeout, the batch processor
-        # joins its worker thread unbounded and the exporter retries each
-        # batch with backoff — during an outage that can eat the whole
-        # SIGTERM grace period and starve the events client of its flush.
+        # Bounds a shutdown called without a timeout. Otherwise the batch processor
+        # joins its worker unbounded and the exporter retries with backoff, which
+        # can eat the whole SIGTERM grace period during an outage.
         SHUTDOWN_TIMEOUT_SECONDS = 2
 
         class << self
@@ -84,7 +83,7 @@ module PostHog
             Notifications.reset
             @provider&.shutdown(timeout: timeout)
           rescue StandardError => e
-            logger.warn("Error shutting down PostHog Logs: #{e.message}")
+            safe_warn("Error shutting down PostHog Logs: #{e.message}")
           end
 
           # Remembers the api_key/host the PostHog client was initialized with
@@ -258,6 +257,13 @@ module PostHog
 
           def logger
             PostHog::Logging.logger
+          end
+
+          # Shutdown runs from at_exit, where a logger that raises would change the exit status.
+          def safe_warn(message)
+            logger.warn(message)
+          rescue StandardError
+            nil
           end
         end
       end
