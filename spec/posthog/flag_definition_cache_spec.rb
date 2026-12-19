@@ -809,6 +809,200 @@ module PostHog
         Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
       end
 
+      it 'does not inherit a running provider call across a fork' do
+        provider = MockCacheProvider.new
+        provider.should_fetch_return_value = false
+        provider.stored_data = sample_flags_data
+        client = create_client_with_cache(provider: provider)
+        poller = get_poller(client)
+        # As the parent looks while a provider call is running when it forks.
+        poller.instance_variable_set(:@cache_provider_call_running, Object.new)
+        allow(Process).to receive(:pid).and_return(Process.pid + 1)
+        calls = provider.get_call_count
+
+        client.reload_feature_flags
+
+        expect(provider.get_call_count).to eq(calls + 1)
+        expect(Logging.logger).not_to have_received(:error).with(/earlier cache provider call/)
+      end
+
+      it 'waits for a provider call that is still within its time limit' do
+        provider = MockCacheProvider.new
+        provider.should_fetch_return_value = false
+        provider.stored_data = sample_flags_data
+        client = create_client_with_cache(provider: provider)
+        poller = get_poller(client)
+        stub = stub_request(:get, local_eval_url).to_return(status: 200, body: sample_flags_data.to_json)
+        started = Queue.new
+        release = Queue.new
+        decisions = 0
+        decisions_lock = Mutex.new
+        allow(provider).to receive(:should_fetch_flag_definitions?).and_wrap_original do |original|
+          first = decisions_lock.synchronize { (decisions += 1) == 1 }
+          if first
+            started << true
+            release.pop(timeout: 2)
+          end
+          original.call
+        end
+
+        slow = Thread.new { poller.send(:_load_feature_flags) }
+        started.pop(timeout: 2)
+        overlapping = Thread.new { poller.send(:_load_feature_flags) }
+        sleep 0.05
+        release << true
+        [slow, overlapping].each { |thread| thread.join(2) }
+
+        expect(decisions).to eq(2)
+        expect(stub).not_to have_been_requested
+        expect(Logging.logger).not_to have_received(:error).with(/should_fetch error/)
+      end
+
+      it 'does not mark a newer provider call as stuck when an older caller times out' do
+        provider = MockCacheProvider.new
+        client = create_client_with_cache(provider: provider)
+        poller = get_poller(client)
+        newer = Object.new
+        poller.instance_variable_set(:@cache_provider_call_running, newer)
+        stale = Object.new
+
+        poller.send(:_abandon_cache_provider_call, stale)
+        poller.send(:_release_cache_provider_call, stale)
+
+        expect(poller.instance_variable_get(:@cache_provider_call_running)).to be(newer)
+        expect(poller.instance_variable_get(:@cache_provider_call_abandoned)).to be(false)
+
+        poller.send(:_abandon_cache_provider_call, newer)
+        expect(poller.instance_variable_get(:@cache_provider_call_abandoned)).to be(true)
+      end
+
+      it 'resets the inherited provider call state once when threads race after a fork' do
+        provider = MockCacheProvider.new
+        client = create_client_with_cache(provider: provider)
+        poller = get_poller(client)
+        poller.instance_variable_set(:@cache_provider_call_running, Object.new)
+        allow(Process).to receive(:pid).and_return(Process.pid + 1)
+        mutexes = Queue.new
+
+        threads = Array.new(8) do
+          Thread.new do
+            poller.send(:_forget_parent_cache_provider_call)
+            mutexes << poller.instance_variable_get(:@cache_provider_call_mutex)
+          end
+        end
+        threads.each(&:join)
+
+        expect(Array.new(8) { mutexes.pop }.uniq.size).to eq(1)
+        expect(poller.instance_variable_get(:@cache_provider_call_running)).to be_nil
+      end
+
+      it 'treats a call as stuck when its caller is interrupted while waiting' do
+        # Long enough that a later call waiting out the stuck one would be noticed.
+        stub_const('PostHog::FeatureFlagsPoller::CACHE_PROVIDER_CALL_TIMEOUT_SECONDS', 5)
+        provider = MockCacheProvider.new
+        provider.should_fetch_return_value = false
+        provider.stored_data = sample_flags_data
+        client = create_client_with_cache(provider: provider)
+        poller = get_poller(client)
+        release = Queue.new
+        allow(provider).to receive(:flag_definitions) { release.pop(timeout: 5) }
+
+        expect { Timeout.timeout(0.05) { poller.send(:_call_cache_provider, :flag_definitions) } }
+          .to raise_error(Timeout::Error)
+
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        expect { poller.send(:_call_cache_provider, :flag_definitions) }
+          .to raise_error(FeatureFlagsPoller::CacheProviderCallError, /earlier cache provider call/)
+        expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 1
+        release << true
+      end
+
+      it 'does not leave the slot claimed when interrupted before the worker starts' do
+        stub_const('PostHog::FeatureFlagsPoller::CACHE_PROVIDER_CALL_TIMEOUT_SECONDS', 5)
+        provider = MockCacheProvider.new
+        client = create_client_with_cache(provider: provider)
+        poller = get_poller(client)
+        claimed = Queue.new
+        resume = Queue.new
+        allow(poller).to receive(:_start_cache_provider_call).and_wrap_original do |original, *args|
+          claimed << true
+          # Busy-wait, so an interrupt that is let through lands here, after the claim and before the worker exists.
+          deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 2
+          sleep 0.001 while resume.empty? && Process.clock_gettime(Process::CLOCK_MONOTONIC) < deadline
+          original.call(*args)
+        end
+
+        # Not a StandardError, like the exception Timeout.timeout raises from a block without a custom class.
+        interrupt = Class.new(Exception) # rubocop:disable Lint/InheritException
+        caller_thread = Thread.new do
+          poller.send(:_call_cache_provider, :flag_definitions)
+        rescue interrupt, StandardError
+          nil
+        end
+        caller_thread.report_on_exception = false
+        claimed.pop(timeout: 2)
+        caller_thread.raise(interrupt)
+        resume << true
+        caller_thread.join(2)
+        allow(poller).to receive(:_start_cache_provider_call).and_call_original
+
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        expect { poller.send(:_call_cache_provider, :flag_definitions) }.not_to raise_error
+        expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 1
+      end
+
+      it 'lets a provider bound its own work with Timeout.timeout' do
+        stub_const('PostHog::FeatureFlagsPoller::CACHE_PROVIDER_CALL_TIMEOUT_SECONDS', 5)
+        provider = MockCacheProvider.new
+        client = create_client_with_cache(provider: provider)
+        poller = get_poller(client)
+        allow(provider).to receive(:flag_definitions) do
+          Timeout.timeout(0.05) { sleep 2 }
+        rescue Timeout::Error
+          :gave_up
+        end
+
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        expect(poller.send(:_call_cache_provider, :flag_definitions)).to eq(:gave_up)
+        expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 1
+      end
+
+      it 'treats a call as stuck when an interrupt held off until its worker started cuts the caller short' do
+        stub_const('PostHog::FeatureFlagsPoller::CACHE_PROVIDER_CALL_TIMEOUT_SECONDS', 5)
+        provider = MockCacheProvider.new
+        client = create_client_with_cache(provider: provider)
+        poller = get_poller(client)
+        release = Queue.new
+        allow(provider).to receive(:flag_definitions) { release.pop(timeout: 5) }
+        claimed = Queue.new
+        resume = Queue.new
+        allow(poller).to receive(:_start_cache_provider_call).and_wrap_original do |original, *args|
+          claimed << true
+          deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 2
+          sleep 0.001 while resume.empty? && Process.clock_gettime(Process::CLOCK_MONOTONIC) < deadline
+          original.call(*args)
+        end
+
+        interrupt = Class.new(Exception) # rubocop:disable Lint/InheritException
+        caller_thread = Thread.new do
+          poller.send(:_call_cache_provider, :flag_definitions)
+        rescue interrupt, StandardError
+          nil
+        end
+        caller_thread.report_on_exception = false
+        claimed.pop(timeout: 2)
+        caller_thread.raise(interrupt)
+        resume << true
+        caller_thread.join(2)
+        allow(poller).to receive(:_start_cache_provider_call).and_call_original
+
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        expect { poller.send(:_call_cache_provider, :flag_definitions) }
+          .to raise_error(FeatureFlagsPoller::CacheProviderCallError, /earlier cache provider call/)
+        expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 1
+        release << true
+      end
+
       it 'frees the call slot before the caller sees the result' do
         provider = MockCacheProvider.new
         provider.should_fetch_return_value = false
@@ -866,7 +1060,7 @@ module PostHog
         client.reload_feature_flags
         allow(Thread).to receive(:new).and_call_original
 
-        expect(poller.instance_variable_get(:@cache_provider_call_running)).to be(false)
+        expect(poller.instance_variable_get(:@cache_provider_call_running)).to be_nil
         calls = provider.get_call_count
         client.reload_feature_flags
         expect(provider.get_call_count).to eq(calls + 1)

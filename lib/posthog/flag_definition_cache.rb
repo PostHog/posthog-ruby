@@ -55,9 +55,12 @@ module PostHog
   #
   # The SDK calls one method at a time, each on its own thread, and waits up to
   # 10 seconds for it. After that it stops waiting and treats the call as an
-  # error, as below; a result returned later is ignored. While a call the SDK
-  # stopped waiting for is still running, later calls are skipped and treated as
-  # errors too, so they never overlap it.
+  # error, as below; a result returned later is ignored. A call that overlaps
+  # one still within its limit, such as a manual reload during a poll, waits
+  # for it within its own 10 seconds. While a call the SDK stopped waiting for
+  # is still running, later calls are skipped and treated as errors, so they
+  # never overlap it. A forked child doesn't inherit a call running in the
+  # parent.
   #
   # == Error Handling
   #

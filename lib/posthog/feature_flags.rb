@@ -127,7 +127,10 @@ module PostHog
       FlagDefinitionCacheProvider.validate!(@flag_definition_cache_provider) if @flag_definition_cache_provider
       @cache_provider_call_mutex = Mutex.new
       @cache_provider_call_finished = ConditionVariable.new
-      @cache_provider_call_running = false
+      @cache_provider_call_running = nil
+      @cache_provider_call_abandoned = false
+      @cache_provider_call_pid = Process.pid
+      @cache_provider_fork_mutex = Mutex.new
 
       @task =
         Concurrent::TimerTask.new(
@@ -2272,45 +2275,31 @@ module PostHog
     # provider error ever propagates past the SDK's fallbacks.
     def _call_cache_provider(method_name, *args, wait_for_idle: false)
       deadline = monotonic_time + CACHE_PROVIDER_CALL_TIMEOUT_SECONDS
-      @cache_provider_call_mutex.synchronize do
-        while @cache_provider_call_running
-          remaining = deadline - monotonic_time
-          unless wait_for_idle && remaining.positive?
-            raise CacheProviderCallError, 'an earlier cache provider call has not returned'
-          end
-
-          @cache_provider_call_finished.wait(@cache_provider_call_mutex, remaining)
-        end
-        raise CacheProviderCallError, 'an earlier cache provider call has not returned' if monotonic_time >= deadline
-
-        @cache_provider_call_running = true
-      end
-
+      _forget_parent_cache_provider_call
+      call_token = Object.new
       results = Thread::Queue.new
+      # Claiming the slot and starting the worker that frees it happen with interrupts such as Timeout.timeout held
+      # off, so an interrupt can't leave the slot claimed with no worker to free it. Waiting for an earlier call
+      # inside still takes them, so a caller can be cut short there.
+      outcome = nil
+      started = false
       begin
-        Thread.new do
-          outcome = [nil, nil]
+        Thread.handle_interrupt(Object => :never) do
+          _claim_cache_provider_call(call_token, deadline, wait_for_idle)
           begin
-            outcome = [@flag_definition_cache_provider.public_send(method_name, *args), nil]
-          rescue Exception => e # rubocop:disable Lint/RescueException -- every provider error is contained
-            outcome = [nil, e]
-          ensure
-            if monotonic_time >= deadline
-              # The caller stopped waiting, so nobody else will see this error.
-              _log_late_cache_provider_error(method_name, outcome[1]) if outcome[1]
-              outcome = nil
-            end
-            # Freed before the result is published, so the caller's next call doesn't find the slot busy.
-            _release_cache_provider_call
-            results << outcome
+            _start_cache_provider_call(call_token, deadline, results, method_name, args)
+            started = true
+          rescue StandardError
+            _release_cache_provider_call(call_token)
+            raise
           end
         end
-      rescue StandardError
-        _release_cache_provider_call
-        raise
+        outcome = results.pop(timeout: [deadline - monotonic_time, 0].max)
+      ensure
+        # Also when the caller is cut short, such as by Timeout.timeout around a reload, including by an interrupt
+        # held off until the worker started, so later calls skip the stuck call rather than each waiting for it.
+        _abandon_cache_provider_call(call_token) if started && outcome.nil?
       end
-
-      outcome = results.pop(timeout: [deadline - monotonic_time, 0].max)
       if outcome.nil?
         raise CacheProviderCallError,
               "#{method_name} did not return within #{CACHE_PROVIDER_CALL_TIMEOUT_SECONDS} seconds"
@@ -2324,6 +2313,51 @@ module PostHog
       end
     end
 
+    def _claim_cache_provider_call(call_token, deadline, wait_for_idle)
+      @cache_provider_call_mutex.synchronize do
+        while @cache_provider_call_running
+          remaining = deadline - monotonic_time
+          # A call still within its own limit is waited for, so overlapping reloads and polls take turns. One the SDK
+          # already gave up on is stuck, so only shutdown waits for it.
+          unless remaining.positive? && (wait_for_idle || !@cache_provider_call_abandoned)
+            raise CacheProviderCallError, 'an earlier cache provider call has not returned'
+          end
+
+          Thread.handle_interrupt(Object => :immediate) do
+            @cache_provider_call_finished.wait(@cache_provider_call_mutex, remaining)
+          end
+        end
+        raise CacheProviderCallError, 'an earlier cache provider call has not returned' if monotonic_time >= deadline
+
+        @cache_provider_call_running = call_token
+        @cache_provider_call_abandoned = false
+      end
+    end
+
+    def _start_cache_provider_call(call_token, deadline, results, method_name, args)
+      Thread.new do
+        outcome = [nil, nil]
+        begin
+          # The worker inherits the caller's held-off interrupts; the provider gets them back, so its own
+          # Timeout.timeout still works.
+          outcome = Thread.handle_interrupt(Object => :immediate) do
+            [@flag_definition_cache_provider.public_send(method_name, *args), nil]
+          end
+        rescue Exception => e # rubocop:disable Lint/RescueException -- every provider error is contained
+          outcome = [nil, e]
+        ensure
+          if monotonic_time >= deadline
+            # The caller stopped waiting, so nobody else will see this error.
+            _log_late_cache_provider_error(method_name, outcome[1]) if outcome[1]
+            outcome = nil
+          end
+          # Freed before the result is published, so the caller's next call doesn't find the slot busy.
+          _release_cache_provider_call(call_token)
+          results << outcome
+        end
+      end
+    end
+
     def _log_late_cache_provider_error(method_name, error)
       logger.error(
         "[FEATURE FLAGS] Cache provider #{method_name} failed after the SDK stopped waiting: " \
@@ -2333,10 +2367,38 @@ module PostHog
       nil
     end
 
-    def _release_cache_provider_call
+    # Marks the caller's own call as stuck. By the time the caller gave up, that call may have ended and another
+    # started, which must not be marked.
+    def _abandon_cache_provider_call(call_token)
       @cache_provider_call_mutex.synchronize do
-        @cache_provider_call_running = false
+        @cache_provider_call_abandoned = true if @cache_provider_call_running.equal?(call_token)
         @cache_provider_call_finished.broadcast
+      end
+    end
+
+    def _release_cache_provider_call(call_token)
+      @cache_provider_call_mutex.synchronize do
+        next unless @cache_provider_call_running.equal?(call_token)
+
+        @cache_provider_call_running = nil
+        @cache_provider_call_abandoned = false
+        @cache_provider_call_finished.broadcast
+      end
+    end
+
+    # A forked child inherits the parent's call state, but not the thread that would clear it. Only the thread that
+    # forked survives in the child, so the parent's lock is free there; the fork lock makes one thread reset the state.
+    def _forget_parent_cache_provider_call
+      return if @cache_provider_call_pid == Process.pid
+
+      @cache_provider_fork_mutex.synchronize do
+        next if @cache_provider_call_pid == Process.pid
+
+        @cache_provider_call_mutex = Mutex.new
+        @cache_provider_call_finished = ConditionVariable.new
+        @cache_provider_call_running = nil
+        @cache_provider_call_abandoned = false
+        @cache_provider_call_pid = Process.pid
       end
     end
 
