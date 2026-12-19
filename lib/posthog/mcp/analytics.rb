@@ -63,7 +63,7 @@ module PostHog
         flushed = client.flush(timeout: FLUSH_TIMEOUT_SECONDS)
         if flushed == false
           Log.warn(data.options,
-                   "PostHog client flush did not finish within #{FLUSH_TIMEOUT_SECONDS}s")
+                   "PostHog client flush did not finish within #{FLUSH_TIMEOUT_SECONDS}s or an upload failed")
         end
         nil
       rescue StandardError => e

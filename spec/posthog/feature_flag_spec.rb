@@ -5822,7 +5822,16 @@ module PostHog
       ).to_return(status: 200, body: { flags: [] }.to_json)
     end
 
+    # Clients left running keep polling and leak definitions requests into later examples.
+    after { @clients&.each(&:shutdown) }
+
+    def track(client)
+      (@clients ||= []) << client
+      client
+    end
+
     def timer_task_interval(client)
+      track(client)
       poller = client.instance_variable_get(:@feature_flags_poller)
       poller.instance_variable_get(:@task).execution_interval
     end
@@ -5840,6 +5849,390 @@ module PostHog
       )
 
       expect(timer_task_interval(client)).to eq(15)
+    end
+
+    it 'raises a positive interval below the minimum to 5 seconds with a warning' do
+      expect(PostHog::Logging.logger).to receive(:warn).with(/below the minimum; raised to 5 seconds/).once
+
+      client = Client.new(
+        api_key: API_KEY, secret_key: API_KEY, test_mode: true,
+        feature_flags_polling_interval: 1
+      )
+
+      expect(timer_task_interval(client)).to eq(5)
+    end
+
+    it 'raises a negative interval to 5 seconds with a warning' do
+      expect(PostHog::Logging.logger).to receive(:warn).with(/below the minimum; raised to 5 seconds/).once
+
+      client = Client.new(
+        api_key: API_KEY, secret_key: API_KEY, test_mode: true,
+        feature_flags_polling_interval: -10
+      )
+
+      expect(timer_task_interval(client)).to eq(5)
+    end
+
+    it 'coerces a numeric string interval like the 30-second default' do
+      client = Client.new(
+        api_key: API_KEY, secret_key: API_KEY, test_mode: true,
+        feature_flags_polling_interval: '30'
+      )
+
+      expect(timer_task_interval(client)).to eq(30.0)
+    end
+
+    it 'applies the minimum to a numeric string interval' do
+      expect(PostHog::Logging.logger).to receive(:warn).with(/below the minimum; raised to 5 seconds/).once
+
+      client = Client.new(
+        api_key: API_KEY, secret_key: API_KEY, test_mode: true,
+        feature_flags_polling_interval: '1'
+      )
+
+      expect(timer_task_interval(client)).to eq(5)
+    end
+
+    it "disables polling for '0' and 0.0 like 0" do
+      expect(Concurrent::TimerTask).not_to receive(:new)
+
+      ['0', 0.0].each do |value|
+        client = track(Client.new(api_key: API_KEY, secret_key: API_KEY, test_mode: true,
+                                  feature_flags_polling_interval: value))
+
+        expect(client.instance_variable_get(:@feature_flags_poller).instance_variable_get(:@task)).to be_nil
+      end
+    end
+
+    it 'uses the 30-second default for false without a warning' do
+      expect(PostHog::Logging.logger).not_to receive(:warn)
+
+      client = Client.new(
+        api_key: API_KEY, secret_key: API_KEY, test_mode: true,
+        feature_flags_polling_interval: false
+      )
+
+      expect(timer_task_interval(client)).to eq(30)
+    end
+
+    it 'uses the 30-second default with a warning for a non-numeric string' do
+      expect(PostHog::Logging.logger).to receive(:warn)
+        .with(/"soon" is not a number; using the default 30 seconds/).once
+
+      client = Client.new(
+        api_key: API_KEY, secret_key: API_KEY, test_mode: true,
+        feature_flags_polling_interval: 'soon'
+      )
+
+      expect(timer_task_interval(client)).to eq(30)
+    end
+
+    it 'does not raise for a string or false interval without local evaluation' do
+      ['30', 'soon', false].each do |value|
+        client = track(Client.new(api_key: API_KEY, test_mode: true, feature_flags_polling_interval: value))
+
+        expect(client).to be_a(Client)
+      end
+    end
+
+    it 'does not warn about the interval when local evaluation is disabled' do
+      expect(PostHog::Logging.logger).not_to receive(:warn)
+
+      [1, 'soon'].each do |value|
+        track(Client.new(api_key: API_KEY, test_mode: true, feature_flags_polling_interval: value))
+      end
+    end
+
+    it 'keeps the minimum interval without a warning' do
+      expect(PostHog::Logging.logger).not_to receive(:warn)
+
+      client = Client.new(
+        api_key: API_KEY, secret_key: API_KEY, test_mode: true,
+        feature_flags_polling_interval: 5
+      )
+
+      expect(timer_task_interval(client)).to eq(5)
+    end
+
+    [0, nil].each do |disable_value|
+      context "when set to #{disable_value.inspect}" do
+        let(:definitions_endpoint) { 'https://us.i.posthog.com/flags/definitions?token=testsecret&send_cohorts=true' }
+        let(:polling_interval) { disable_value }
+
+        def build_client(**opts)
+          track(
+            Client.new(
+              api_key: API_KEY, secret_key: API_KEY, test_mode: true,
+              feature_flags_polling_interval: polling_interval, **opts
+            )
+          )
+        end
+
+        it 'loads definitions once without scheduling a polling task' do
+          expect(Concurrent::TimerTask).not_to receive(:new)
+
+          client = build_client
+
+          expect(client.instance_variable_get(:@feature_flags_poller).instance_variable_get(:@task)).to be_nil
+          expect(client.feature_flags_loaded?).to be(true)
+          expect(WebMock).to have_requested(:get, definitions_endpoint).once
+          client.shutdown
+        end
+
+        it 'still fetches on manual reload' do
+          client = build_client
+
+          client.reload_feature_flags
+
+          expect(WebMock).to have_requested(:get, definitions_endpoint).twice
+          client.shutdown
+        end
+
+        it 'evaluates locally and keeps definitions after a failed manual reload without starting a timer' do
+          beta_flag = {
+            id: 1, key: 'beta-ui', active: true,
+            filters: { groups: [{ properties: [], rollout_percentage: 100 }] }
+          }
+          stub_request(:get, definitions_endpoint).to_return(status: 200, body: { flags: [beta_flag] }.to_json)
+
+          client = build_client
+          expect(client.get_feature_flag('beta-ui', 'user-1', only_evaluate_locally: true)).to be(true)
+
+          stub_request(:get, definitions_endpoint).to_return(status: 503, body: 'error')
+          expect(Concurrent::TimerTask).not_to receive(:new)
+          client.reload_feature_flags
+
+          expect(client.get_feature_flag('beta-ui', 'user-1', only_evaluate_locally: true)).to be(true)
+          expect(client.instance_variable_get(:@feature_flags_poller).instance_variable_get(:@task)).to be_nil
+          client.shutdown
+        end
+
+        it 'does not schedule a polling task after a quota-limited load' do
+          stub_request(:get, definitions_endpoint).to_return(status: 402, body: { error: 'quota' }.to_json)
+          expect(Concurrent::TimerTask).not_to receive(:new)
+
+          client = build_client
+          client.reload_feature_flags
+
+          expect(client.feature_flags_loaded?).to be(false)
+          expect(WebMock).to have_requested(:get, definitions_endpoint).twice
+          client.shutdown
+        end
+
+        it 'logs once that polling is disabled and names reload_feature_flags' do
+          expect(PostHog::Logging.logger).to receive(:warn)
+            .with(/automatic flag definition polling is disabled.*reload_feature_flags/i).once
+
+          build_client.shutdown
+        end
+
+        context 'when the initial load fails' do
+          let(:now) { [1000.0] }
+
+          before do
+            allow(Process).to receive(:clock_gettime).and_call_original
+            allow(Process).to receive(:clock_gettime).with(Process::CLOCK_MONOTONIC) { now[0] }
+            stub_request(:get, definitions_endpoint).to_return(status: 500, body: 'error')
+          end
+
+          let(:beta_flag) do
+            { id: 1, key: 'beta-ui', active: true, filters: { groups: [{ properties: [], rollout_percentage: 100 }] } }
+          end
+
+          def read_flag(client)
+            client.get_feature_flag('beta-feature', 'some-user', only_evaluate_locally: true)
+          end
+
+          def advance(seconds)
+            now[0] += seconds
+          end
+
+          # The monotonic clock is stubbed here, so `eventually` cannot time out; poll a bounded number of times.
+          def wait_until
+            200.times do
+              return if yield
+
+              sleep 0.01
+            end
+            raise 'condition not met within 2 seconds'
+          end
+
+          it 'retries on flag reads with a 5s backoff that doubles up to 60s' do
+            client = build_client
+
+            20.times { read_flag(client) }
+            expect(WebMock).to have_requested(:get, definitions_endpoint).once
+
+            # Each pair is [seconds to advance, total requests expected after one read].
+            [[4.9, 1], [0.1, 2], [9.9, 2], [0.1, 3], [20, 4], [40, 5], [59.9, 5], [0.1, 6], [60, 7]]
+              .each do |seconds, requests|
+                advance(seconds)
+                read_flag(client)
+                expect(WebMock).to have_requested(:get, definitions_endpoint).times(requests)
+              end
+            client.shutdown
+          end
+
+          it 'does not limit manual reloads by the backoff, and a successful load ends read retries' do
+            client = build_client
+
+            client.reload_feature_flags
+            expect(WebMock).to have_requested(:get, definitions_endpoint).twice
+
+            stub_request(:get, definitions_endpoint).to_return(status: 200, body: { flags: [] }.to_json)
+            client.reload_feature_flags
+            expect(client.feature_flags_loaded?).to be(true)
+
+            stub_request(:get, definitions_endpoint).to_return(status: 402, body: { error: 'quota' }.to_json)
+            client.reload_feature_flags
+            expect(client.feature_flags_loaded?).to be(false)
+
+            advance(3600)
+            read_flag(client)
+            expect(WebMock).to have_requested(:get, definitions_endpoint).times(4)
+            client.shutdown
+          end
+
+          it 'does not start a second retry while one is already in flight' do
+            client = build_client
+            started = Queue.new
+            release = Queue.new
+            stub_request(:get, definitions_endpoint).to_return do
+              started << true
+              release.pop
+              { status: 500, body: 'error' }
+            end
+
+            advance(5)
+            in_flight_read = Thread.new { read_flag(client) }
+            started.pop
+            read_flag(client)
+            release << true
+            in_flight_read.join
+
+            expect(WebMock).to have_requested(:get, definitions_endpoint).twice
+            client.shutdown
+          end
+
+          it 'retries a failed background initial load on reads with async_load, without blocking the read' do
+            attempts = Concurrent::AtomicFixnum.new(0)
+            release = Queue.new
+            stub_request(:get, definitions_endpoint).to_return do
+              if attempts.increment == 1
+                { status: 503, body: 'unavailable' }
+              else
+                release.pop
+                { status: 200, body: { flags: [] }.to_json }
+              end
+            end
+
+            client = build_client(feature_flags_async_load: true)
+            wait_until { attempts.value == 1 }
+            poller = client.instance_variable_get(:@feature_flags_poller)
+            retry_mutex = poller.instance_variable_get(:@initial_load_retry_mutex)
+            wait_until { retry_mutex.synchronize { poller.instance_variable_get(:@loads_in_flight).zero? } }
+            expect(client.feature_flags_loaded?).to be(false)
+
+            advance(4.9)
+            read_flag(client)
+            expect(attempts.value).to eq(1)
+
+            advance(0.1)
+            expect(Timeout.timeout(2) { read_flag(client) }).to be_nil
+            wait_until { attempts.value == 2 }
+            release << true
+            wait_until { client.feature_flags_loaded? }
+
+            advance(3600)
+            read_flag(client)
+            expect(attempts.value).to eq(2)
+            client.shutdown
+          end
+
+          it 'retries on evaluate_flags reads and evaluates locally once a retry succeeds' do
+            client = build_client
+            expect(client.evaluate_flags('user-1', only_evaluate_locally: true).get_flag('beta-ui')).to be_nil
+
+            stub_request(:get, definitions_endpoint).to_return(status: 200, body: { flags: [beta_flag] }.to_json)
+            advance(5)
+
+            expect(client.evaluate_flags('user-1', only_evaluate_locally: true).get_flag('beta-ui')).to be(true)
+            expect(WebMock).to have_requested(:get, definitions_endpoint).twice
+            client.shutdown
+          end
+
+          it 'retries after a quota-limited initial load and recovers via get_all_flags once quota is restored' do
+            stub_request(:get, definitions_endpoint).to_return(status: 402, body: { error: 'quota' }.to_json)
+            client = build_client
+            expect(client.get_all_flags('user-1', only_evaluate_locally: true)).to eq({})
+
+            stub_request(:get, definitions_endpoint).to_return(status: 200, body: { flags: [beta_flag] }.to_json)
+            advance(5)
+
+            expect(client.get_all_flags('user-1', only_evaluate_locally: true)).to eq({ 'beta-ui' => true })
+            expect(WebMock).to have_requested(:get, definitions_endpoint).twice
+            client.shutdown
+          end
+
+          it 'resets an in-flight load inherited from a forked parent so reads in the child retry' do
+            parent_pid = Process.pid
+            client = build_client
+            poller = client.instance_variable_get(:@feature_flags_poller)
+            # A fork while the parent's load is in flight leaves the counter set with no thread to clear it.
+            poller.instance_variable_get(:@initial_load_retry_mutex).synchronize do
+              poller.instance_variable_set(:@loads_in_flight, 1)
+            end
+            allow(Process).to receive(:pid).and_return(parent_pid + 1)
+
+            stub_request(:get, definitions_endpoint).to_return(status: 200, body: { flags: [beta_flag] }.to_json)
+            advance(5)
+
+            expect(client.evaluate_flags('user-1', only_evaluate_locally: true).get_flag('beta-ui')).to be(true)
+            expect(WebMock).to have_requested(:get, definitions_endpoint).twice
+            client.shutdown
+          end
+
+          it 'stops retrying on reads once a read-triggered retry succeeds' do
+            client = build_client
+
+            stub_request(:get, definitions_endpoint).to_return(status: 200, body: { flags: [] }.to_json)
+            advance(5)
+            read_flag(client)
+            expect(client.feature_flags_loaded?).to be(true)
+            expect(WebMock).to have_requested(:get, definitions_endpoint).twice
+
+            advance(3600)
+            read_flag(client)
+            expect(WebMock).to have_requested(:get, definitions_endpoint).twice
+            client.shutdown
+          end
+        end
+
+        it 'skips the background initial load when shutdown runs before it starts' do
+          queued = []
+          allow(Concurrent::Promises).to receive(:future) do |&block|
+            queued << block
+            Concurrent::Promises.fulfilled_future(nil)
+          end
+
+          client = build_client(feature_flags_async_load: true)
+          client.shutdown
+          expect(queued.size).to eq(1)
+          queued.each(&:call)
+
+          expect(WebMock).not_to have_requested(:get, definitions_endpoint)
+        end
+
+        it 'loads definitions once in the background with async_load' do
+          expect(Concurrent::TimerTask).not_to receive(:new)
+
+          client = build_client(feature_flags_async_load: true)
+
+          eventually { expect(client.feature_flags_loaded?).to be(true) }
+          expect(WebMock).to have_requested(:get, definitions_endpoint).once
+          client.shutdown
+        end
+      end
     end
   end
 end

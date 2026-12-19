@@ -68,6 +68,7 @@ module PostHog
     end
 
     it 'resets tracking on an automatic background refresh' do
+      stub_const('PostHog::Defaults::FeatureFlags::MIN_POLLING_INTERVAL_SECONDS', 0)
       refresh_allowed = Queue.new
       requests = Concurrent::AtomicFixnum.new(0)
       stub_request(:get, definitions_endpoint).to_return do

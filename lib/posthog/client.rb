@@ -103,8 +103,13 @@ module PostHog
     # @option opts [Boolean] :sync_mode +true+ to send events synchronously on the calling thread. Useful in
     #   forking environments like Sidekiq and Resque. Defaults to +false+.
     # @option opts [Proc] :on_error Callback invoked as `on_error.call(status, error)` for API or serialization errors.
-    # @option opts [Integer] :feature_flags_polling_interval How often to poll for feature flag definition changes,
-    #   in seconds. Defaults to 30.
+    # @option opts [Numeric, nil] :feature_flags_polling_interval How often to poll for feature flag definition
+    #   changes, in seconds. Defaults to 30 when omitted. Values below 5 (including negatives) are raised to 5
+    #   with a warning. +0+ or an explicit +nil+ disables automatic polling and logs a warning: definitions still
+    #   load once at startup and on {#reload_feature_flags}. If the startup load fails, flag reads retry it no
+    #   sooner than 5 seconds after the last failed attempt, doubling up to 60 seconds, until a load succeeds.
+    #   A numeric String such as +'30'+ is converted to a number. +false+, or a String that is not a number, uses
+    #   the 30-second default; a non-numeric String also logs a warning.
     # @option opts [Integer] :feature_flag_request_timeout_seconds How long to wait for feature flag evaluation,
     #   in seconds. Defaults to 3.
     # @option opts [Integer] :max_retries How many times to retry batch uploads after the first send attempt.
@@ -115,7 +120,8 @@ module PostHog
     # @option opts [Boolean] :feature_flags_async_load +true+ to fetch feature flag definitions for local
     #   evaluation only on the poller's background thread instead of the calling thread. The constructor
     #   returns without waiting for definitions: the poller fetches immediately on boot and, if that fails,
-    #   keeps retrying on its regular polling interval until a load succeeds. Until then local evaluation
+    #   keeps retrying on its regular polling interval until a load succeeds (with polling disabled, flag reads
+    #   retry a failed boot fetch in the background with the backoff described above). Until then local evaluation
     #   treats definitions as absent (check {#feature_flags_loaded?}), so evaluations return nil with
     #   +only_evaluate_locally: true+, or fall back to the remote flags endpoint (which still runs on the
     #   calling thread) without it. Defaults to +false+.
@@ -195,12 +201,13 @@ module PostHog
       @shutdown_result = false
       @sync_mode = opts[:sync_mode] == true && !opts[:test_mode] && !@disabled
       @on_error = opts[:on_error] || proc { |status, error| }
+      @upload_progress = Concurrent::AtomicReference.new([0, 0].freeze)
       @worker = if opts[:test_mode] || @disabled
                   NoopWorker.new(@queue)
                 elsif @sync_mode
                   nil
                 else
-                  SendWorker.new(@queue, @api_key, opts.merge(headers: @headers))
+                  SendWorker.new(@queue, @api_key, opts.merge(headers: @headers, _upload_progress: @upload_progress))
                 end
       if @sync_mode
         @transport = Transport.new(
@@ -245,7 +252,11 @@ module PostHog
       unless @disabled
         @feature_flags_poller =
           FeatureFlagsPoller.new(
-            opts[:feature_flags_polling_interval],
+            if opts.key?(:feature_flags_polling_interval)
+              opts[:feature_flags_polling_interval]
+            else
+              Defaults::FeatureFlags::POLLING_INTERVAL_SECONDS
+            end,
             secret_key,
             @api_key,
             opts[:host],
@@ -278,14 +289,15 @@ module PostHog
     # When sync_mode is enabled, waits until any in-flight request completes or
     # timeout is hit.
     #
-    # Otherwise, waits until the worker has cleared the queue or timeout is hit.
+    # Otherwise, waits until the worker has cleared the queue, uploads repeatedly fail,
+    # or timeout is hit.
     # Note: The asynchronous wait polls and can be starved if another thread is
     # actively continuing to enqueue new events.
     #
     # @param timeout [Numeric, nil] Maximum seconds to wait for pending events
     #   to be sent, or +nil+ to wait indefinitely.
     # @return [Boolean] +true+ if all pending events were sent, +false+ if the
-    #   timeout elapsed first.
+    #   timeout elapsed first or an upload failed during this flush.
     def flush(timeout: nil)
       deadline = timeout && (monotonic_time + timeout)
       return synchronized_within?(deadline) {} if @sync_mode # rubocop:disable Lint/EmptyBlock
@@ -295,7 +307,12 @@ module PostHog
         return true
       end
 
-      while !@queue.empty? || @worker.is_requesting?
+      initial_failures = @upload_progress.value.last
+      loop do
+        consecutive_failures, failures = @upload_progress.value
+        return false if !shutdown? && consecutive_failures >= 2 && failures - initial_failures >= 2
+        return @upload_progress.value.last == initial_failures if @queue.empty? && !@worker.is_requesting?
+
         ensure_worker_running
         @worker.request_flush
         remaining = deadline && (deadline - monotonic_time)
@@ -303,7 +320,6 @@ module PostHog
 
         sleep(remaining ? remaining.clamp(0, 0.1) : 0.1)
       end
-      true
     end
 
     # Clears the queue without waiting.
@@ -1048,7 +1064,7 @@ module PostHog
     # @param timeout [Numeric, nil] Maximum seconds to wait for pending events
     #   to be sent, or +nil+ to wait indefinitely.
     # @return [Boolean] +true+ if all pending events were sent, +false+ if the
-    #   timeout elapsed first.
+    #   timeout elapsed first or an upload failed during this flush.
     def shutdown(timeout: nil)
       deadline = timeout && (monotonic_time + timeout)
       shutdown_result = @shutdown_mutex.synchronize do
