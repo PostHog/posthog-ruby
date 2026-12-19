@@ -1121,8 +1121,8 @@ module PostHog
       end
     end
 
-    # After the first, an exit flush starts only when a batch was delivered since the last one started, so a failing
-    # endpoint can't hold the process open once per flush.
+    # After the first, an exit flush starts only when a batch was delivered after the last exit flush started or
+    # stopped.
     #
     # @api private
     def _start_exit_flush?
@@ -1130,13 +1130,43 @@ module PostHog
 
       # Read before events_pending?, which a batch leaves only once it is counted as delivered.
       delivered = @worker.delivered_batches
+      @queue_mutex.synchronize { drop_events_inherited_from_parent }
       return false if !events_pending? || delivered == @delivered_at_last_exit_flush
 
       @delivered_at_last_exit_flush = delivered
+      @failures_before_exit_flush = @upload_progress.value.last
+      @worker.request_flush
       true
     end
 
+    # Like #flush, an exit flush stops after two failed uploads in a row, even when on_error captures more events.
+    #
+    # @api private
+    def _exit_flush_settled?
+      return true if shutdown?
+
+      consecutive_failures, failures = @upload_progress.value
+      if consecutive_failures >= 2 && failures - @failures_before_exit_flush >= 2
+        @delivered_at_last_exit_flush = @worker.delivered_batches
+        warn_exit_flush_gave_up
+        return true
+      end
+      return true unless events_pending?
+
+      # The worker drops a flush request when an upload fails or its queue runs empty, so a queued event would
+      # otherwise wait for a full batch.
+      ensure_worker_running
+      @worker.request_flush
+      false
+    end
+
     private
+
+    def warn_exit_flush_gave_up
+      logger.warn("Exit flush stopped after uploads kept failing; #{@queue.length} events stay queued")
+    rescue StandardError
+      nil
+    end
 
     def active_trace_properties
       return {} unless defined?(::OpenTelemetry::Trace)

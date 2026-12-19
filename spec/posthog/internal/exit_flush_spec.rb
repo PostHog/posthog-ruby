@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'spec_helper'
+require 'io/wait'
 require 'open3'
 require 'socket'
 
@@ -8,6 +9,8 @@ RSpec.describe 'Exit flush' do
   around do |example|
     @requests = Queue.new
     @response_delay = 0
+    @rejected_batches = []
+    @batch_count = 0
     @receiver = TCPServer.new('127.0.0.1', 0)
     @silent_receiver = TCPServer.new('127.0.0.1', 0)
     @receiver_thread = Thread.new { loop { answer(@receiver.accept) } }
@@ -19,17 +22,25 @@ RSpec.describe 'Exit flush' do
     @silent_receiver&.close
   end
 
+  # Answers 400 to each batch request whose 1-based position is in @rejected_batches.
   def answer(socket)
+    @answering = true
     headers = socket.gets("\r\n\r\n").to_s
     length = headers[/Content-Length: (\d+)/i, 1].to_i
-    @requests << JSON.parse(socket.read(length)) if length.positive?
+    request = JSON.parse(socket.read(length)) if length.positive?
+    @requests << request if request
     sleep(@response_delay)
-    body = '{"flags":{"beta":{"key":"beta","enabled":true}}}'
-    socket.write("HTTP/1.1 200 OK\r\nContent-Length: #{body.bytesize}\r\nConnection: close\r\n\r\n#{body}")
+    status, body = if request&.key?('batch') && @rejected_batches.include?(@batch_count += 1)
+                     ['400 Bad Request', '{"error":"bad request"}']
+                   else
+                     ['200 OK', '{"flags":{"beta":{"key":"beta","enabled":true}}}']
+                   end
+    socket.write("HTTP/1.1 #{status}\r\nContent-Length: #{body.bytesize}\r\nConnection: close\r\n\r\n#{body}")
   rescue SystemCallError
     nil
   ensure
     socket.close
+    @answering = false
   end
 
   def setup
@@ -73,7 +84,13 @@ RSpec.describe 'Exit flush' do
     stderr.lines.grep(/\[posthog-ruby\]/)
   end
 
+  # A script can end with a request still waiting in the receiver's backlog.
+  def wait_for_receiver
+    sleep(0.01) while @answering || @receiver.wait_readable(0)
+  end
+
   def received_batches
+    wait_for_receiver
     requests = []
     requests << @requests.pop until @requests.empty?
     requests.filter_map { |request| request['batch']&.map { |event| event['event'] } }
@@ -99,6 +116,133 @@ RSpec.describe 'Exit flush' do
     expect(status).to be_success, stderr
     expect(elapsed).to be_between(5, 6.5)
     expect(sdk_log(stderr)).to match([include('WARN', 'Exit flush timed out')])
+  end
+
+  it 'sends a queue of many batches well within the limit' do
+    status, stderr, elapsed = run_script(<<~'RUBY')
+      client = build_client(batch_size: 2)
+      25.times { |index| capture(client, "event #{index}") }
+    RUBY
+
+    expect(status).to be_success, stderr
+    batches = received_batches
+    expect(batches.flatten).to eq(Array.new(25) { |index| "event #{index}" })
+    expect(batches.size).to eq(13)
+    expect(elapsed).to be < 1.5
+    expect(sdk_log(stderr)).to eq([])
+  end
+
+  context 'when the endpoint rejects batches' do
+    before do
+      @rejected_batches = (1..)
+      @response_delay = 0.25
+    end
+
+    it 'sends twice when on_error captures each failure' do
+      status, stderr, elapsed = run_script(<<~RUBY)
+        client = nil
+        client = build_client(on_error: proc { capture(client, 'failed') })
+        capture(client, 'first')
+      RUBY
+
+      expect(status).to be_success, stderr
+      expect(received_batches).to eq([['first'], ['failed']])
+      expect(elapsed).to be < 1.5
+      expect(sdk_log(stderr)).not_to include(include('Exit flush timed out'))
+    end
+
+    # A full batch goes out without a flush request, so the third one is already on its way when the second fails.
+    # Answers that take 0.23 s keep that failure off the exit flush's 0.1 s polls.
+    it 'stops a queue of many batches after two failures' do
+      @response_delay = 0.23
+      status, stderr, elapsed = run_script(<<~'RUBY')
+        client = build_client(batch_size: 1)
+        20.times { |index| capture(client, "event #{index}") }
+      RUBY
+
+      expect(status).to be_success, stderr
+      expect(received_batches.size).to eq(3)
+      expect(elapsed).to be < 1.5
+      expect(sdk_log(stderr)).not_to include(include('Exit flush timed out'))
+      # Which events are still queued depends on when the third batch left, so the count is a pattern.
+      expect(sdk_log(stderr).grep(/Exit flush stopped/)).to match([/uploads kept failing; \d+ events stay queued/])
+    end
+
+    it 'sends the batch after a rejected first one' do
+      @rejected_batches = [1]
+      status, stderr, elapsed = run_script(<<~'RUBY')
+        client = build_client
+        150.times { |index| capture(client, "event #{index}") }
+      RUBY
+
+      expect(status).to be_success, stderr
+      batches = received_batches
+      expect(batches.map(&:size)).to eq([100, 50])
+      expect(batches.flatten).to eq(Array.new(150) { |index| "event #{index}" })
+      expect(elapsed).to be < 1.5
+      expect(sdk_log(stderr)).to match([include('ERROR', 'bad request')])
+    end
+
+    # A poll can let its flush request through a failure that lands on it, so these answers take 0.15 s and the first
+    # rejected one is the third: each failure lands between the exit flush's 0.1 s polls.
+    it 'sends the batches after a rejected one' do
+      @rejected_batches = [3]
+      @response_delay = 0.15
+      status, stderr, elapsed = run_script(<<~'RUBY')
+        client = build_client(batch_size: 2)
+        7.times { |index| capture(client, "event #{index}") }
+      RUBY
+
+      expect(status).to be_success, stderr
+      expect(received_batches).to eq([['event 0', 'event 1'], ['event 2', 'event 3'], ['event 4', 'event 5'],
+                                      ['event 6']])
+      expect(elapsed).to be < 1.5
+      expect(sdk_log(stderr)).to match([include('ERROR', 'bad request')])
+    end
+
+    it 'sends two rejected batches after the last accepted one' do
+      @rejected_batches = (3..)
+      @response_delay = 0.15
+      status, stderr, elapsed = run_script(<<~'RUBY')
+        client = build_client(batch_size: 2)
+        7.times { |index| capture(client, "event #{index}") }
+      RUBY
+
+      expect(status).to be_success, stderr
+      expect(received_batches).to eq([['event 0', 'event 1'], ['event 2', 'event 3'], ['event 4', 'event 5'],
+                                      ['event 6']])
+      expect(elapsed).to be < 1.5
+      expect(sdk_log(stderr)).not_to include(include('Exit flush timed out'))
+    end
+
+    # An event captured during the exit flush arms another one, which must not try the failing endpoint again.
+    it 'sends two rejected batches after the last accepted one when on_error captures each failure' do
+      @rejected_batches = (3..)
+      @response_delay = 0.15
+      status, stderr, elapsed = run_script(<<~'RUBY')
+        client = nil
+        client = build_client(batch_size: 2, on_error: proc { capture(client, 'failed') })
+        6.times { |index| capture(client, "event #{index}") }
+      RUBY
+
+      expect(status).to be_success, stderr
+      expect(received_batches).to eq([['event 0', 'event 1'], ['event 2', 'event 3'], ['event 4', 'event 5'],
+                                      ['failed']])
+      expect(elapsed).to be < 1.5
+      expect(sdk_log(stderr)).not_to include(include('Exit flush timed out'))
+    end
+
+    it 'counts the failure of a batch sent before the exit' do
+      @response_delay = 0.35
+      status, stderr, elapsed = run_script(<<~'RUBY')
+        client = build_client(batch_size: 2)
+        3.times { |index| capture(client, "event #{index}") }
+      RUBY
+
+      expect(status).to be_success, stderr
+      expect(received_batches).to eq([['event 0', 'event 1'], ['event 2']])
+      expect(elapsed).to be < 1.5
+    end
   end
 
   it "sends a healthy client's whole queue next to a dead one" do
@@ -148,6 +292,56 @@ RSpec.describe 'Exit flush' do
 
     expect(status).to be_success, stderr
     expect(received_events).to eq(['from a thread'])
+  end
+
+  it 'sends an event captured from another thread after the queue ran empty during the exit flush' do
+    status, stderr, elapsed = run_script(<<~RUBY)
+      class PostHog::SendWorker
+        alias_method :orig_clear_flush_request_if_idle, :clear_flush_request_if_idle
+        def clear_flush_request_if_idle
+          orig_clear_flush_request_if_idle.tap { $on_idle&.call.tap { $on_idle = nil } }
+        end
+      end
+      client = build_client
+      $on_idle = -> { Thread.new { capture(client, 'later') }.join }
+      capture(client, 'first')
+    RUBY
+
+    expect(status).to be_success, stderr
+    expect(received_batches).to eq([['first'], ['later']])
+    expect(elapsed).to be < 1.5
+  end
+
+  it 'settles a batch that fails to serialize' do
+    @response_delay = 0.25
+    status, stderr, elapsed, output = run_script(<<~RUBY)
+      unserializable = Object.new
+      def unserializable.to_json(*) = raise('not JSON')
+      client = nil
+      client = build_client(batch_size: 1, on_error: proc { |status| puts status; capture(client, 'reported') })
+      capture(client, 'first')
+      client.capture(event: 'broken', distinct_id: 'user', properties: { 'value' => unserializable })
+    RUBY
+
+    expect(status).to be_success, stderr
+    expect(output).to eq(['-1'])
+    expect(received_batches).to eq([['first'], ['reported']])
+    expect(elapsed).to be < 1.5
+    expect(sdk_log(stderr)).not_to include(include('Exit flush timed out'))
+  end
+
+  it 'ends when another thread shuts the client down during the exit flush' do
+    @response_delay = 1
+    status, stderr, elapsed = run_script(<<~'RUBY')
+      client = build_client(batch_size: 1)
+      2.times { |index| capture(client, "event #{index}") }
+      at_exit { Thread.new { sleep 0.3; client.shutdown(timeout: 0.1) } }
+    RUBY
+
+    expect(status).to be_success, stderr
+    expect(received_events).to eq(['event 0'])
+    expect(elapsed).to be < 1.5
+    expect(sdk_log(stderr)).to eq([])
   end
 
   it 'waits once for a dead endpoint when later blocks capture' do
@@ -229,7 +423,7 @@ RSpec.describe 'Exit flush' do
   it "logs a failed flush and still sends the other client's event" do
     status, stderr = run_script(<<~RUBY)
       broken = build_client
-      def broken.flush(**) = raise('broken client')
+      def broken._exit_flush_settled? = raise('broken client')
       healthy = build_client
       capture(broken, 'lost')
       capture(healthy, 'healthy')
@@ -237,7 +431,7 @@ RSpec.describe 'Exit flush' do
 
     expect(status).to be_success, stderr
     expect(sdk_log(stderr)).to match([include('ERROR', 'broken client')])
-    expect(received_events).to eq(['healthy'])
+    expect(received_events).to contain_exactly('lost', 'healthy')
   end
 
   it 'keeps the exit status when the logger raises' do
@@ -305,6 +499,25 @@ RSpec.describe 'Exit flush' do
       expect(inherited).to be_positive
       expect(received_events).to contain_exactly('parent 0', 'parent 1')
       expect(child_seconds).to be < 1
+    end
+
+    it 'ends a child forked from the worker thread without waiting for the events it inherited' do
+      @rejected_batches = [1]
+      status, stderr, _elapsed, output = run_script(<<~RUBY)
+        client = nil
+        client = build_client(on_error: proc do
+          capture(client, 'inherited')
+          started_at = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          Process.wait(fork {})
+          puts Process.clock_gettime(Process::CLOCK_MONOTONIC) - started_at
+        end)
+        capture(client, 'first')
+        client.flush(timeout: 3)
+      RUBY
+
+      expect(status).to be_success, stderr
+      expect(output.map(&:to_f)).to match([be < 1])
+      expect(received_events).to eq(%w[first inherited])
     end
 
     it 'sends what a forked child captured' do

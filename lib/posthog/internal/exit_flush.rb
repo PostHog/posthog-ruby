@@ -70,7 +70,7 @@ module PostHog
         def drain(deadline)
           pending = @mutex.synchronize { @clients.keys }.select(&:_start_exit_flush?)
           until pending.empty?
-            pending.reject! { |client| drained?(client) }
+            pending.reject! { |client| settled?(client) }
             remaining = deadline - monotonic_time
             break if pending.empty? || !remaining.positive?
 
@@ -81,8 +81,8 @@ module PostHog
           safe_log(:error, "Failed to send queued events before exit: #{e.message}")
         end
 
-        def drained?(client)
-          client.flush(timeout: 0)
+        def settled?(client)
+          client._exit_flush_settled?
         rescue StandardError => e
           safe_log(:error, "Failed to send queued events before exit: #{e.message}")
           true

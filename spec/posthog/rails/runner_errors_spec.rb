@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'spec_helper'
+require 'io/wait'
 require 'open3'
 require 'socket'
 require 'tmpdir'
@@ -9,21 +10,25 @@ RSpec.describe 'Rails runner terminating exception capture' do
   around do |example|
     @requests = Queue.new
     @silent = false
+    @status = '200 OK'
     @held = []
     @receiver = TCPServer.new('127.0.0.1', 0)
     @receiver_thread = Thread.new do
       loop do
         socket = @receiver.accept
+        @answering = true
         headers = +''
         headers << socket.read(1) until headers.end_with?("\r\n\r\n")
         length = headers[/Content-Length: (\d+)/i, 1].to_i
         @requests << JSON.parse(socket.read(length))
         if @silent
           @held << socket
+          @answering = false
           next
         end
-        socket.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+        socket.write("HTTP/1.1 #{@status}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
         socket.close
+        @answering = false
       end
     end
     example.run
@@ -101,6 +106,8 @@ RSpec.describe 'Rails runner terminating exception capture' do
   end
 
   def received_events
+    # A process can end with a request still waiting in the receiver's backlog.
+    sleep(0.01) while @answering || @receiver.wait_readable(0)
     batches = []
     batches << @requests.pop until @requests.empty?
     batches.flat_map { |request| request.fetch('batch') }
@@ -510,6 +517,27 @@ RSpec.describe 'Rails runner terminating exception capture' do
     expect(status.exitstatus).to eq(0), stderr
     expect(received_events.map { |event| event['event'] }).to contain_exactly('other client', 'rails client')
     expect(elapsed).to be_between(5, 6.5)
+  end
+
+  it 'leaves the logs shutdown its own timeout when on_error captures each failed upload' do
+    @status = '400 Bad Request'
+    setup = <<~RUBY
+      PostHog.init(api_key: 'phc_test', host: host, compress_request: false, flush_interval_seconds: 3600,
+                   on_error: proc { PostHog.capture(event: 'upload failed', distinct_id: 'runner-test') })
+      PostHog::Rails::Logs::Setup.singleton_class.prepend(Module.new do
+        def shutdown(timeout:)
+          puts "logs timeout: \#{timeout}"
+          super
+        end
+      end)
+    RUBY
+    stdout, stderr, status, elapsed = run_timed("raise 'original runner failure'", setup: setup,
+                                                                                   initialize_client: false, limit: 20)
+
+    expect(status.exitstatus).to eq(1), stderr
+    expect(stdout).to include('logs timeout: 2')
+    expect(received_events.map { |event| event['event'] }).to eq(['$exception', 'upload failed', 'upload failed'])
+    expect(elapsed).to be < 1.5
   end
 
   it 'keeps the exit status when shutdown raises' do
