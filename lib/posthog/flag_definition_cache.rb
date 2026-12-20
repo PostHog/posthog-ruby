@@ -45,10 +45,11 @@ module PostHog
   #
   # @!method shutdown
   #   Called when the PostHog client shuts down. Release any distributed
-  #   locks and clean up resources. If a call the SDK stopped waiting for is
-  #   still running 10 seconds after shutdown starts, +shutdown+ is skipped and
-  #   the skip is logged. It runs alongside the client's event and email
-  #   delivery, and +Client#shutdown(timeout:)+ stops waiting for all of them
+  #   locks and clean up resources. Once shutdown starts, the SDK starts no
+  #   other provider calls. If a call the SDK stopped waiting for is still
+  #   running 10 seconds after shutdown starts, this is logged and +shutdown+
+  #   runs once, as soon as that call returns. It runs alongside the client's
+  #   event and email delivery, and +Client#shutdown(timeout:)+ stops waiting for all of them
   #   at the same deadline; provider shutdown may then finish after it returns.
   #   @return [void]
   #
@@ -69,9 +70,10 @@ module PostHog
   # but never break flag evaluation or propagate to the application. This includes
   # every error a provider raises, also those outside +StandardError+ such as
   # +NotImplementedError+, +SystemExit+, +Interrupt+, +NoMemoryError+ or
-  # +SystemStackError+. An error raised after the SDK stopped waiting for the call
-  # is logged too. Signals sent to the process, such as Ctrl-C, still reach the
-  # application, since Ruby delivers them to the main thread, not the provider's:
+  # +SystemStackError+. An error raised after the SDK stopped waiting for the call,
+  # including when the caller was interrupted, is logged too. Signals sent to
+  # the process, such as Ctrl-C, still reach the application, since Ruby
+  # delivers them to the main thread, not the provider's:
   # - +should_fetch_flag_definitions?+ errors default to fetching (fail-safe)
   # - +flag_definitions+ errors and malformed data are logged and keep any loaded
   #   definitions; like a cache miss, they trigger an API fetch only when no

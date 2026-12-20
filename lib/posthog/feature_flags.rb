@@ -148,6 +148,7 @@ module PostHog
       @cache_provider_call_finished = ConditionVariable.new
       @cache_provider_call_running = nil
       @cache_provider_call_abandoned = false
+      @cache_provider_shutdown_deferred = false
       @cache_provider_call_pid = Process.pid
       @cache_provider_fork_mutex = Mutex.new
 
@@ -595,7 +596,7 @@ module PostHog
 
       Thread.new { _shutdown_cache_provider }
     rescue ThreadError => e
-      logger.error("[FEATURE FLAGS] Cache provider shutdown error: #{e}")
+      _log_cache_provider_shutdown_error(e)
       nil
     end
 
@@ -2323,10 +2324,11 @@ module PostHog
     # Calls +method_name+ on the cache provider in its own thread and waits at most
     # CACHE_PROVIDER_CALL_TIMEOUT_SECONDS for it, raising CacheProviderCallError past that. Only one call
     # runs at a time: while a call the SDK stopped waiting for is still running, later calls raise
-    # CacheProviderCallError, at once or, with +wait_for_idle+, once that call outlasts the same deadline.
-    # A result returned after the deadline is discarded, and an error raised after it is logged. Errors raised in
-    # time are re-raised, any outside StandardError, fatal ones included, wrapped in CacheProviderCallError, so no
-    # provider error ever propagates past the SDK's fallbacks.
+    # CacheProviderCallError, at once or, with +wait_for_idle+, once that call outlasts the same deadline; a
+    # +shutdown+ that outlasts it is deferred until that call returns. Once shutting down, only +shutdown+ is called.
+    # A result returned after the caller stopped waiting is discarded, and an error raised then is logged. Errors
+    # raised in time are re-raised, any outside StandardError, fatal ones included, wrapped in CacheProviderCallError,
+    # so no provider error ever propagates past the SDK's fallbacks.
     def _call_cache_provider(method_name, *args, wait_for_idle: false)
       deadline = monotonic_time + CACHE_PROVIDER_CALL_TIMEOUT_SECONDS
       _forget_parent_cache_provider_call
@@ -2339,20 +2341,26 @@ module PostHog
       started = false
       begin
         Thread.handle_interrupt(Object => :never) do
-          _claim_cache_provider_call(call_token, deadline, wait_for_idle)
+          _claim_cache_provider_call(call_token, deadline, method_name, wait_for_idle)
           begin
             _start_cache_provider_call(call_token, deadline, results, method_name, args)
             started = true
-          rescue StandardError
-            _release_cache_provider_call(call_token)
-            raise
+          ensure
+            _release_cache_provider_call(call_token) unless started
           end
         end
         outcome = results.pop(timeout: [deadline - monotonic_time, 0].max)
       ensure
         # Also when the caller is cut short, such as by Timeout.timeout around a reload, including by an interrupt
         # held off until the worker started, so later calls skip the stuck call rather than each waiting for it.
-        _abandon_cache_provider_call(call_token) if started && outcome.nil?
+        if started && outcome.nil?
+          late_outcome = _abandon_cache_provider_call(call_token, results)
+          begin
+            _log_late_cache_provider_error(method_name, late_outcome[1]) if late_outcome&.[](1)
+          rescue Exception # rubocop:disable Lint/RescueException -- must not replace the caller's own exception
+            nil
+          end
+        end
       end
       if outcome.nil?
         raise CacheProviderCallError,
@@ -2367,13 +2375,23 @@ module PostHog
       end
     end
 
-    def _claim_cache_provider_call(call_token, deadline, wait_for_idle)
+    def _claim_cache_provider_call(call_token, deadline, method_name, wait_for_idle)
+      shutdown = method_name == :shutdown
       @cache_provider_call_mutex.synchronize do
-        while @cache_provider_call_running
+        loop do
+          # Provider shutdown may already have closed its connections.
+          raise CacheProviderCallError, 'the client is shutting down' if !shutdown && @shut_down.true?
+          break unless @cache_provider_call_running
+
           remaining = deadline - monotonic_time
           # A call still within its own limit is waited for, so overlapping reloads and polls take turns. One the SDK
           # already gave up on is stuck, so only shutdown waits for it.
           unless remaining.positive? && (wait_for_idle || !@cache_provider_call_abandoned)
+            if shutdown
+              @cache_provider_shutdown_deferred = true
+              raise CacheProviderCallError,
+                    'an earlier cache provider call has not returned; shutdown runs once it returns'
+            end
             raise CacheProviderCallError, 'an earlier cache provider call has not returned'
           end
 
@@ -2381,7 +2399,10 @@ module PostHog
             @cache_provider_call_finished.wait(@cache_provider_call_mutex, remaining)
           end
         end
-        raise CacheProviderCallError, 'an earlier cache provider call has not returned' if monotonic_time >= deadline
+        # Shutdown still runs when the slot frees up right at its deadline; nothing would run it later.
+        if !wait_for_idle && monotonic_time >= deadline
+          raise CacheProviderCallError, 'an earlier cache provider call has not returned'
+        end
 
         @cache_provider_call_running = call_token
         @cache_provider_call_abandoned = false
@@ -2400,16 +2421,47 @@ module PostHog
         rescue Exception => e # rubocop:disable Lint/RescueException -- every provider error is contained
           outcome = [nil, e]
         ensure
-          if monotonic_time >= deadline
+          late, run_deferred_shutdown =
+            _finish_cache_provider_call(call_token, results, outcome, monotonic_time >= deadline)
+          begin
             # The caller stopped waiting, so nobody else will see this error.
-            _log_late_cache_provider_error(method_name, outcome[1]) if outcome[1]
-            outcome = nil
+            _log_late_cache_provider_error(method_name, outcome[1]) if late && outcome[1]
+          ensure
+            begin
+              _run_deferred_cache_provider_shutdown if run_deferred_shutdown
+            ensure
+              _release_cache_provider_call(call_token) if run_deferred_shutdown
+            end
           end
-          # Freed before the result is published, so the caller's next call doesn't find the slot busy.
-          _release_cache_provider_call(call_token)
-          results << outcome
         end
       end
+    end
+
+    # Ends the worker's call: publishes its outcome unless the caller stopped waiting, and frees the slot unless a
+    # deferred shutdown is to run in it next. Returns whether the outcome came too late, and whether to run that
+    # shutdown, which runs at most once.
+    def _finish_cache_provider_call(call_token, results, outcome, past_deadline)
+      @cache_provider_call_mutex.synchronize do
+        own_call = @cache_provider_call_running.equal?(call_token)
+        late = past_deadline || (own_call && @cache_provider_call_abandoned)
+        run_deferred_shutdown = own_call && @cache_provider_shutdown_deferred
+        @cache_provider_shutdown_deferred = false if run_deferred_shutdown
+        if own_call && !run_deferred_shutdown
+          @cache_provider_call_running = nil
+          @cache_provider_call_abandoned = false
+          @cache_provider_call_finished.broadcast
+        end
+        # Published under the lock, so a caller giving up at the same moment finds either the call still running
+        # or its outcome in the queue.
+        results << (late ? nil : outcome)
+        [late, run_deferred_shutdown]
+      end
+    end
+
+    def _run_deferred_cache_provider_shutdown
+      Thread.handle_interrupt(Object => :immediate) { @flag_definition_cache_provider.shutdown }
+    rescue Exception => e # rubocop:disable Lint/RescueException -- every provider error is contained
+      _log_cache_provider_shutdown_error("#{e.class}: #{e.message}")
     end
 
     # @return [Numeric, nil] the effective polling interval, or nil when automatic polling is disabled.
@@ -2497,11 +2549,16 @@ module PostHog
     end
 
     # Marks the caller's own call as stuck. By the time the caller gave up, that call may have ended and another
-    # started, which must not be marked.
-    def _abandon_cache_provider_call(call_token)
+    # started, which must not be marked; its outcome, already published, is returned instead.
+    def _abandon_cache_provider_call(call_token, results)
       @cache_provider_call_mutex.synchronize do
-        @cache_provider_call_abandoned = true if @cache_provider_call_running.equal?(call_token)
         @cache_provider_call_finished.broadcast
+        if @cache_provider_call_running.equal?(call_token)
+          @cache_provider_call_abandoned = true
+          next nil
+        end
+
+        results.pop(timeout: 0)
       end
     end
 
@@ -2527,6 +2584,7 @@ module PostHog
         @cache_provider_call_finished = ConditionVariable.new
         @cache_provider_call_running = nil
         @cache_provider_call_abandoned = false
+        @cache_provider_shutdown_deferred = false
         @cache_provider_call_pid = Process.pid
       end
     end
@@ -2534,10 +2592,21 @@ module PostHog
     def _shutdown_cache_provider
       _call_cache_provider(:shutdown, wait_for_idle: true)
     rescue StandardError => e
-      logger.error("[FEATURE FLAGS] Cache provider shutdown error: #{e}")
+      _log_cache_provider_shutdown_error(e)
     end
 
+    # Logging can fail on a closed log device at exit, which must not escape Client#shutdown.
+    def _log_cache_provider_shutdown_error(error)
+      logger.error("[FEATURE FLAGS] Cache provider shutdown error: #{error}")
+    rescue StandardError
+      nil
+    end
+
+    # A load still in flight when shutdown starts stops before it fetches, reads or stores definitions, so it
+    # neither starts a request nor reaches the cache provider after provider shutdown.
     def _load_feature_flags
+      return if @shut_down.true?
+
       should_fetch = true
 
       if @flag_definition_cache_provider
@@ -2550,8 +2619,10 @@ module PostHog
         end
       end
 
+      return if @shut_down.true?
       return _fetch_and_apply_flag_definitions if should_fetch
       return if _apply_cached_flag_definitions
+      return if @shut_down.true?
 
       # Emergency fallback: only a keyed client with nothing loaded fetches past a negative decision.
       _fetch_and_apply_flag_definitions if @secret_key && !definitions_loaded?
@@ -2638,6 +2709,7 @@ module PostHog
 
     def _store_in_cache_provider
       return unless @flag_definition_cache_provider
+      return if @shut_down.true?
 
       begin
         snapshot = _evaluation_snapshot
