@@ -2355,7 +2355,9 @@ module PostHog
         # held off until the worker started, so later calls skip the stuck call rather than each waiting for it.
         if started && outcome.nil?
           late_outcome = _abandon_cache_provider_call(call_token, results)
-          begin
+          # Interrupts are held off so the rescue only swallows the logger's own failure; a Ctrl-C or Timeout that
+          # arrives meanwhile is delivered once the block exits.
+          Thread.handle_interrupt(Object => :never) do
             _log_late_cache_provider_error(method_name, late_outcome[1]) if late_outcome&.[](1)
           rescue Exception # rubocop:disable Lint/RescueException -- must not replace the caller's own exception
             nil

@@ -1135,6 +1135,38 @@ module PostHog
           .to raise_error(FeatureFlagsPoller::CacheProviderCallError, /did not return/)
       end
 
+      it 'lets an interrupt that arrives while logging an error published as it stopped waiting reach the caller' do
+        stub_const('PostHog::FeatureFlagsPoller::CACHE_PROVIDER_CALL_TIMEOUT_SECONDS', 5)
+        provider = MockCacheProvider.new
+        client = create_client_with_cache(provider: provider)
+        poller = get_poller(client)
+        allow(provider).to receive(:flag_definitions) do
+          sleep 0.1
+          raise 'boundary error'
+        end
+        caller_thread = Thread.current
+        claimed = false
+        allow(poller).to receive(:_start_cache_provider_call).and_wrap_original do |original, *args|
+          original.call(*args).tap { claimed = true }
+        end
+        allow(poller).to receive(:monotonic_time).and_wrap_original do |original|
+          now = original.call
+          claimed && Thread.current == caller_thread ? now + 60 : now
+        end
+        allow(poller).to receive(:_abandon_cache_provider_call).and_wrap_original do |original, *args|
+          deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 2
+          sleep 0.01 while poller.instance_variable_get(:@cache_provider_call_running) &&
+                           Process.clock_gettime(Process::CLOCK_MONOTONIC) < deadline
+          original.call(*args)
+        end
+        allow(Logging.logger).to receive(:error).with(/stopped waiting/) do
+          Thread.new { caller_thread.raise(Interrupt, 'ctrl-c') }.join
+          sleep 0.05
+        end
+
+        expect { poller.send(:_call_cache_provider, :flag_definitions) }.to raise_error(Interrupt, 'ctrl-c')
+      end
+
       it 'frees the call slot when logging a late error fails' do
         stub_const('PostHog::FeatureFlagsPoller::CACHE_PROVIDER_CALL_TIMEOUT_SECONDS', 0.05)
         provider = MockCacheProvider.new
