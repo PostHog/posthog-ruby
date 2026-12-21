@@ -1,7 +1,7 @@
 {
   "name": "posthog-rails",
   "private": true,
-  "version": "3.29.0",
+  "version": "3.29.1",
   "dependencies": {
     "posthog-ruby": "workspace:*"
   }
