@@ -2354,13 +2354,15 @@ module PostHog
         # Also when the caller is cut short, such as by Timeout.timeout around a reload, including by an interrupt
         # held off until the worker started, so later calls skip the stuck call rather than each waiting for it.
         if started && outcome.nil?
-          late_outcome = _abandon_cache_provider_call(call_token, results)
-          # Interrupts are held off so the rescue only swallows the logger's own failure; a Ctrl-C or Timeout that
-          # arrives meanwhile is delivered once the block exits.
+          # Interrupts are held off so one can't skip marking the call abandoned, and the rescue only swallows the
+          # logger's own failure; a Ctrl-C or Timeout that arrives meanwhile is delivered once the block exits.
           Thread.handle_interrupt(Object => :never) do
-            _log_late_cache_provider_error(method_name, late_outcome[1]) if late_outcome&.[](1)
-          rescue Exception # rubocop:disable Lint/RescueException -- must not replace the caller's own exception
-            nil
+            late_outcome = _abandon_cache_provider_call(call_token, results)
+            begin
+              _log_late_cache_provider_error(method_name, late_outcome[1]) if late_outcome&.[](1)
+            rescue Exception # rubocop:disable Lint/RescueException -- must not replace the caller's own exception
+              nil
+            end
           end
         end
       end
@@ -2430,7 +2432,9 @@ module PostHog
             _log_late_cache_provider_error(method_name, outcome[1]) if late && outcome[1]
           ensure
             begin
-              _run_deferred_cache_provider_shutdown if run_deferred_shutdown
+              # A worker killed at process exit is aborting and can't be interrupted again, so a hung provider
+              # shutdown here would hang the exit.
+              _run_deferred_cache_provider_shutdown if run_deferred_shutdown && Thread.current.status != 'aborting'
             ensure
               _release_cache_provider_call(call_token) if run_deferred_shutdown
             end

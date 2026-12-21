@@ -48,7 +48,7 @@ module PostHog
   #   locks and clean up resources. Once shutdown starts, the SDK starts no
   #   other provider calls. If a call the SDK stopped waiting for is still
   #   running 10 seconds after shutdown starts, this is logged and +shutdown+
-  #   runs once, as soon as that call returns. It runs alongside the client's
+  #   runs once, as soon as that call returns, unless the process exits first. It runs alongside the client's
   #   event and email delivery, and +Client#shutdown(timeout:)+ stops waiting for all of them
   #   at the same deadline; provider shutdown may then finish after it returns.
   #   @return [void]

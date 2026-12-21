@@ -1167,6 +1167,26 @@ module PostHog
         expect { poller.send(:_call_cache_provider, :flag_definitions) }.to raise_error(Interrupt, 'ctrl-c')
       end
 
+      it 'marks the call abandoned when an interrupt arrives as the caller stops waiting' do
+        stub_const('PostHog::FeatureFlagsPoller::CACHE_PROVIDER_CALL_TIMEOUT_SECONDS', 0.05)
+        provider = MockCacheProvider.new
+        client = create_client_with_cache(provider: provider)
+        poller = get_poller(client)
+        release = Queue.new
+        allow(provider).to receive(:flag_definitions) { release.pop(timeout: 5) }
+        allow(poller).to receive(:_abandon_cache_provider_call).and_wrap_original do |original, *args|
+          Thread.current.raise(Interrupt, 'ctrl-c')
+          original.call(*args)
+        end
+
+        begin
+          expect { poller.send(:_call_cache_provider, :flag_definitions) }.to raise_error(Interrupt, 'ctrl-c')
+          expect(poller.instance_variable_get(:@cache_provider_call_abandoned)).to be(true)
+        ensure
+          release << true
+        end
+      end
+
       it 'frees the call slot when logging a late error fails' do
         stub_const('PostHog::FeatureFlagsPoller::CACHE_PROVIDER_CALL_TIMEOUT_SECONDS', 0.05)
         provider = MockCacheProvider.new
@@ -1250,6 +1270,40 @@ module PostHog
         expect(provider.shutdown_call_count).to eq(1)
         expect(stub).to have_been_requested.once
         expect(provider.on_received_call_count).to eq(received)
+      end
+
+      it 'does not fetch definitions after a cache read misses because shutdown started during it' do
+        provider = MockCacheProvider.new
+        provider.should_fetch_return_value = false
+        stub = stub_request(:get, local_eval_url).to_return(status: 500, body: '{}')
+        client = create_client_with_cache(provider: provider, stub_api: false)
+        poller = get_poller(client)
+        expect(client.feature_flags_loaded?).to be(false)
+        allow(provider).to receive(:flag_definitions) do
+          poller.start_poller_shutdown
+          nil
+        end
+
+        poller.send(:_load_feature_flags)
+
+        expect(stub).to have_been_requested.once
+      end
+
+      it 'does not store fetched definitions when shutdown starts during the definitions request' do
+        provider = MockCacheProvider.new
+        client = create_client_with_cache(provider: provider)
+        poller = get_poller(client)
+        received = provider.on_received_call_count
+        allow(Logging.logger).to receive(:error)
+        stub_request(:get, local_eval_url).to_return do
+          poller.start_poller_shutdown
+          { status: 200, body: sample_flags_data.to_json }
+        end
+
+        poller.send(:_load_feature_flags)
+
+        expect(provider.on_received_call_count).to eq(received)
+        expect(Logging.logger).not_to have_received(:error).with(/Cache provider store error/)
       end
 
       it 'makes no provider calls or definitions requests once shutting down' do
@@ -1447,6 +1501,51 @@ module PostHog
             .to eq(calls)
         end
 
+        [NotImplementedError.new('no shutdown'), RuntimeError.new('redis gone')].each do |error|
+          it "logs and contains a deferred provider shutdown that raises #{error.class}" do
+            stub_request(:get, local_eval_url).to_return(status: 200, body: sample_flags_data.to_json)
+            hanging.shutdown_error = error
+            client = create_client_with_cache(provider: hanging, stub_api: false)
+            poller = get_poller(client)
+            client.shutdown
+
+            report_on_exception = Thread.report_on_exception
+            Thread.report_on_exception = false
+            begin
+              hanging.release << true
+              deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 2
+              sleep 0.01 while poller.instance_variable_get(:@cache_provider_call_running) &&
+                               Process.clock_gettime(Process::CLOCK_MONOTONIC) < deadline
+            ensure
+              Thread.report_on_exception = report_on_exception
+            end
+
+            expect(hanging.shutdown_call_count).to eq(1)
+            expect(Logging.logger).to have_received(:error)
+              .with("[FEATURE FLAGS] Cache provider shutdown error: #{error.class}: #{error.message}")
+          end
+        end
+
+        it 'skips the deferred provider shutdown when the stuck worker is killed at process exit' do
+          stub_request(:get, local_eval_url).to_return(status: 200, body: sample_flags_data.to_json)
+          worker = nil
+          allow(hanging).to receive(:on_flag_definitions_received).and_wrap_original do |original, *args|
+            worker = Thread.current
+            original.call(*args)
+          end
+          client = create_client_with_cache(provider: hanging, stub_api: false)
+          poller = get_poller(client)
+          client.shutdown
+          # A deferred shutdown run in the aborting worker would hang it.
+          hanging.hanging_methods << :shutdown
+
+          worker.kill
+
+          expect(worker.join(1)).to eq(worker)
+          expect(hanging.shutdown_call_count).to eq(0)
+          expect(poller.instance_variable_get(:@cache_provider_call_running)).to be_nil
+        end
+
         it 'runs provider shutdown once the earlier call returns within the limit' do
           stub_const('PostHog::FeatureFlagsPoller::CACHE_PROVIDER_CALL_TIMEOUT_SECONDS', 0.5)
           stub_request(:get, local_eval_url).to_return(status: 200, body: sample_flags_data.to_json)
@@ -1469,14 +1568,14 @@ module PostHog
         it 'still runs the deferred provider shutdown when logging the late error fails' do
           stub_request(:get, local_eval_url).to_return(status: 200, body: sample_flags_data.to_json)
           hanging.on_received_error = RuntimeError.new('late store error')
-          client = create_client_with_cache(provider: hanging, stub_api: false)
-          client.shutdown
-          allow(Logging.logger).to receive(:error).with(/stopped waiting/).and_raise(NoMemoryError, 'logger failed')
-
           report_on_exception = Thread.report_on_exception
-          # The worker dies of the logger's NoMemoryError; keep its report out of the test output.
+          # The worker dies of the logger's NoMemoryError; keep its report out of the test output. Ruby reads this
+          # flag when the worker starts.
           Thread.report_on_exception = false
           begin
+            client = create_client_with_cache(provider: hanging, stub_api: false)
+            client.shutdown
+            allow(Logging.logger).to receive(:error).with(/stopped waiting/).and_raise(NoMemoryError, 'logger failed')
             hanging.release << true
             deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 2
             sleep 0.01 while hanging.shutdown_call_count.zero? &&
