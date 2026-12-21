@@ -946,6 +946,11 @@ module PostHog
         resume << true
         caller_thread.join(2)
         allow(poller).to receive(:_start_cache_provider_call).and_call_original
+        # The interrupted call still started its worker, which frees the slot once the read returns.
+        deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 2
+        sleep 0.01 while poller.instance_variable_get(:@cache_provider_call_running) &&
+                         Process.clock_gettime(Process::CLOCK_MONOTONIC) < deadline
+        expect(poller.instance_variable_get(:@cache_provider_call_running)).to be_nil
 
         started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
         expect { poller.send(:_call_cache_provider, :flag_definitions) }.not_to raise_error
