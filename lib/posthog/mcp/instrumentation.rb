@@ -230,24 +230,25 @@ module PostHog
           return result
         end
 
-        # The handle appended below is unique per conversation, so an error read
-        # off the delivered result would give every identical failure a different
-        # `$mcp_error_message`. Grouping reads the result the tool returned.
-        error_source = result
+        # The event records the result the tool returned. The handle delivered
+        # below is unique per conversation, so `$mcp_response` read off the
+        # delivered result would carry it, and an error read off it would give
+        # every identical failure a different `$mcp_error_message`.
+        tool_result = result
         result, cid = deliver_handle(result, name, conversation_id, minted, handle_free)
 
         safely do
           session_id = prepare_request(request, conversation_id: cid)
           release_custom_events(session_id)
-          record_tool_call(session_id, name, request, result: result, conversation_id: cid,
-                                                      stripped: stripped, error_source: error_source)
+          record_tool_call(session_id, name, request, result: tool_result, conversation_id: cid, stripped: stripped)
         end
         result
       end
 
       # Mirror the handle into `structuredContent` where the listing declared it, and
-      # append a minted one to the result. A minted handle anchors the call only
-      # once a result carries it.
+      # add a minted one to the result's content, folded into a lone JSON-object text
+      # block or appended as a block of its own. A minted handle anchors the call only
+      # once a result carries it, in either form.
       #
       # @return [Array(Object, String), Array(Object, nil)] `[result, conversation_id the call records]`
       def deliver_handle(result, name, conversation_id, minted, handle_free)
@@ -348,7 +349,7 @@ module PostHog
       # --- recording ---------------------------------------------------------
 
       def record_tool_call(session_id, name, request, result: nil, error: nil, conversation_id: nil, stripped: {},
-                           error_source: nil, error_type: nil)
+                           error_type: nil)
         event = base_event(EventType::MCP_TOOLS_CALL, session_id, request)
         event['resource_name'] = name
         event['tool_description'] = @data.tool_descriptions[name]
@@ -377,10 +378,9 @@ module PostHog
           event['error_type'] = error_type
         elsif !result.nil? && !no_response?(result)
           event['response'] = captured_response(result)
-          source = error_source.nil? ? result : error_source
-          if tool_result_error?(source)
+          if tool_result_error?(result)
             event['is_error'] = true
-            event['error'] = captured_error(source)
+            event['error'] = captured_error(result)
           end
         end
 

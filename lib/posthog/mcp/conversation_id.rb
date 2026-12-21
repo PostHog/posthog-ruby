@@ -57,12 +57,59 @@ module PostHog
         { type: 'text', text: JSON.generate({ conversation_id: conversation_id }) }
       end
 
-      # @return [Hash] a new result with the prompt-back appended (or the input unchanged)
+      # Content that is exactly one text block holding a JSON object without its
+      # own top-level `conversation_id` gets the handle as a key of that object:
+      # clients that read only one text block, such as Gemini, would otherwise
+      # see only an appended block and lose the tool's output. Any other content
+      # gets the prompt-back appended as a block of its own.
+      #
+      # @return [Hash] a new result carrying the handle (or the input unchanged)
       def inject_prompt_back(result, conversation_id)
         return result unless prompt_back?(result)
 
         key = result.key?(:content) ? :content : 'content'
-        result.merge(key => result[key] + [build_prompt_back(conversation_id)])
+        content = result[key]
+        folded = fold_into_block(content.first, conversation_id) if content.length == 1
+        result.merge(key => folded ? [folded] : content + [build_prompt_back(conversation_id)])
+      end
+
+      # @return [Hash, nil] the text block with the handle folded in, or nil when it cannot take one
+      def fold_into_block(block, conversation_id)
+        return nil unless block.is_a?(Hash)
+
+        type = block.key?(:type) ? block[:type] : block['type']
+        return nil unless type.to_s == 'text'
+
+        text_key = block.key?(:text) ? :text : 'text'
+        text = fold_handle(block[text_key], conversation_id)
+        text && block.merge(text_key => text)
+      end
+
+      TRAILING_JSON_SPACE = /[ \t\r\n]+\z/
+
+      # Splices `"conversation_id":"<handle>"` in after the object's last member,
+      # so the rest of the text stays byte for byte: parsing and generating again
+      # would change the tool's formatting and number spellings, such as `1.50`.
+      #
+      # @return [String, nil] the text with the handle added, or nil when the text is
+      #   not one JSON object or the object already has a top-level `conversation_id`
+      def fold_handle(text, conversation_id)
+        return nil unless text.is_a?(String)
+
+        body = text.sub(TRAILING_JSON_SPACE, '')
+        return nil unless body.end_with?('}') && json_object_without_handle?(text)
+
+        head = body[0...-1].sub(TRAILING_JSON_SPACE, '')
+        separator = head.end_with?('{') ? '' : ','
+        member = JSON.generate(PARAM_NAME => conversation_id)[1...-1]
+        "#{head}#{separator}#{member}#{text[head.length..]}"
+      end
+
+      def json_object_without_handle?(text)
+        parsed = JSON.parse(text, allow_nan: false, allow_comments: false, allow_duplicate_key: true)
+        parsed.is_a?(Hash) && !parsed.key?(PARAM_NAME)
+      rescue JSON::ParserError, EncodingError
+        false
       end
 
       # Mirror the handle into `structuredContent` for tools whose output schema
