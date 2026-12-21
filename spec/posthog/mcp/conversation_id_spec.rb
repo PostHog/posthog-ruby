@@ -155,6 +155,8 @@ RSpec.describe PostHog::MCP::ConversationId do
       'an empty object' => ['{}', folded['{"conversation_id":"conv-123"}']],
       'an empty object with inner whitespace' => ['{ }', folded['{"conversation_id":"conv-123" }']],
       'an object' => ['{"status":"open"}', folded['{"status":"open","conversation_id":"conv-123"}']],
+      'an object between spaces' => [" {}\n", folded[%( {"conversation_id":"conv-123"}\n)]],
+      'non-ASCII text' => ['{"name":"café ☕"}', folded['{"name":"café ☕","conversation_id":"conv-123"}']],
       'an integer beyond 2^53' => ['{"id":12345678901234567890,"status":"open"}',
                                    folded['{"id":12345678901234567890,"status":"open","conversation_id":"conv-123"}']],
       'pretty-printed text' => [%({\n  "a": 1.50,\n  "b": "x"\n}\n),

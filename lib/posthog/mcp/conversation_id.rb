@@ -85,7 +85,7 @@ module PostHog
         text && block.merge(text_key => text)
       end
 
-      TRAILING_JSON_SPACE = /[ \t\r\n]+\z/
+      JSON_SPACE_BYTES = " \t\r\n".bytes.freeze
 
       # Splices `"conversation_id":"<handle>"` in after the object's last member,
       # so the rest of the text stays byte for byte: parsing and generating again
@@ -96,13 +96,19 @@ module PostHog
       def fold_handle(text, conversation_id)
         return nil unless text.is_a?(String)
 
-        body = text.sub(TRAILING_JSON_SPACE, '')
-        return nil unless body.end_with?('}') && json_object_without_handle?(text)
+        closing = end_before_space(text, text.bytesize) - 1
+        return nil unless closing.positive? && text.getbyte(closing) == '}'.ord && json_object_without_handle?(text)
 
-        head = body[0...-1].sub(TRAILING_JSON_SPACE, '')
-        separator = head.end_with?('{') ? '' : ','
+        last = end_before_space(text, closing)
+        separator = text.getbyte(last - 1) == '{'.ord ? '' : ','
         member = JSON.generate(PARAM_NAME => conversation_id)[1...-1]
-        "#{head}#{separator}#{member}#{text[head.length..]}"
+        "#{text.byteslice(0, last)}#{separator}#{member}#{text.byteslice(last..)}"
+      end
+
+      # @return [Integer] the byte offset where the JSON whitespace that ends `text[0, stop]` starts
+      def end_before_space(text, stop)
+        stop -= 1 while stop.positive? && JSON_SPACE_BYTES.include?(text.getbyte(stop - 1))
+        stop
       end
 
       def json_object_without_handle?(text)
