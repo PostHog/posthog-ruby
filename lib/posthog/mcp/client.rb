@@ -39,12 +39,20 @@ module PostHog
 
       # Capture a tool invocation. Emits `$mcp_tool_call` (+ `$exception` on error).
       #
+      # Every event of this client carries a `$session_id`: the `session_id` you
+      # pass, unchanged, or else a fresh one of its own. Pass your connection's id
+      # on a one-client connection (stdio) so its calls group. A tool call whose
+      # `request_meta` carries a conversation id from a client that
+      # `client_user_agent` or `client_name` recognizes, such as ChatGPT's
+      # `openai/session`, is grouped by that id instead.
+      #
       # @param input_responses [Hash, nil] the request's `inputResponses`, as the
       #   client sent them, when it answers an `input_required` round. Only each
       #   answer's `action` is captured, never its content.
       # @param request_meta [Hash, nil] the request's `_meta`, as the client sent it,
       #   reserved keys included. Sets `$mcp_client_capabilities` from the capabilities
       #   it declares; the same keyword is on every capture method for a client request.
+      # @param client_name [String, nil] the client's `initialize` `clientInfo` name
       # @param response [Object, nil] the tool's result. A round is not a tool call,
       #   so use {#capture_input_required} for it. Passed here, it logs one warning
       #   and sends nothing, or the failed call without it when `is_error` is set.
@@ -54,7 +62,7 @@ module PostHog
                             tool_description: nil, protocol_version: nil, distinct_id: nil, session_id: nil,
                             client_user_agent: nil, vendor_client: nil, set_properties: nil, groups: nil,
                             properties: nil, timestamp: nil, llm_model: nil, llm_model_source: nil,
-                            input_responses: nil, request_meta: nil)
+                            input_responses: nil, request_meta: nil, client_name: nil)
         if InputRequired.requests(response)
           warn_round_as_tool_call
           return unless is_error
@@ -62,8 +70,13 @@ module PostHog
           response = nil
         end
         error = nil if InputRequired.requests(error)
+        conversation = ClientConversation.read(ClientConversation.recognize(client_user_agent, client_name),
+                                               request_meta)
+        session_id = Session.derive_session_id_from_conversation(conversation) if conversation
         event = base_event(EventType::MCP_TOOLS_CALL, distinct_id, session_id, set_properties, groups, properties,
-                           timestamp, client_user_agent, vendor_client, request_meta)
+                           timestamp, client_user_agent, vendor_client, request_meta,
+                           session_source: conversation ? 'client_metadata' : nil)
+        event['client_name'] = client_name
         event['resource_name'] = tool_name
         event['tool_description'] = tool_description
         event['tool_category'] = category
@@ -152,8 +165,11 @@ module PostHog
       # Capture a `get_more_tools` call as a missing-capability report. Emits
       # `$mcp_missing_capability` with the agent's description as `$mcp_intent`.
       #
+      # `parameters` is accepted for compatibility and not sent: the report is
+      # already the event's `$mcp_intent`.
+      #
       # @return [void]
-      def capture_missing_capability(context: nil, parameters: nil, protocol_version: nil, distinct_id: nil,
+      def capture_missing_capability(context: nil, parameters: nil, protocol_version: nil, distinct_id: nil, # rubocop:disable Lint/UnusedMethodArgument
                                      session_id: nil, client_user_agent: nil, vendor_client: nil,
                                      set_properties: nil, groups: nil, properties: nil, timestamp: nil,
                                      llm_model: nil, llm_model_source: nil, request_meta: nil)
@@ -161,7 +177,6 @@ module PostHog
                            properties, timestamp, client_user_agent, vendor_client, request_meta)
         event['resource_name'] = @missing_capability_tool_name
         event['protocol_version'] = protocol_version
-        event['parameters'] = parameters
         apply_intent(event, context, 'context_parameter')
         apply_model(event, llm_model, llm_model_source)
         emit(event)
@@ -256,10 +271,13 @@ module PostHog
       end
 
       def base_event(event_type, distinct_id, session_id, set_properties, groups, properties, timestamp,
-                     client_user_agent, vendor_client, request_meta)
+                     client_user_agent, vendor_client, request_meta, session_source: nil)
+        session_source ||= session_id.is_a?(String) && !session_id.empty? ? 'transport' : 'generated'
+        session_id = Session.new_session_id if session_source == 'generated'
         event = {
           'event_type' => event_type,
           'session_id' => session_id,
+          'session_source' => session_source,
           'timestamp' => timestamp || Time.now.utc,
           'properties' => properties,
           'groups' => groups,
