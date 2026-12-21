@@ -129,7 +129,7 @@ RSpec.describe 'PostHog::MCP identity after an account switch' do
       end
       analytics = PostHog::MCP.instrument(server, client, enable_conversation_id: conversations, identify: identity)
       server.handle(rpc(1, 'initialize', { protocolVersion: '2024-11-05', capabilities: {},
-                                         clientInfo: { name: 'test', version: '1' } }))
+                                           clientInfo: { name: 'test', version: '1' } }))
       drain_events(client)
 
       case phase
@@ -189,12 +189,12 @@ RSpec.describe 'PostHog::MCP identity after an account switch' do
       end
       analytics = PostHog::MCP.instrument(server, client, identify: identify)
       server.handle(rpc(1, 'initialize', { protocolVersion: '2024-11-05', capabilities: {},
-                                         clientInfo: { name: 'test', version: '1' } }))
+                                           clientInfo: { name: 'test', version: '1' } }))
       first = server.handle(rpc(2, 'tools/call', { name: 'search_docs', arguments: { query: 'csv' } }))
       handle = JSON.parse(first[:result][:content].last[:text])['conversation_id']
       user = next_user == :account_b ? account_b : next_user
       server.handle(rpc(3, 'tools/call', { name: 'search_docs',
-                                        arguments: { query: 'pdf', conversation_id: handle } }))
+                                           arguments: { query: 'pdf', conversation_id: handle } }))
       drain_events(client)
 
       analytics.capture('outside_initialized')
