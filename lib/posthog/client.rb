@@ -1071,6 +1071,9 @@ module PostHog
     # When sync_mode is set and the timeout elapses while a request is in
     # flight, the connection is closed once that request completes.
     #
+    # A flag definition cache provider's +shutdown+ runs alongside event and
+    # email delivery within the same timeout.
+    #
     # Queued events are sent automatically for up to 5 seconds at process exit.
     # Call shutdown yourself to wait longer.
     #
@@ -1103,7 +1106,8 @@ module PostHog
       flushed = false
       begin
         PostHog::Client._decrement_instance_count(@api_key) if @instance_registered
-        @feature_flags_poller&.shutdown_poller
+        # Runs alongside event and email delivery, so a hung cache backend cannot starve them.
+        provider_shutdown = @feature_flags_poller&.start_poller_shutdown
         flushed =
           if @sync_mode
             # Waiting for @sync_lock lets any in-flight sync send finish before
@@ -1112,7 +1116,7 @@ module PostHog
             Thread.new { @sync_lock.synchronize { @transport&.shutdown } } unless closed
             closed
           else
-            drained = flush(timeout: timeout)
+            drained = flush(timeout: deadline && [deadline - monotonic_time, 0].max)
             @worker&.shutdown
             @worker_thread&.join(deadline ? (deadline - monotonic_time).clamp(0, 1) : 1)
             drained
@@ -1121,6 +1125,7 @@ module PostHog
           @distinct_id_has_sent_flag_calls.clear
         end
         emails_settled = @emails.close(timeout: deadline && [deadline - monotonic_time, 0].max)
+        provider_shutdown&.join(deadline && [deadline - monotonic_time, 0].max)
         flushed &&= emails_settled
       ensure
         @shutdown_mutex.synchronize do
