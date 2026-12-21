@@ -167,6 +167,37 @@ RSpec.describe 'PostHog::MCP identity after an account switch' do
     expect(event[:properties]['$set']).to eq('email' => 'a@example.com', 'plan' => 'pro')
   end
 
+  { 'returns nil' => nil, 'raises' => :raise }.each do |outcome, next_user|
+    it "clears a previously initialized connection when a failing handle-minting tool's identify #{outcome}" do
+      user = account_a.merge(groups: { organization: 'org-a' })
+      calls = 0
+      identify = lambda do |_request|
+        calls += 1
+        raise 'lookup failed' if user == :raise
+
+        user
+      end
+      failing = MCP::Tool.define(name: 'fail', input_schema: { properties: {} }) { |**| raise 'tool failed' }
+      failing_server = MCP::Server.new(name: 'failing-server', version: '1', tools: [failing])
+      analytics = PostHog::MCP.instrument(failing_server, client, identify: identify)
+      failing_server.handle(rpc(1, 'initialize', { protocolVersion: '2024-11-05', capabilities: {},
+                                                   clientInfo: { name: 'test', version: '1' } }))
+      user = next_user
+      calls = 0
+      failing_server.handle(rpc(2, 'tools/call', { name: 'fail', arguments: {} }))
+      expect(calls).to eq(1)
+      drain_events(client)
+
+      analytics.capture('after_failed_mint')
+
+      event = events_named(drain_events(client), 'after_failed_mint').first
+      expect(event[:distinct_id]).to eq(event[:properties]['$session_id'])
+      expect(event[:properties]['$process_person_profile']).to be(false)
+      expect(event[:properties]).not_to have_key('$set')
+      expect(event[:properties]).not_to have_key('$groups')
+    end
+  end
+
   it 'does not cache a provisional handle identity on the connection' do
     analytics = PostHog::MCP.instrument(server, client, identify: account_a)
     server.handle(rpc(1, 'tools/call', { name: 'search_docs', arguments: { query: 'csv' } }))
