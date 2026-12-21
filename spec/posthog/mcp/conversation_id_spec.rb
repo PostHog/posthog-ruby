@@ -5,32 +5,53 @@ require_relative 'spec_helper'
 RSpec.describe PostHog::MCP::ConversationId do
   let(:handle) { '019fd2b0-1111-7111-8111-111111111111' }
 
-  describe '.resolve' do
-    it 'echoes a minted-shaped handle (lowercased) and mints over anything else' do
-      expect(described_class.resolve(true, handle)).to eq([handle, false])
-      expect(described_class.resolve(true, " #{handle.upcase} ")).to eq([handle, false])
-      %w[conv-1 1 session chat_abc not-a-uuid 019fd2b0-1111-4111-8111-111111111111].each do |value|
-        id, minted = described_class.resolve(true, value)
-        expect(minted).to be(true)
-        expect(id).not_to eq(value)
-        expect(id).to match(described_class::MINTED_CONVERSATION_ID)
-      end
-      minted_id, = described_class.resolve(true, nil)
-      expect(described_class.resolve(true, minted_id)).to eq([minted_id, false])
-    end
-
-    it 'mints when handed no value it owns' do
-      # A tool that declares `conversation_id` itself is never stripped, so nothing
-      # reaches `.resolve` and its value cannot anchor an analytics conversation.
-      [nil, 123, '   '].each do |supplied|
-        id, minted = described_class.resolve(true, supplied)
-        expect(minted).to be(true)
-        expect(id).to match(described_class::MINTED_CONVERSATION_ID)
+  describe 'handle resolution on a tool call' do
+    let(:client) { new_test_client }
+    let(:search) do
+      MCP::Tool.define(name: 'search_docs', input_schema: { properties: { query: { type: 'string' } } }) do |**|
+        MCP::Tool::Response.new([{ type: 'text', text: 'Found 3 results' }])
       end
     end
+    let(:server) { MCP::Server.new(name: 'docs-server', version: '1.0.0', tools: [search]) }
 
-    it 'is inert when disabled' do
-      expect(described_class.resolve(false, handle)).to eq([nil, false])
+    before { allow(Kernel).to receive(:warn) }
+
+    # Calls search_docs with `supplied` as its conversation_id argument, and returns
+    # the handle appended to the result (nil when none) and the event's conversation id.
+    def call_with(supplied)
+      arguments = { query: 'csv' }
+      arguments[:conversation_id] = supplied unless supplied.nil?
+      texts = server.handle(rpc(2, 'tools/call', { name: 'search_docs', arguments: arguments }))[:result][:content]
+                    .map { |block| block[:text] }
+      appended = texts.size > 1 ? JSON.parse(texts.last)['conversation_id'] : nil
+      event = events_named(drain_events(client), '$mcp_tool_call').first[:properties]
+      [appended, event['$mcp_conversation_id']]
+    end
+
+    it 'echoes a minted-shaped handle, trimmed and lowercased, without appending one' do
+      PostHog::MCP.instrument(server, client)
+
+      expect(call_with(handle)).to eq([nil, handle])
+      expect(call_with(" #{handle.upcase} ")).to eq([nil, handle])
+    end
+
+    it 'mints and returns a handle over any value it does not own, and echoes that handle next' do
+      PostHog::MCP.instrument(server, client)
+
+      ['conv-1', '1', 'chat_abc', 'not-a-uuid', '019fd2b0-1111-4111-8111-111111111111', nil, 123, '   '].each do |value|
+        appended, recorded = call_with(value)
+        expect(appended).to match(described_class::MINTED_CONVERSATION_ID)
+        expect(appended).not_to eq(value)
+        expect(recorded).to eq(appended)
+        expect(call_with(appended)).to eq([nil, appended])
+      end
+    end
+
+    it 'neither echoes nor mints with conversation anchoring off' do
+      PostHog::MCP.instrument(server, client, enable_conversation_id: false)
+
+      expect(call_with(handle)).to eq([nil, nil])
+      expect(call_with(nil)).to eq([nil, nil])
     end
   end
 

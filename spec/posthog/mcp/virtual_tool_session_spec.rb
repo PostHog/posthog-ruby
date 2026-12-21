@@ -104,6 +104,25 @@ RSpec.describe 'PostHog::MCP get_more_tools sessions' do
     end
   end
 
+  it 'files a custom event captured during the call in the report session, for an echoed and a minted handle' do
+    analytics = PostHog::MCP.instrument(server, client, report_missing: true)
+    server.configuration = MCP::Configuration.new(around_request: lambda { |_data, &handler|
+      analytics.capture('hook_event')
+      handler.call
+    })
+
+    [{ conversation_id: handle }, {}].each do |arguments|
+      report(arguments)
+      events = drain_events(client)
+      custom = events_named(events, 'hook_event').first[:properties]
+      expect(custom['$session_id']).to eq(missing_capability_in(events)['$session_id'])
+    end
+  end
+
+  def missing_capability_in(events)
+    events_named(events, '$mcp_missing_capability').first[:properties]
+  end
+
   it 'drops a freshly minted handle if get_more_tools raises, but keeps an echoed handle' do
     server.configuration = MCP::Configuration.new(around_request: ->(_data, &_handler) { raise 'boom' })
     PostHog::MCP.instrument(server, client, report_missing: true)
