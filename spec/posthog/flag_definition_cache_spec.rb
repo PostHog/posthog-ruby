@@ -1514,16 +1514,10 @@ module PostHog
             poller = get_poller(client)
             client.shutdown
 
-            report_on_exception = Thread.report_on_exception
-            Thread.report_on_exception = false
-            begin
-              hanging.release << true
-              deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 2
-              sleep 0.01 while poller.instance_variable_get(:@cache_provider_call_running) &&
-                               Process.clock_gettime(Process::CLOCK_MONOTONIC) < deadline
-            ensure
-              Thread.report_on_exception = report_on_exception
-            end
+            hanging.release << true
+            deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 2
+            sleep 0.01 while poller.instance_variable_get(:@cache_provider_call_running) &&
+                             Process.clock_gettime(Process::CLOCK_MONOTONIC) < deadline
 
             expect(hanging.shutdown_call_count).to eq(1)
             expect(Logging.logger).to have_received(:error)
