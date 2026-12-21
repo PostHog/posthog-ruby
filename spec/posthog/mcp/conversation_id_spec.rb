@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require_relative 'spec_helper'
+require 'open3'
 
 RSpec.describe PostHog::MCP::ConversationId do
   let(:handle) { '019fd2b0-1111-7111-8111-111111111111' }
@@ -190,6 +191,34 @@ RSpec.describe PostHog::MCP::ConversationId do
         expect(described_class.inject_prompt_back({ content: content }, 'conv-123')[:content])
           .to eq(content + [handle_block])
       end
+    end
+
+    it 'keeps the separate block for text in an encoding that is not ASCII-compatible' do
+      text = '{"a":1}'.encode('UTF-16BE')
+      result = described_class.inject_prompt_back({ content: [{ type: 'text', text: text }] }, 'conv-123')
+      expect(result[:content]).to eq([{ type: 'text', text: text }, handle_block])
+    end
+
+    # Ruby 3.4 and earlier bundle a json gem older than 2.10, which ignores
+    # `allow_comments: false`, so the fold runs there in a process without the bundle.
+    it 'keeps the separate block for JSON with comments on the json gem Ruby bundles' do
+      texts = ["{\"a\":1 // note\n}", '{/* note */}', '{"a":1} // }']
+      script = <<~RUBY
+        module PostHog; module MCP; end; end
+        require 'posthog/mcp/conversation_id'
+        content = #{texts.inspect}.map do |text|
+          PostHog::MCP::ConversationId.inject_prompt_back({ content: [{ type: 'text', text: text }] }, 'conv-123')
+        end
+        puts JSON.generate(version: JSON::VERSION, content: content.map { |result| result[:content] })
+      RUBY
+      stdout, stderr, status = Bundler.with_unbundled_env do
+        Open3.capture3(RbConfig.ruby, '--disable-gems', '-Ilib', '-e', script)
+      end
+
+      expect(status).to be_success, stderr
+      output = JSON.parse(stdout)
+      expected = texts.map { |text| [{ 'type' => 'text', 'text' => text }, handle_block.transform_keys(&:to_s)] }
+      expect(output['content']).to eq(expected), "json #{output['version']}"
     end
 
     it 'keeps the block and result key styles and the block members it folds into' do

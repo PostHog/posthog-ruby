@@ -92,17 +92,24 @@ module PostHog
       # would change the tool's formatting and number spellings, such as `1.50`.
       #
       # @return [String, nil] the text with the handle added, or nil when the text is
-      #   not one JSON object or the object already has a top-level `conversation_id`
+      #   not one JSON object, the object already has a top-level `conversation_id`,
+      #   or the spliced text does not read back with the handle
       def fold_handle(text, conversation_id)
-        return nil unless text.is_a?(String)
+        return nil unless text.is_a?(String) && text.encoding.ascii_compatible?
 
         closing = end_before_space(text, text.bytesize) - 1
-        return nil unless closing.positive? && text.getbyte(closing) == '}'.ord && json_object_without_handle?(text)
+        return nil unless closing.positive? && text.getbyte(closing) == '}'.ord
+
+        original = parse_object(text)
+        return nil if original.nil? || original.key?(PARAM_NAME)
 
         last = end_before_space(text, closing)
         separator = text.getbyte(last - 1) == '{'.ord ? '' : ','
         member = JSON.generate(PARAM_NAME => conversation_id)[1...-1]
-        "#{text.byteslice(0, last)}#{separator}#{member}#{text.byteslice(last..)}"
+        folded = "#{text.byteslice(0, last)}#{separator}#{member}#{text.byteslice(last..)}"
+        # A json gem older than 2.10, which Ruby 3.4 and earlier bundle, ignores
+        # `allow_comments: false`, and a comment can swallow the spliced member.
+        folded if parse_object(folded)&.fetch(PARAM_NAME, nil) == conversation_id
       end
 
       # @return [Integer] the byte offset where the JSON whitespace that ends `text[0, stop]` starts
@@ -111,11 +118,12 @@ module PostHog
         stop
       end
 
-      def json_object_without_handle?(text)
+      # @return [Hash, nil] the JSON object `text` holds, or nil when it holds anything else
+      def parse_object(text)
         parsed = JSON.parse(text, allow_nan: false, allow_comments: false, allow_duplicate_key: true)
-        parsed.is_a?(Hash) && !parsed.key?(PARAM_NAME)
+        parsed if parsed.is_a?(Hash)
       rescue JSON::ParserError, EncodingError
-        false
+        nil
       end
 
       # Mirror the handle into `structuredContent` for tools whose output schema
