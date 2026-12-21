@@ -111,6 +111,7 @@ module PostHog
         @client_capabilities = ClientCapabilities.from_meta(envelope_meta)
         @data.http_transport_seen = true if http?
         @identified_in_request = {}
+        @provisional_identity_session = nil
         @session_sources = {}
       end
 
@@ -554,7 +555,7 @@ module PostHog
       # until the call returns, so it stays out of here. {#prepare_request} runs
       # again after the call; the second run is idempotent.
       def prime_session(request, conversation_id, hold_custom_events: false)
-        session_id = prepare_request(request, conversation_id: conversation_id)
+        session_id = prepare_request(request, conversation_id: conversation_id, cache_identity: !hold_custom_events)
         @data.synchronize do
           @scope[:owner] = @data
           @scope[:session_id] = session_id
@@ -583,7 +584,7 @@ module PostHog
       end
 
       # Resolve the session id and run identify.
-      def prepare_request(request, conversation_id: nil, token: nil)
+      def prepare_request(request, conversation_id: nil, token: nil, cache_identity: true)
         token ||= @token
         session_id, source = Session.resolve(@data, mcp_session_id(token), token: token,
                                                                            conversation_id: conversation_id,
@@ -597,15 +598,37 @@ module PostHog
         # `identify` callback runs once per session per request, so preparing
         # twice never asks it the same question twice.
         unless @identified_in_request.key?(session_id)
-          actor = Identity.resolve(@data, session_id, request, extra)
+          actor = Identity.resolve(@data, session_id, request, extra, cache: cache_identity)
+          @provisional_identity_session = session_id unless cache_identity
           # Pin what this request resolved. Every event it emits afterwards -
           # including one a tool body captures through {Analytics} - is attributed
           # to this, never to a re-read of the cache another request may have
           # overwritten while the handler ran.
           @identified_in_request[session_id] = actor
-          @scope[:actor] = actor if @scope.is_a?(Hash)
         end
+        actor = @identified_in_request[session_id]
+        # If no handle was delivered (including a raised tool), settle the provisional
+        # identity on the connection without calling the customer's callback again.
+        if cache_identity && @provisional_identity_session == session_id
+          actor = @data.identified_sessions.merge!(session_id, actor) if actor
+          @data.identified_sessions.delete(session_id) unless actor
+          @identified_in_request[session_id] = actor
+          @provisional_identity_session = nil
+        end
+        @scope[:actor] = actor if @scope.is_a?(Hash)
+        clear_connection_identity(session_id, actor) if cache_identity
         session_id
+      end
+
+      # A stdio connection may have been identified by initialize or tools/list before
+      # an anchored call switched accounts. Keep a valid same-account fallback only.
+      def clear_connection_identity(session_id, actor)
+        return if http? || session_id == @data.session_id
+
+        previous = @data.identified_sessions.get(@data.session_id)
+        return if previous.nil? || (actor && previous.distinct_id == actor.distinct_id)
+
+        @data.identified_sessions.delete(@data.session_id)
       end
 
       # Era is decided by the version the client *asked for*:

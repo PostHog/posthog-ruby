@@ -88,7 +88,124 @@ RSpec.describe 'PostHog::MCP identity after an account switch' do
     expect(event[:properties]['$groups']).to eq('organization' => 'org-a')
   end
 
+  { 'returns nil' => nil, 'raises' => :raise }.each do |outcome, middle_user|
+    it "drops cached properties and groups for the same account after identify #{outcome}" do
+      user = account_a.merge(groups: { organization: 'org-a' })
+      identify = lambda do |_request|
+        raise 'lookup failed' if user == :raise
+
+        user
+      end
+      PostHog::MCP.instrument(server, client, enable_conversation_id: false, identify: identify)
+      server.handle(rpc(2, 'tools/call', { name: 'search_docs', arguments: { query: 'first' } }))
+      user = middle_user
+      server.handle(rpc(3, 'tools/call', { name: 'search_docs', arguments: { query: 'middle' } }))
+      drain_events(client)
+
+      user = { distinct_id: 'account-a', properties: { plan: 'team' } }
+      server.handle(rpc(4, 'tools/call', { name: 'search_docs', arguments: { query: 'after' } }))
+
+      event = events_named(drain_events(client), '$mcp_tool_call').first
+      expect(event[:distinct_id]).to eq('account-a')
+      expect(event[:properties]['$set']).to eq('plan' => 'team')
+      expect(event[:properties]).not_to have_key('$groups')
+    end
+  end
+
+  [
+    ['initialize', true], ['tool call', false], ['same-account handle', true],
+    ['prompt handler', false], ['resource handler', false]
+  ].each do |phase, conversations|
+    it "preserves identified custom captures after #{phase}" do
+      identity = account_a.merge(groups: { organization: 'org-a' })
+      analytics = nil
+      server.define_prompt(name: 'greet', arguments: []) do |_args, **|
+        analytics.capture('identified_custom')
+        MCP::Prompt::Result.new(description: 'greeting', messages: [])
+      end
+      server.define_resource(uri: 'file:///readme', name: 'readme', mime_type: 'text/plain') do
+        analytics.capture('identified_custom')
+        [{ uri: 'file:///readme', text: 'hello' }]
+      end
+      analytics = PostHog::MCP.instrument(server, client, enable_conversation_id: conversations, identify: identity)
+      server.handle(rpc(1, 'initialize', { protocolVersion: '2024-11-05', capabilities: {},
+                                         clientInfo: { name: 'test', version: '1' } }))
+      drain_events(client)
+
+      case phase
+      when 'initialize'
+        analytics.capture('identified_custom')
+      when 'tool call', 'same-account handle'
+        server.handle(rpc(2, 'tools/call', { name: 'search_docs', arguments: { query: 'csv' } }))
+        drain_events(client)
+        analytics.capture('identified_custom')
+      when 'prompt handler'
+        server.handle(rpc(2, 'prompts/get', { name: 'greet', arguments: {} }))
+      when 'resource handler'
+        server.handle(rpc(2, 'resources/read', { uri: 'file:///readme' }))
+      end
+
+      event = events_named(drain_events(client), 'identified_custom').first
+      expect(event[:distinct_id]).to eq('account-a')
+      expect(event[:properties]['$set']).to eq('email' => 'a@example.com', 'plan' => 'pro')
+      expect(event[:properties]['$groups']).to eq('organization' => 'org-a')
+      expect(event[:properties]).not_to have_key('$process_person_profile')
+    end
+  end
+
+  it 'preserves identified custom captures after a tool raises before delivering a handle' do
+    failing = MCP::Tool.define(name: 'fail', input_schema: { properties: {} }) { |**| raise 'tool failed' }
+    failing_server = MCP::Server.new(name: 'failing-server', version: '1', tools: [failing])
+    analytics = PostHog::MCP.instrument(failing_server, client, identify: account_a)
+    failing_server.handle(rpc(1, 'tools/call', { name: 'fail', arguments: {} }))
+    drain_events(client)
+
+    analytics.capture('after_error')
+
+    event = events_named(drain_events(client), 'after_error').first
+    expect(event[:distinct_id]).to eq('account-a')
+    expect(event[:properties]['$set']).to eq('email' => 'a@example.com', 'plan' => 'pro')
+  end
+
+  it 'does not cache a provisional handle identity on the connection' do
+    analytics = PostHog::MCP.instrument(server, client, identify: account_a)
+    server.handle(rpc(1, 'tools/call', { name: 'search_docs', arguments: { query: 'csv' } }))
+    drain_events(client)
+
+    analytics.capture('outside_provisional')
+
+    event = events_named(drain_events(client), 'outside_provisional').first
+    expect(event[:distinct_id]).to eq(event[:properties]['$session_id'])
+    expect(event[:properties]).not_to have_key('$set')
+  end
+
   { 'returns nil' => nil, 'raises' => :raise, 'resolves another account' => :account_b }.each do |outcome, next_user|
+    it "clears a previously initialized connection after an echoed handle #{outcome}" do
+      user = account_a.merge(groups: { organization: 'org-a' })
+      identify = lambda do |_request|
+        raise 'lookup failed' if user == :raise
+
+        user
+      end
+      analytics = PostHog::MCP.instrument(server, client, identify: identify)
+      server.handle(rpc(1, 'initialize', { protocolVersion: '2024-11-05', capabilities: {},
+                                         clientInfo: { name: 'test', version: '1' } }))
+      first = server.handle(rpc(2, 'tools/call', { name: 'search_docs', arguments: { query: 'csv' } }))
+      handle = JSON.parse(first[:result][:content].last[:text])['conversation_id']
+      user = next_user == :account_b ? account_b : next_user
+      server.handle(rpc(3, 'tools/call', { name: 'search_docs',
+                                        arguments: { query: 'pdf', conversation_id: handle } }))
+      drain_events(client)
+
+      analytics.capture('outside_initialized')
+
+      event = events_named(drain_events(client), 'outside_initialized').first
+      expect(event[:distinct_id]).to eq(event[:properties]['$session_id'])
+      expect(event[:properties]['$process_person_profile']).to be(false)
+      expect(event[:properties]).not_to have_key('$set')
+      expect(event[:properties]).not_to have_key('$groups')
+    end
+
     it "keeps an out-of-call capture anonymous after an echoed handle #{outcome}" do
       user = account_a.merge(groups: { organization: 'org-a' })
       identify = lambda do |_request|

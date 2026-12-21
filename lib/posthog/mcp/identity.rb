@@ -88,7 +88,7 @@ module PostHog
       # may not be the one calling now.
       #
       # @return [UserIdentity, nil]
-      def resolve(data, session_id, request, extra)
+      def resolve(data, session_id, request, extra, cache: true)
         identify = data.options.identify
         return nil unless identify
 
@@ -101,14 +101,16 @@ module PostHog
         identity = UserIdentity.coerce(result)
         unless identity
           Log.debug(data.options, "Warning: Supplied identify function returned null for session #{session_id}")
-          data.identified_sessions.delete(session_id)
+          data.identified_sessions.delete(session_id) if cache
           return nil
         end
+
+        return identity unless cache
 
         data.identified_sessions.merge!(session_id, identity)
       rescue StandardError => e
         Log.debug(data.options, "Error: identify function threw while identifying session #{session_id} - #{e.message}")
-        data.identified_sessions.delete(session_id)
+        data.identified_sessions.delete(session_id) if cache
         nil
       end
     end

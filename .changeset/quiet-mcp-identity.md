@@ -2,4 +2,4 @@
 "posthog-ruby": patch
 ---
 
-Keep MCP custom events captured outside a request anonymous instead of reusing an earlier account's identity.
+Prevent stale connection identities from leaking into MCP custom events after an account switch under a conversation handle, while preserving identified single-client captures.

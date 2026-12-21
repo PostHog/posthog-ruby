@@ -21,8 +21,7 @@ module PostHog
       #
       # Inside a tool body the session and the identity are the ones pinned to
       # the in-flight request by {Instrumentation}, so a concurrent request on
-      # the same session cannot reattribute this event. Outside a request there
-      # is no resolved actor, so the event is anonymous. Over stdio, where a
+      # the same session cannot reattribute this event. Over stdio, where a
       # server only ever talks to one client, the session is the server's
       # current one. On an HTTP server a call that has lost the request scope
       # gets a standalone session rather than the server's, which may belong to
@@ -129,10 +128,10 @@ module PostHog
       end
 
       # The identity the in-flight request resolved, which {Instrumentation} pinned
-      # on the scope before running the tool body. An out-of-call event has no
-      # request identity; a connection's cached identity may belong to an earlier account.
+      # on the scope before running the tool body. Absent outside a request it
+      # started, and only then is the session-keyed cache consulted instead.
       def scoped_actor(scope)
-        scope&.[](:actor)
+        scope&.key?(:actor) ? scope[:actor] : Instrumentation::UNRESOLVED_ACTOR
       end
 
       def warn_unscoped_capture(data)
