@@ -914,7 +914,7 @@ module PostHog
 
         properties = c.dequeue_last_message[:properties]
         expect(properties['$feature/mixed']).to be(true)
-        expect(properties['$active_feature_flags']).to eq(['mixed'])
+        expect(properties).not_to have_key('$active_feature_flags')
         expect(WebMock).not_to have_requested(:post, flags_endpoint)
       end
 

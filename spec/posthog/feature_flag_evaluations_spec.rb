@@ -112,6 +112,21 @@ module PostHog
         expect(unknown[:properties]['$feature_flag_error']).to eq('flag_missing')
       end
 
+      it 'omits $feature_flag_payload from $feature_flag_called while get_flag_payload still returns it' do
+        stub_flags(flags_response)
+        snapshot = client.evaluate_flags('user-1')
+
+        expect(snapshot.get_flag('variant-flag')).to eq('variant-value')
+        event = drain_messages(client).find { |m| m[:event] == '$feature_flag_called' }
+        expect(event[:properties]).to include(
+          '$feature_flag' => 'variant-flag',
+          '$feature_flag_response' => 'variant-value',
+          '$feature/variant-flag' => 'variant-value'
+        )
+        expect(event[:properties]).not_to have_key('$feature_flag_payload')
+        expect(snapshot.get_flag_payload('variant-flag')).to eq('key' => 'value')
+      end
+
       it 'accepts symbol flag keys when reading a snapshot' do
         stub_flags(flags_response)
         snapshot = client.evaluate_flags('user-1')
@@ -313,7 +328,7 @@ module PostHog
     end
 
     describe 'capture(flags:)' do
-      it 'attaches $feature/* and $active_feature_flags from the snapshot without an extra /flags call' do
+      it 'attaches $feature/* from the snapshot without $active_feature_flags or an extra /flags call' do
         stub_flags(flags_response)
         snapshot = client.evaluate_flags('user-1')
         WebMock.reset_executed_requests!
@@ -326,8 +341,21 @@ module PostHog
         expect(props['$feature/variant-flag']).to eq('variant-value')
         expect(props['$feature/boolean-flag']).to be(true)
         expect(props['$feature/disabled-flag']).to be(false)
-        expect(props['$active_feature_flags']).to eq(%w[boolean-flag variant-flag])
+        expect(props).not_to have_key('$active_feature_flags')
         expect(WebMock).not_to have_requested(:post, FLAGS_ENDPOINT)
+      end
+
+      it 'keeps a caller-supplied $active_feature_flags value' do
+        stub_flags(flags_response)
+        snapshot = client.evaluate_flags('user-1')
+
+        client.capture(
+          distinct_id: 'user-1', event: 'test-event', flags: snapshot,
+          properties: { '$active_feature_flags' => ['custom'] }
+        )
+        event = drain_messages(client).find { |m| m[:event] == 'test-event' }
+        expect(event[:properties]['$active_feature_flags']).to eq(['custom'])
+        expect(event[:properties]['$feature/variant-flag']).to eq('variant-value')
       end
 
       it 'capture(flags: snapshot.only_accessed) attaches only accessed flags' do
@@ -340,7 +368,7 @@ module PostHog
         event = msgs.find { |m| m[:event] == 'test-event' }
         expect(event[:properties]['$feature/boolean-flag']).to be(true)
         expect(event[:properties].keys).not_to include('$feature/variant-flag')
-        expect(event[:properties]['$active_feature_flags']).to eq(%w[boolean-flag])
+        expect(event[:properties]).not_to have_key('$active_feature_flags')
       end
 
       it 'flags: takes precedence over send_feature_flags and warns' do
@@ -362,9 +390,9 @@ module PostHog
         event = drain_messages(client).find { |message| message[:event] == 'test-event' }
         expect(event[:properties]).to include(
           '$feature/variant-flag' => 'variant-value',
-          '$feature/disabled-flag' => false,
-          '$active_feature_flags' => %w[boolean-flag variant-flag]
+          '$feature/disabled-flag' => false
         )
+        expect(event[:properties]).not_to have_key('$active_feature_flags')
       end
 
       it 'logs and ignores flags: when given a non-snapshot value (no NoMethodError)' do
@@ -394,7 +422,7 @@ module PostHog
         event = msgs.find { |m| m[:event] == '$exception' }
         expect(event).not_to be_nil
         expect(event[:properties]['$feature/variant-flag']).to eq('variant-value')
-        expect(event[:properties]['$active_feature_flags']).to eq(%w[boolean-flag variant-flag])
+        expect(event[:properties]).not_to have_key('$active_feature_flags')
       end
     end
 

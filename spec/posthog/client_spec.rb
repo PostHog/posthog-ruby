@@ -644,7 +644,7 @@ module PostHog
         )
         properties = c.dequeue_last_message[:properties]
         expect(properties['$feature/beta-feature']).to eq(false)
-        expect(properties['$active_feature_flags']).to eq([])
+        expect(properties).not_to have_key('$active_feature_flags')
       end
 
       it 'captures feature flags with fallback to server when needed' do
@@ -691,10 +691,10 @@ module PostHog
         expect(properties['$feature/beta-feature']).to eq('random-variant')
         expect(properties['$feature/alpha-feature']).to eq(true)
         expect(properties['$feature/off-feature']).to eq(false)
-        expect(properties['$active_feature_flags']).to eq(%w[beta-feature alpha-feature])
+        expect(properties).not_to have_key('$active_feature_flags')
       end
 
-      it 'captures active feature flags only' do
+      it 'captures feature flag values without $active_feature_flags' do
         flags_response = { 'featureFlags' => { 'beta-feature' => 'random-variant', 'alpha-feature' => true,
                                                'off-feature' => false } }
         stub_request(
@@ -715,7 +715,7 @@ module PostHog
         properties = c.dequeue_last_message[:properties]
         expect(properties['$feature/beta-feature']).to eq('random-variant')
         expect(properties['$feature/alpha-feature']).to eq(true)
-        expect(properties['$active_feature_flags']).to eq(%w[beta-feature alpha-feature])
+        expect(properties).not_to have_key('$active_feature_flags')
       end
 
       it 'captures feature flags when no personal API key is present' do
@@ -739,9 +739,29 @@ module PostHog
         )
         properties = c.dequeue_last_message[:properties]
         expect(properties['$feature/beta-feature']).to eq('random-variant')
-        expect(properties['$active_feature_flags']).to eq(['beta-feature'])
+        expect(properties).not_to have_key('$active_feature_flags')
 
         assert_not_requested :get, 'https://us.i.posthog.com/flags/definitions?token=testsecret&send_cohorts=true'
+      end
+
+      it 'keeps a caller-supplied $active_feature_flags value and empty-string flag values' do
+        flags_response = { 'featureFlags' => { 'beta-feature' => 'random-variant', 'empty-variant' => '' } }
+        stub_request(:post, flags_endpoint)
+          .to_return(status: 200, body: flags_response.to_json)
+        c = Client.new(api_key: API_KEY, test_mode: true)
+
+        c.capture(
+          {
+            distinct_id: 'distinct_id',
+            event: 'ruby test event',
+            properties: { '$active_feature_flags' => ['custom'] },
+            send_feature_flags: true
+          }
+        )
+        properties = c.dequeue_last_message[:properties]
+        expect(properties['$active_feature_flags']).to eq(['custom'])
+        expect(properties['$feature/beta-feature']).to eq('random-variant')
+        expect(properties['$feature/empty-variant']).to eq('')
       end
 
       it 'manages memory well when sending feature flags' do
@@ -1104,7 +1124,7 @@ module PostHog
         )
         properties = c.dequeue_last_message[:properties]
         expect(properties['$feature/beta-feature']).to eq(false)
-        expect(properties['$active_feature_flags']).to eq([])
+        expect(properties).not_to have_key('$active_feature_flags')
       end
 
       it 'captures feature flags with SendFeatureFlagsOptions object' do
@@ -1144,7 +1164,7 @@ module PostHog
         )
         properties = c.dequeue_last_message[:properties]
         expect(properties['$feature/beta-feature']).to eq(false)
-        expect(properties['$active_feature_flags']).to eq([])
+        expect(properties).not_to have_key('$active_feature_flags')
       end
 
       it 'ignores feature flags with invalid send_feature_flags parameter' do
@@ -1212,7 +1232,7 @@ module PostHog
         # Since local evaluation fails (no region property provided) and only_evaluate_locally is true,
         # no server fallback should happen and feature flags should be empty
         expect(properties.key?('$feature/beta-feature')).to be_falsy
-        expect(properties['$active_feature_flags']).to eq([])
+        expect(properties).not_to have_key('$active_feature_flags')
 
         # Verify the server was not called
         assert_not_requested :post, flags_endpoint
@@ -1263,7 +1283,7 @@ module PostHog
         # Since local evaluation fails (no region property provided) and only_evaluate_locally is true,
         # no server fallback should happen and feature flags should be empty
         expect(properties.key?('$feature/beta-feature')).to be_falsy
-        expect(properties['$active_feature_flags']).to eq([])
+        expect(properties).not_to have_key('$active_feature_flags')
 
         # Verify the server was not called
         assert_not_requested :post, flags_endpoint
@@ -1314,7 +1334,7 @@ module PostHog
 
         # Since only_evaluate_locally is explicitly false (not nil), should fallback to server
         expect(properties['$feature/beta-feature']).to eq('server-value')
-        expect(properties['$active_feature_flags']).to eq(['beta-feature'])
+        expect(properties).not_to have_key('$active_feature_flags')
 
         # Verify the server was called because only_evaluate_locally was false
         assert_requested :post, flags_endpoint, times: 1
