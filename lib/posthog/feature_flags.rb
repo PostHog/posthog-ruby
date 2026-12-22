@@ -59,8 +59,7 @@ module PostHog
     SEMVER_MAX_U64 = (1 << 64) - 1
     # Unicode White_Space characters trimmed by the flags service (Rust str::trim).
     # Ruby's String#strip trims NUL and omits non-ASCII Unicode whitespace.
-    SEMVER_WHITESPACE_CLASS = "[\u0009-\u000D\u0020\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]"
-    SEMVER_TRIM_REGEX = /\A#{SEMVER_WHITESPACE_CLASS}+|#{SEMVER_WHITESPACE_CLASS}+\z/
+    SEMVER_NON_WHITESPACE = /[^\u0009-\u000D\u0020\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]/
     SEMVER_INTEGER = '(?:0|[1-9][0-9]*)'
     SEMVER_PRE_RELEASE_PART = "(?:#{SEMVER_INTEGER}|[0-9]*[A-Za-z-][0-9A-Za-z-]*)".freeze
     SEMVER_PRE_RELEASE = "#{SEMVER_PRE_RELEASE_PART}(?:\\.#{SEMVER_PRE_RELEASE_PART})*".freeze
@@ -84,7 +83,7 @@ module PostHog
     \z/x
     SemverVersion = Struct.new(:major, :minor, :patch, :pre, :build)
     SemverRequirement = Struct.new(:kind, :major, :minor, :patch, :pre)
-    private_constant :SEMVER_RANGE_OPERATORS, :SEMVER_MAX_U64, :SEMVER_WHITESPACE_CLASS, :SEMVER_TRIM_REGEX,
+    private_constant :SEMVER_RANGE_OPERATORS, :SEMVER_MAX_U64, :SEMVER_NON_WHITESPACE,
                      :SEMVER_INTEGER, :SEMVER_PRE_RELEASE_PART, :SEMVER_PRE_RELEASE, :SEMVER_BUILD,
                      :SEMVER_VERSION_PATTERN, :SEMVER_REQUIREMENT_PATTERN, :SemverVersion, :SemverRequirement
 
@@ -758,7 +757,8 @@ module PostHog
     # Drops one leading lowercase 'v' before trimming Unicode White_Space, matching the flags service.
     def self.trim_semver(text)
       stripped = text.start_with?('v') ? text.byteslice(1, text.bytesize - 1) : text
-      stripped.gsub(SEMVER_TRIM_REGEX, '')
+      first = stripped.index(SEMVER_NON_WHITESPACE)
+      first ? stripped[first..stripped.rindex(SEMVER_NON_WHITESPACE)] : ''
     end
     private_class_method :trim_semver
 
