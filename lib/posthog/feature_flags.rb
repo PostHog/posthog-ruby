@@ -732,17 +732,23 @@ module PostHog
 
     # Convert a semver operand to a valid UTF-8 string, or nil when it cannot parse as semver.
     def self.semver_operand_string(value)
-      case value
-      when String, Symbol
-        text = value.is_a?(Symbol) ? value.name : value
-        return nil unless text.valid_encoding?
+      text = case value
+             when nil, true, false, Array, Hash
+               return nil
+             when String
+               value
+             when Symbol
+               value.name
+             when Integer
+               return value.to_s
+             when Float
+               return value.finite? ? value.to_s : nil
+             else
+               value.to_s
+             end
+      return nil unless text.is_a?(String) && text.valid_encoding?
 
-        text.encoding == Encoding::UTF_8 ? text : text.encode(Encoding::UTF_8)
-      when Integer
-        value.to_s
-      when Float
-        value.finite? ? value.to_s : nil
-      end
+      text.encoding == Encoding::UTF_8 ? text : text.encode(Encoding::UTF_8)
     rescue EncodingError
       nil
     end

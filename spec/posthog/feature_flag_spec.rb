@@ -2421,6 +2421,27 @@ module PostHog
       end
     end
 
+    it 'with semver operators and custom objects implementing #to_s' do
+      custom_version = Struct.new(:text) do
+        def to_s
+          text
+        end
+      end
+
+      eq_prop = { 'key' => 'version', 'value' => '1.2.3', 'operator' => 'semver_eq' }
+      gte_prop = { 'key' => 'version', 'value' => '1.2.0', 'operator' => 'semver_gte' }
+
+      expect(FeatureFlagsPoller.match_property(eq_prop, { 'version' => Gem::Version.new('1.2.3') })).to be true
+      expect(FeatureFlagsPoller.match_property(gte_prop, { 'version' => Gem::Version.new('1.2.3') })).to be true
+      expect(FeatureFlagsPoller.match_property(eq_prop, { 'version' => custom_version.new('v1.2.3') })).to be true
+      expect(FeatureFlagsPoller.match_property(eq_prop, { 'version' => custom_version.new('-beta') })).to be false
+      expect(FeatureFlagsPoller.match_property(eq_prop, { 'version' => custom_version.new("1.2.\xFF".b) })).to be false
+      expect(FeatureFlagsPoller.match_property(eq_prop, { 'version' => Object.new })).to be false
+      expect(FeatureFlagsPoller.match_property(eq_prop, { 'version' => ['1.2.3'] })).to be false
+      expect(FeatureFlagsPoller.match_property(eq_prop, { 'version' => { version: '1.2.3' } })).to be false
+      expect(FeatureFlagsPoller.match_property(eq_prop, { 'version' => true })).to be false
+    end
+
     it 'with semver operators rejects 4-part versions' do
       property = { 'key' => 'version', 'value' => '1.2.3', 'operator' => 'semver_eq' }
       expect(FeatureFlagsPoller.match_property(property, { 'version' => '1.2.3.4' })).to be false
