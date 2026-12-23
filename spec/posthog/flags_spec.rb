@@ -621,6 +621,85 @@ module PostHog
         expect(WebMock).to have_requested(:get, remote_config_endpoint).once
       end
     end
+
+    [nil, '', '   '].each do |secret_key|
+      it "sends no request when the secret key is #{secret_key.inspect}" do
+        stub_request(:get, %r{/remote_config}).to_return(status: 200, body: { test: 'payload' }.to_json)
+        keyless_client = Client.new(api_key: 'testsecret', secret_key: secret_key, test_mode: true)
+
+        expect(keyless_client.get_remote_config_payload('test-flag')).to be_nil
+        expect(WebMock).not_to have_requested(:get, %r{/remote_config})
+      end
+    end
+
+    it 'sends no request when the project API key is only whitespace' do
+      stub_request(:get, %r{/remote_config}).to_return(status: 200, body: { test: 'payload' }.to_json)
+      stub_request(:get, %r{/flags/definitions}).to_return(status: 200, body: { flags: [] }.to_json)
+      blank_token_client = Client.new(api_key: '   ', secret_key: 'personal_key', test_mode: true)
+
+      expect(blank_token_client.get_remote_config_payload('test-flag')).to be_nil
+      expect(WebMock).not_to have_requested(:get, %r{/remote_config})
+    end
+
+    [
+      ['{}', {}],
+      ['{"foo":["bar","baz"]}', { foo: %w[bar baz] }],
+      ['"{ \"foo\":[\"bar\",\"baz\"]}"', { foo: %w[bar baz] }],
+      ['"[1,2]"', [1, 2]],
+      ['"123"', 123],
+      ['["{\"a\":1}"]', ['{"a":1}']],
+      ['"hello world"', 'hello world'],
+      ['"{broken"', '{broken'],
+      ['""', '']
+    ].each do |body, payload|
+      it "decodes the body #{body} to #{payload.inspect}" do
+        stub_request(:get, remote_config_endpoint).to_return(status: 200, body: body)
+
+        expect(poller.get_remote_config_payload('test-flag')).to eq(payload)
+      end
+    end
+
+    it 'leaves the response status out of a payload it decodes' do
+      stub_request(:get, remote_config_endpoint).to_return(status: 200, body: { test: 'payload' }.to_json)
+
+      expect(poller.get_remote_config_payload('test-flag')).to eq({ test: 'payload' })
+    end
+
+    it 'gives no result and reports no failure for an empty 200 body' do
+      stub_request(:get, remote_config_endpoint).to_return(status: 200, body: '')
+      remote_config_poller = poller
+      log = StringIO.new
+      PostHog::Logging.logger = Logger.new(log, level: Logger::WARN)
+
+      expect(remote_config_poller.get_remote_config_payload('test-flag')).to be_nil
+      expect(log.string).to eq('')
+    end
+
+    [401, 404, 500].each do |status|
+      it "gives no result for HTTP #{status} without raising" do
+        stub_request(:get, remote_config_endpoint)
+          .to_return(status: status, body: { detail: 'nope' }.to_json)
+
+        expect(poller.get_remote_config_payload('test-flag')).to be_nil
+        expect(WebMock).to have_requested(:get, remote_config_endpoint).once
+      end
+    end
+
+    it 'gives no result for a request that does not complete, without raising or retrying' do
+      stub_request(:get, remote_config_endpoint).to_raise(Errno::ECONNREFUSED)
+
+      expect(poller.get_remote_config_payload('test-flag')).to be_nil
+      expect(WebMock).to have_requested(:get, remote_config_endpoint).once
+    end
+
+    it 'reads the payload on a later call after a failure' do
+      stub_request(:get, remote_config_endpoint)
+        .to_raise(Errno::ECONNREFUSED)
+        .then.to_return(status: 200, body: { a: 1 }.to_json)
+
+      expect(poller.get_remote_config_payload('test-flag')).to be_nil
+      expect(poller.get_remote_config_payload('test-flag')).to eq({ a: 1 })
+    end
   end
 
   describe 'Cohort evaluation' do
