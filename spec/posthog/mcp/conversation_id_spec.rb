@@ -175,7 +175,9 @@ RSpec.describe PostHog::MCP::ConversationId do
       'two JSON values' => ['{"a":1} {"b":2}', appended['{"a":1} {"b":2}']],
       'a NaN extension' => ['{"a":NaN}', appended['{"a":NaN}']],
       'a comment inside the object' => ['{"a":1 /* c */}', appended['{"a":1 /* c */}']],
-      'a comment after the object' => ['{"a":1} /* } */', appended['{"a":1} /* } */']]
+      'a comment after the object' => ['{"a":1} /* } */', appended['{"a":1} /* } */']],
+      'a slash inside a string' => ['{"url":"a/b"}', folded['{"url":"a/b","conversation_id":"conv-123"}']],
+      'a comment after an escaped backslash' => ['{"a":"x\\\\" /* c */}', appended['{"a":"x\\\\" /* c */}']]
     }.each do |shape, (text, expected)|
       delivery = expected.length == 1 ? 'the handle as a key' : 'a separate block'
       it "gives a single text block holding #{shape} #{delivery}" do
@@ -201,15 +203,25 @@ RSpec.describe PostHog::MCP::ConversationId do
 
     # Ruby 3.4 and earlier bundle a json gem older than 2.10, which ignores
     # `allow_comments: false`, so the fold runs there in a process without the bundle.
-    it 'keeps the separate block for JSON with comments on the json gem Ruby bundles' do
-      texts = ["{\"a\":1 // note\n}", '{/* note */}', '{"a":1} // }']
+    it 'keeps the separate block for JSON with comments on the json gem Ruby bundles, and folds a / in a string' do
+      separate = ->(text) { [text, '{"conversation_id":"conv-123"}'] }
+      expected = {
+        "{\"a\":1 // note\n}" => separate["{\"a\":1 // note\n}"],
+        '{"a":1 /* c */}' => separate['{"a":1 /* c */}'],
+        '{/* note */}' => separate['{/* note */}'],
+        '{"a":1} // }' => separate['{"a":1} // }'],
+        '{"a":"x\\\\" /* c */}' => separate['{"a":"x\\\\" /* c */}'],
+        '{"url":"a/b"}' => ['{"url":"a/b","conversation_id":"conv-123"}'],
+        '{"a":"x\\"/*"}' => ['{"a":"x\\"/*","conversation_id":"conv-123"}']
+      }
       script = <<~RUBY
         module PostHog; module MCP; end; end
         require 'posthog/mcp/conversation_id'
-        content = #{texts.inspect}.map do |text|
-          PostHog::MCP::ConversationId.inject_prompt_back({ content: [{ type: 'text', text: text }] }, 'conv-123')
+        content = #{expected.keys.inspect}.map do |text|
+          result = PostHog::MCP::ConversationId.inject_prompt_back({ content: [{ type: 'text', text: text }] }, 'conv-123')
+          result[:content].map { |block| block[:text] }
         end
-        puts JSON.generate(version: JSON::VERSION, content: content.map { |result| result[:content] })
+        puts JSON.generate(version: JSON::VERSION, content: content)
       RUBY
       stdout, stderr, status = Bundler.with_unbundled_env do
         Open3.capture3(RbConfig.ruby, '--disable-gems', '-Ilib', '-e', script)
@@ -217,8 +229,7 @@ RSpec.describe PostHog::MCP::ConversationId do
 
       expect(status).to be_success, stderr
       output = JSON.parse(stdout)
-      expected = texts.map { |text| [{ 'type' => 'text', 'text' => text }, handle_block.transform_keys(&:to_s)] }
-      expect(output['content']).to eq(expected), "json #{output['version']}"
+      expect(expected.keys.zip(output['content']).to_h).to eq(expected), "json #{output['version']}"
     end
 
     it 'keeps the block and result key styles and the block members it folds into' do

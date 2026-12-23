@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'json'
+require 'strscan'
 
 module PostHog
   module MCP
@@ -93,7 +94,7 @@ module PostHog
       #
       # @return [String, nil] the text with the handle added, or nil when the text is
       #   not one JSON object, the object already has a top-level `conversation_id`,
-      #   or the spliced text does not read back with the handle
+      #   the text holds a comment, or the spliced text does not read back with the handle
       def fold_handle(text, conversation_id)
         return nil unless text.is_a?(String) && text.encoding.ascii_compatible?
 
@@ -101,14 +102,14 @@ module PostHog
         return nil unless closing.positive? && text.getbyte(closing) == '}'.ord
 
         original = parse_object(text)
-        return nil if original.nil? || original.key?(PARAM_NAME)
+        # A json gem older than 2.10, which Ruby 3.4 and earlier bundle, ignores
+        # `allow_comments: false`, so the parse alone does not keep comments out.
+        return nil if original.nil? || original.key?(PARAM_NAME) || slash_outside_strings?(text)
 
         last = end_before_space(text, closing)
         separator = text.getbyte(last - 1) == '{'.ord ? '' : ','
         member = JSON.generate(PARAM_NAME => conversation_id)[1...-1]
         folded = "#{text.byteslice(0, last)}#{separator}#{member}#{text.byteslice(last..)}"
-        # A json gem older than 2.10, which Ruby 3.4 and earlier bundle, ignores
-        # `allow_comments: false`, and a comment can swallow the spliced member.
         folded if parse_object(folded)&.fetch(PARAM_NAME, nil) == conversation_id
       end
 
@@ -116,6 +117,16 @@ module PostHog
       def end_before_space(text, stop)
         stop -= 1 while stop.positive? && JSON_SPACE_BYTES.include?(text.getbyte(stop - 1))
         stop
+      end
+
+      # A `/` outside a string starts a comment: strict JSON has no other use for it.
+      def slash_outside_strings?(text)
+        scanner = StringScanner.new(text)
+        while scanner.skip_until(%r{["/]})
+          return true if scanner.matched == '/'
+          return false unless scanner.skip(/(?:[^"\\]|\\.)*"/m)
+        end
+        false
       end
 
       # @return [Hash, nil] the JSON object `text` holds, or nil when it holds anything else
