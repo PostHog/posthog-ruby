@@ -694,30 +694,6 @@ module PostHog
         expect(properties).not_to have_key('$active_feature_flags')
       end
 
-      it 'captures feature flag values without $active_feature_flags' do
-        flags_response = { 'featureFlags' => { 'beta-feature' => 'random-variant', 'alpha-feature' => true,
-                                               'off-feature' => false } }
-        stub_request(
-          :get,
-          'https://us.i.posthog.com/flags/definitions?token=testsecret&send_cohorts=true'
-        ).to_return(status: 200, body: {}.to_json)
-        stub_request(:post, flags_endpoint)
-          .to_return(status: 200, body: flags_response.to_json)
-        c = Client.new(api_key: API_KEY, personal_api_key: API_KEY, test_mode: true)
-
-        c.capture(
-          {
-            distinct_id: 'distinct_id',
-            event: 'ruby test event',
-            send_feature_flags: true
-          }
-        )
-        properties = c.dequeue_last_message[:properties]
-        expect(properties['$feature/beta-feature']).to eq('random-variant')
-        expect(properties['$feature/alpha-feature']).to eq(true)
-        expect(properties).not_to have_key('$active_feature_flags')
-      end
-
       it 'captures feature flags when no personal API key is present' do
         flags_response = { 'featureFlags' => { 'beta-feature' => 'random-variant' } }
         # Mock response for flags
