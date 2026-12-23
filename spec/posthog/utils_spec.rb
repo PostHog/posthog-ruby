@@ -5,23 +5,32 @@ require 'open3'
 
 module PostHog
   describe Utils do
-    it 'size limited dict works' do
+    it 'size limited dict evicts only the oldest entry once it is full' do
       size = 10
       dict = PostHog::Utils::SizeLimitedHash.new(size)
       (0..100).each do |i|
         dict[i] = i
 
         expect(dict[i]).to eq(i)
-        expect(dict.length).to eq((i % size) + 1)
+        expect(dict.length).to eq([i + 1, size].min)
 
-        next unless i % size == 0
+        next if i < size
 
-        # old numbers should've been removed
-        expect(dict[i - 1]).to be_nil
-        expect(dict[i - 3]).to be_nil
-        expect(dict[i - 5]).to be_nil
-        expect(dict[i - 9]).to be_nil
+        # the oldest entry is gone, but every other recent one survives
+        expect(dict[i - size]).to be_nil
+        expect(dict.keys).to eq(((i - size + 1)..i).to_a)
       end
+    end
+
+    it 'size limited dict does not evict when overwriting an existing key' do
+      size = 3
+      dict = PostHog::Utils::SizeLimitedHash.new(size)
+      (1..size).each { |i| dict[i] = i }
+
+      dict[1] = 'updated'
+
+      expect(dict.keys).to eq([1, 2, 3])
+      expect(dict[1]).to eq('updated')
     end
 
     it 'size limited dict works with default block generator' do

@@ -29,6 +29,12 @@ module PostHog
     # context properties, `$feature/<key>`, payloads, system metadata — is
     # stripped. Includes symbol forms so allowlisted properties supplied
     # through context with symbol keys survive.
+    #
+    # The session-attribution entries are kept because web analytics reads a
+    # session's initial attribution from the first event in that session, and a
+    # minimized event can be that first event — stripping them would null out
+    # attribution for the whole session. Full `$referrer` stays out; only
+    # `$referring_domain` and the bare campaign/click-id keys survive.
     MINIMAL_FLAG_CALLED_EVENT_PROPERTIES = %w[
       $feature_flag
       $feature_flag_response
@@ -47,6 +53,16 @@ module PostHog
       $lib
       $lib_version
       $release_id
+      $referring_domain
+      utm_source
+      utm_medium
+      utm_campaign
+      utm_content
+      utm_term
+      gad_source
+      mc_cid
+      gclid
+      fbclid
     ].flat_map { |key| [key, key.to_sym] }.freeze
     private_constant :MINIMAL_FLAG_CALLED_EVENT_PROPERTIES
 
