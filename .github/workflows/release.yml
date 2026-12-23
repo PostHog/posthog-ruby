@@ -6,6 +6,12 @@ on:
     paths:
       - '.changeset/*.md'
   workflow_dispatch:
+    inputs:
+      allow_untagged:
+        description: 'Allow bumping past an unfinished release on main (use only to abandon it)'
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -28,6 +34,11 @@ jobs:
         with:
           ref: main
           fetch-depth: 0
+
+      - name: Check for an unfinished release
+        env:
+          ALLOW_UNTAGGED: ${{ inputs.allow_untagged && 'true' || '' }}
+        run: node scripts/release-state.cjs check-previous ${ALLOW_UNTAGGED:+--allow-untagged}
 
       - name: Check for changesets
         id: check
@@ -78,7 +89,10 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Apply changesets
-        run: pnpm changeset version
+        run: |
+          node scripts/release-state.cjs check-previous --allow-untagged --state "$RUNNER_TEMP/unfinished.json"
+          pnpm changeset version
+          node scripts/release-state.cjs check-abandoned --state "$RUNNER_TEMP/unfinished.json"
 
       - name: Sync versions to Ruby files
         run: ./scripts/bump-version.sh
@@ -121,6 +135,13 @@ jobs:
             git diff --cached -- '*/package.json' '*/CHANGELOG.md' 'lib/posthog/version.rb' 'posthog-rails/lib/posthog/rails/version.rb'
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+      # After the patch is created, so that the gems can't end up in it.
+      - name: Build gems
+        run: |
+          gem build posthog-ruby.gemspec --output "$RUNNER_TEMP/posthog-ruby.gem"
+          cd posthog-rails
+          gem build posthog-rails.gemspec --output "$RUNNER_TEMP/posthog-rails.gem"
 
       - name: Upload release patch
         if: steps.patch.outputs.changed == 'true'
@@ -368,9 +389,6 @@ jobs:
           if git diff --quiet HEAD^ HEAD -- "$PACKAGE_JSON"; then
             echo "$PACKAGE_NAME version did not change in the version-bump commit"
             echo "has-new-version=false" >> "$GITHUB_OUTPUT"
-          elif git rev-parse "$RELEASE_TAG" >/dev/null 2>&1; then
-            echo "Tag $RELEASE_TAG already exists - no new version to release"
-            echo "has-new-version=false" >> "$GITHUB_OUTPUT"
           else
             echo "New $PACKAGE_NAME version detected: $CURRENT_VERSION"
             echo "has-new-version=true" >> "$GITHUB_OUTPUT"
@@ -385,7 +403,6 @@ jobs:
           name: posthog-ruby
           path: .
           gemspec: posthog-ruby.gemspec
-          changelog: posthog-ruby/CHANGELOG.md
           version: ${{ steps.detect-ruby.outputs.version }}
           tag: ${{ steps.detect-ruby.outputs.tag }}
           release-commit: ${{ steps.release-commit.outputs.sha }}
@@ -409,9 +426,6 @@ jobs:
           if git diff --quiet HEAD^ HEAD -- "$PACKAGE_JSON"; then
             echo "$PACKAGE_NAME version did not change in the version-bump commit"
             echo "has-new-version=false" >> "$GITHUB_OUTPUT"
-          elif git rev-parse "$RELEASE_TAG" >/dev/null 2>&1; then
-            echo "Tag $RELEASE_TAG already exists - no new version to release"
-            echo "has-new-version=false" >> "$GITHUB_OUTPUT"
           else
             echo "New $PACKAGE_NAME version detected: $CURRENT_VERSION"
             echo "has-new-version=true" >> "$GITHUB_OUTPUT"
@@ -426,7 +440,6 @@ jobs:
           name: posthog-rails
           path: posthog-rails
           gemspec: posthog-rails.gemspec
-          changelog: posthog-rails/CHANGELOG.md
           version: ${{ steps.detect-rails.outputs.version }}
           tag: ${{ steps.detect-rails.outputs.tag }}
           release-commit: ${{ steps.release-commit.outputs.sha }}

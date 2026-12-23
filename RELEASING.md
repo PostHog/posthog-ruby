@@ -58,6 +58,17 @@ You can also manually trigger the release workflow from the Actions tab, as long
 
 ## Troubleshooting
 
+### Unfinished releases
+
+The version bump is committed to `main` before the packages are published. If a later step fails, `main` holds a version that never fully shipped. Until every package version on `main` has a tag, every new `Release` run fails at `Check for an unfinished release`, even with no pending changesets, so the next release can't bump past it.
+
+1. Open the `Release` run that failed and use **Re-run failed jobs**, not **Re-run all jobs**. After approval, it publishes from the version bump commit that is already on `main`, and skips whatever is already done.
+2. Re-run the blocked `Release` run, if there is one.
+
+If the run can't be re-run, for example because it is more than 30 days old, check RubyGems. If the version is there, create the missing tag, for example `posthog-ruby-vX.Y.Z`, on the version bump commit by hand, then its GitHub Release. `node scripts/release-state.cjs notes --package <name> --version <version>` prints the notes.
+
+As a last resort, abandon a version that was never published. Merge a changeset for each package named in the error, then run `Release` from the Actions tab with `allow_untagged` selected. The run fails before approval if an abandoned version would stay on `main`. The next GitHub Release includes the abandoned version's changelog entry.
+
 ### Failed or cancelled release
 
 The independent [release failure notification workflow](.github/workflows/release-failure-notification.yml) checks every completed `main` release attempt and alerts if a job failed, timed out, or was cancelled. This includes runner startup failures and cancellations with job records. It also alerts when the run did not succeed, no job failed, and the `Release and publish` job was never created, for example when GitHub Actions stops a run before that job starts. Once the `Release and publish` job has published each gem or skipped it for lack of a version bump, alerts describe follow-up problems rather than claiming the release failed, and the workflow alerts if the released Slack notification was skipped. It only acts on runs that a push or a manual dispatch started in this repository.

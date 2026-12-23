@@ -17,9 +17,6 @@ inputs:
   gemspec:
     description: "Gemspec file name"
     required: true
-  changelog:
-    description: "Changelog file for the GitHub release notes"
-    required: true
   release-commit:
     description: "The version bump commit the release is built from"
     required: true
@@ -80,6 +77,10 @@ runs:
         RELEASE_VERSION: ${{ inputs.version }}
         PACKAGE_NAME: ${{ inputs.name }}
       run: |
+        if git rev-parse --verify --quiet "refs/tags/$RELEASE_TAG"; then
+          echo "Tag $RELEASE_TAG already exists"
+          exit 0
+        fi
         git tag -a "$RELEASE_TAG" -m "$PACKAGE_NAME $RELEASE_VERSION"
         git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$RELEASE_TAG"
 
@@ -88,19 +89,15 @@ runs:
       env:
         GH_TOKEN: ${{ inputs.github-token }}
         RELEASE_TAG: ${{ inputs.tag }}
-        CHANGELOG_FILE: ${{ inputs.changelog }}
+        PACKAGE_NAME: ${{ inputs.name }}
+        RELEASE_VERSION: ${{ inputs.version }}
         RELEASE_COMMIT: ${{ inputs.release-commit }}
       run: |
-        if [ -f "$CHANGELOG_FILE" ]; then
-          awk -v defText="See $CHANGELOG_FILE" '
-            /^## / { if (found_version) exit; found_version=1; next }
-            found_version { print }
-            END { if (!found_version) print defText }
-          ' "$CHANGELOG_FILE" | sed '/[^[:space:]]/,$!d' | tac | sed '/[^[:space:]]/,$!d' | tac > "$RUNNER_TEMP/release-notes.md"
-        else
-          echo "See $CHANGELOG_FILE" > "$RUNNER_TEMP/release-notes.md"
+        if gh release view "$RELEASE_TAG" --json url --jq .url; then
+          echo "GitHub Release $RELEASE_TAG already exists"
+          exit 0
         fi
-
+        node scripts/release-state.cjs notes --package "$PACKAGE_NAME" --version "$RELEASE_VERSION" > "$RUNNER_TEMP/release-notes.md"
         gh release create "$RELEASE_TAG" \
           --target "$RELEASE_COMMIT" \
           --title "$RELEASE_TAG" \
