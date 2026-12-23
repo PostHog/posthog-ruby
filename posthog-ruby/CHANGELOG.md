@@ -1,5 +1,71 @@
 # posthog-ruby
 
+## 3.51.2
+
+### Patch Changes
+
+- 46a6907: `PostHog::MCP` files a custom event captured during a `get_more_tools` call, such as one from an `around_request` hook, in the same session as the call's `$mcp_missing_capability` report. Since `get_more_tools` started taking conversation handles, the report moved to the handle's session while such an event stayed in the connection's session.
+
+## 3.51.1
+
+### Patch Changes
+
+- 4276db2: A `flag_definition_cache_provider` read error or malformed cache data no longer triggers a direct flag definitions request when definitions are already loaded; the SDK logs the error and keeps the loaded definitions. The empty-cache fallback fetch now runs only until definitions first load, so a project with zero flags no longer requests definitions on every poll. A client without a `secret_key` no longer logs a `secret_key` warning on a cache miss or read error.
+  
+  The SDK now waits up to 10 seconds for each `flag_definition_cache_provider` call, including `shutdown`, and calls the provider one method at a time. A call that times out is logged and treated as an error: a fetch decision falls back to fetching from PostHog, a read counts as a cache miss and keeps loaded definitions, and a store keeps the fetched definitions in memory. A call that overlaps one still within its limit, such as a manual reload during a poll, waits for it. While a timed-out call is still running, later calls are skipped, and a forked child doesn't inherit that state, and if that call is still running 10 seconds into shutdown, provider `shutdown` runs once that call returns, unless the process exits first. Once shutdown starts, an in-flight reload or poll no longer calls the provider or requests flag definitions. A hung cache backend can no longer block client construction, polling, reloads, or `Client#shutdown(timeout:)`. Provider `shutdown` now runs alongside event and email delivery, and `Client#shutdown(timeout:)` waits for all of them against the same `timeout` instead of giving event delivery a fresh one, so a hung cache backend neither doubles the shutdown time nor delays event delivery.
+  
+  Every `flag_definition_cache_provider` error, including ones outside `StandardError` such as `NotImplementedError`, `SystemExit`, `Interrupt`, `NoMemoryError` or `SystemStackError`, is now logged and handled like any other provider error instead of escaping from `Client.new`, polling, `reload_feature_flags`, or `Client#shutdown`, which now still flushes queued events. An error raised after the SDK stopped waiting for the call, including when the caller was interrupted, is logged too, and a log failure can no longer escape `Client#shutdown`. Signals sent to the process still reach the application.
+
+## 3.51.0
+
+### Minor Changes
+
+- 76e3bd2: Send events still in the queue, for up to 5 seconds, when a Ruby process ends without calling `shutdown`. This also covers `exit`, SIGTERM and SIGINT. If PostHog can't be reached, a process with queued events can take up to 5 seconds longer to end. Call `shutdown` yourself to wait longer. `shutdown(timeout:)` now returns within its timeout instead of waiting up to one more second for the worker to stop.
+  
+  Set `test_mode: true` in your test suite. The exit flush runs after WebMock is turned off, so queued test events would otherwise be sent to PostHog.
+  
+  A forked child no longer sends events its parent queued before the fork, so they aren't sent twice. Call `flush` before `Process.daemon`, or before a fork when the parent then exits with `exit!`.
+  
+  Rails apps now wait at most 5 seconds in total for PostHog events when the process ends, however many clients they use. Before, an app that couldn't reach PostHog could hang for more than a minute. On a slow network, events not sent in that time are lost. Call `PostHog.flush` at the end of your script or job to wait for all of them.
+
+## 3.50.0
+
+### Minor Changes
+
+- a7f027e: Every event `PostHog::MCP::Client` sends now carries a `$session_id`: the `session_id` you pass, or else a fresh one of its own, which also becomes the anonymous `distinct_id` in place of `"anonymous"`. `capture_tool_call` takes `client_name:`, sends it as `$mcp_client_name`, and groups a call by the conversation id that a recognized client puts in `request_meta:`, such as ChatGPT's `openai/session`. `capture_missing_capability` no longer sends the `parameters:` it is given as `$mcp_parameters`.
+
+## 3.49.0
+
+### Minor Changes
+
+- 1c00ffa: `feature_flags_polling_interval` now has a 5-second minimum: a lower value, including a negative one, is raised to 5 with a warning. `0` or an explicit `nil` disables automatic flag definition polling. The initial load still happens, and `reload_feature_flags` still refreshes the definitions. Disabling polling logs a warning that definitions refresh only through `reload_feature_flags`. If the initial load fails, flag reads retry it no sooner than 5 seconds after the last failed attempt, with the wait doubling up to 60 seconds, until a load succeeds; `reload_feature_flags` is not limited by this wait. A quota-limited (402) response counts as a failed load, and `get_all_flags` takes part in these retries. After a later successful load, `get_all_flags` evaluates flags again instead of returning `{}`. A worker forked while a load is in flight can still retry. With `feature_flags_async_load: true`, these retries run in the background, so the read that starts one does not wait for it. Omitting the option keeps the 30-second default, as does `false`. A numeric string such as `'30'` is converted to a number, and a non-numeric string falls back to the 30-second default with a warning.
+  
+  Billing: because an explicit `nil` now disables polling, definitions refresh only through these retries or `reload_feature_flags`. Each retry and reload is a billed flag definitions request.
+  
+  **Breaking changes:**
+  
+  - `feature_flags_polling_interval: nil` used to mean the 30-second default. An explicit `nil` now disables polling. To keep the default, leave the option out or set it to `30`. In posthog-rails, `config.feature_flags_polling_interval = nil` now disables polling too.
+  - `feature_flags_polling_interval: 0`, or a negative value, used to raise an `ArgumentError` when local evaluation started. `0` now disables polling, and a negative value is raised to 5 seconds.
+  - A value between 0 and 5 seconds used to poll at that rate. It now polls every 5 seconds and logs a warning.
+
+## 3.48.2
+
+### Patch Changes
+
+- eb96c13: Stop `flush` after two failed uploads in a row, so an `on_error` callback that captures events can't keep it running. `flush` and `shutdown` now return `false` if any upload failed.
+
+## 3.48.1
+
+### Patch Changes
+
+- 808f87a: `PostHog::MCP` attributes each request to the identity its `identify` callback resolves for that request. A session's cached properties and groups now carry over only to the same `distinct_id`, and a request whose `identify` returns nil or raises stays anonymous instead of inheriting the session's earlier identity. Before, a second account that echoed the first account's conversation handle got the first account's `$set` properties, or was attributed to the first account outright.
+
+## 3.48.0
+
+### Minor Changes
+
+- 64eda07: `PostHog::MCP`'s `get_more_tools` virtual tool now follows the conversation handle like any tool: it advertises `conversation_id`, files a report under a handle the agent echoes, and mints and returns one when nothing else groups the call. `$mcp_missing_capability` no longer carries `$mcp_parameters`; the report is already its `$mcp_intent`.
+
 ## 3.47.2
 
 ### Patch Changes

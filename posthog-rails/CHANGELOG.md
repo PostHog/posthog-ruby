@@ -1,5 +1,79 @@
 # posthog-rails
 
+## 3.30.2
+
+### Patch Changes
+
+- Updated dependencies [46a6907]
+  - posthog-ruby@3.51.2
+
+## 3.30.1
+
+### Patch Changes
+
+- Updated dependencies [4276db2]
+  - posthog-ruby@3.51.1
+
+## 3.30.0
+
+### Minor Changes
+
+- 76e3bd2: Send events still in the queue, for up to 5 seconds, when a Ruby process ends without calling `shutdown`. This also covers `exit`, SIGTERM and SIGINT. If PostHog can't be reached, a process with queued events can take up to 5 seconds longer to end. Call `shutdown` yourself to wait longer. `shutdown(timeout:)` now returns within its timeout instead of waiting up to one more second for the worker to stop.
+  
+  Set `test_mode: true` in your test suite. The exit flush runs after WebMock is turned off, so queued test events would otherwise be sent to PostHog.
+  
+  A forked child no longer sends events its parent queued before the fork, so they aren't sent twice. Call `flush` before `Process.daemon`, or before a fork when the parent then exits with `exit!`.
+  
+  Rails apps now wait at most 5 seconds in total for PostHog events when the process ends, however many clients they use. Before, an app that couldn't reach PostHog could hang for more than a minute. On a slow network, events not sent in that time are lost. Call `PostHog.flush` at the end of your script or job to wait for all of them.
+
+### Patch Changes
+
+- Updated dependencies [76e3bd2]
+  - posthog-ruby@3.51.0
+
+## 3.29.1
+
+### Patch Changes
+
+- Updated dependencies [a7f027e]
+  - posthog-ruby@3.50.0
+
+## 3.29.0
+
+### Minor Changes
+
+- 1c00ffa: `config.feature_flags_polling_interval` follows the new posthog-ruby rules. Values below 5, including negative values, are raised to 5 with a warning. `0` or an explicit `nil` disables automatic polling and logs a warning that definitions refresh only through `reload_feature_flags`, and leaving it unset keeps the 30-second default. The setter docs and the generated initializer describe these rules.
+  
+  Billing: with polling disabled, definitions refresh only when flag reads retry a failed initial load (backing off from 5 to 60 seconds) or when `reload_feature_flags` is called. Each retry and reload is a billed flag definitions request.
+  
+  **Breaking change:** `config.feature_flags_polling_interval = nil` used to mean the 30-second default and now disables polling. Leave the setting out, or set it to `30`, to keep the default.
+
+### Patch Changes
+
+- Updated dependencies [1c00ffa]
+  - posthog-ruby@3.49.0
+
+## 3.28.11
+
+### Patch Changes
+
+- Updated dependencies [eb96c13]
+  - posthog-ruby@3.48.2
+
+## 3.28.10
+
+### Patch Changes
+
+- Updated dependencies [808f87a]
+  - posthog-ruby@3.48.1
+
+## 3.28.9
+
+### Patch Changes
+
+- Updated dependencies [64eda07]
+  - posthog-ruby@3.48.0
+
 ## 3.28.8
 
 ### Patch Changes

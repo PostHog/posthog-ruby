@@ -17,6 +17,7 @@ require 'posthog/send_feature_flags_options'
 require 'posthog/exception_capture'
 require 'posthog/emails'
 require 'posthog/internal/context'
+require 'posthog/internal/exit_flush'
 
 module PostHog
   class Client
@@ -99,12 +100,18 @@ module PostHog
     # @option opts [Integer] :batch_size Maximum number of events to send in one async batch.
     # @option opts [Numeric] :flush_interval_seconds Maximum seconds to wait for an async batch to fill before sending.
     #   Defaults to 5.
-    # @option opts [Boolean] :test_mode +true+ if messages should remain queued for testing. Defaults to +false+.
+    # @option opts [Boolean] :test_mode +true+ if messages should remain queued for testing. This also turns off
+    #   the automatic flush at process exit. Defaults to +false+.
     # @option opts [Boolean] :sync_mode +true+ to send events synchronously on the calling thread. Useful in
     #   forking environments like Sidekiq and Resque. Defaults to +false+.
     # @option opts [Proc] :on_error Callback invoked as `on_error.call(status, error)` for API or serialization errors.
-    # @option opts [Integer] :feature_flags_polling_interval How often to poll for feature flag definition changes,
-    #   in seconds. Defaults to 30.
+    # @option opts [Numeric, nil] :feature_flags_polling_interval How often to poll for feature flag definition
+    #   changes, in seconds. Defaults to 30 when omitted. Values below 5 (including negatives) are raised to 5
+    #   with a warning. +0+ or an explicit +nil+ disables automatic polling and logs a warning: definitions still
+    #   load once at startup and on {#reload_feature_flags}. If the startup load fails, flag reads retry it no
+    #   sooner than 5 seconds after the last failed attempt, doubling up to 60 seconds, until a load succeeds.
+    #   A numeric String such as +'30'+ is converted to a number. +false+, or a String that is not a number, uses
+    #   the 30-second default; a non-numeric String also logs a warning.
     # @option opts [Integer] :feature_flag_request_timeout_seconds How long to wait for feature flag evaluation,
     #   in seconds. Defaults to 3.
     # @option opts [Integer] :max_retries How many times to retry batch uploads after the first send attempt.
@@ -115,7 +122,8 @@ module PostHog
     # @option opts [Boolean] :feature_flags_async_load +true+ to fetch feature flag definitions for local
     #   evaluation only on the poller's background thread instead of the calling thread. The constructor
     #   returns without waiting for definitions: the poller fetches immediately on boot and, if that fails,
-    #   keeps retrying on its regular polling interval until a load succeeds. Until then local evaluation
+    #   keeps retrying on its regular polling interval until a load succeeds (with polling disabled, flag reads
+    #   retry a failed boot fetch in the background with the backoff described above). Until then local evaluation
     #   treats definitions as absent (check {#feature_flags_loaded?}), so evaluations return nil with
     #   +only_evaluate_locally: true+, or fall back to the remote flags endpoint (which still runs on the
     #   calling thread) without it. Defaults to +false+.
@@ -168,6 +176,7 @@ module PostHog
 
       @queue = Queue.new
       @queue_mutex = Mutex.new
+      @queue_pid = Process.pid
       @api_key = opts[:api_key]
       @disabled = @api_key.nil? || @api_key.empty?
       @max_queue_size = opts[:max_queue_size] || Defaults::Queue::MAX_SIZE
@@ -195,12 +204,13 @@ module PostHog
       @shutdown_result = false
       @sync_mode = opts[:sync_mode] == true && !opts[:test_mode] && !@disabled
       @on_error = opts[:on_error] || proc { |status, error| }
+      @upload_progress = Concurrent::AtomicReference.new([0, 0].freeze)
       @worker = if opts[:test_mode] || @disabled
                   NoopWorker.new(@queue)
                 elsif @sync_mode
                   nil
                 else
-                  SendWorker.new(@queue, @api_key, opts.merge(headers: @headers))
+                  SendWorker.new(@queue, @api_key, opts.merge(headers: @headers, _upload_progress: @upload_progress))
                 end
       if @sync_mode
         @transport = Transport.new(
@@ -245,7 +255,11 @@ module PostHog
       unless @disabled
         @feature_flags_poller =
           FeatureFlagsPoller.new(
-            opts[:feature_flags_polling_interval],
+            if opts.key?(:feature_flags_polling_interval)
+              opts[:feature_flags_polling_interval]
+            else
+              Defaults::FeatureFlags::POLLING_INTERVAL_SECONDS
+            end,
             secret_key,
             @api_key,
             opts[:host],
@@ -266,6 +280,7 @@ module PostHog
       @env_release_properties = ({ '$release_id' => release_id }.freeze if release_id)
       @error_tracking_release_properties = error_tracking_release_properties(opts[:error_tracking])
       @deprecation_emitted_for = Concurrent::Set.new
+      Internal::ExitFlush.register(self) if @worker.is_a?(SendWorker)
     end
 
     # Sends transactional email from email templates made in PostHog or from content your code rendered, and reads
@@ -278,14 +293,20 @@ module PostHog
     # When sync_mode is enabled, waits until any in-flight request completes or
     # timeout is hit.
     #
-    # Otherwise, waits until the worker has cleared the queue or timeout is hit.
+    # Otherwise, waits until the worker has cleared the queue, uploads repeatedly fail,
+    # or timeout is hit.
     # Note: The asynchronous wait polls and can be starved if another thread is
     # actively continuing to enqueue new events.
+    #
+    # Queued events are also sent automatically when the process exits, for up to
+    # 5 seconds. A forked child drops the queue it inherits from its parent, so
+    # call flush before +Process.daemon+, or before a fork when the parent then
+    # exits with +exit!+.
     #
     # @param timeout [Numeric, nil] Maximum seconds to wait for pending events
     #   to be sent, or +nil+ to wait indefinitely.
     # @return [Boolean] +true+ if all pending events were sent, +false+ if the
-    #   timeout elapsed first.
+    #   timeout elapsed first or an upload failed during this flush.
     def flush(timeout: nil)
       deadline = timeout && (monotonic_time + timeout)
       return synchronized_within?(deadline) {} if @sync_mode # rubocop:disable Lint/EmptyBlock
@@ -295,7 +316,13 @@ module PostHog
         return true
       end
 
-      while !@queue.empty? || @worker.is_requesting?
+      @queue_mutex.synchronize { drop_events_inherited_from_parent }
+      initial_failures = @upload_progress.value.last
+      loop do
+        consecutive_failures, failures = @upload_progress.value
+        return false if !shutdown? && consecutive_failures >= 2 && failures - initial_failures >= 2
+        return @upload_progress.value.last == initial_failures unless events_pending?
+
         ensure_worker_running
         @worker.request_flush
         remaining = deadline && (deadline - monotonic_time)
@@ -303,7 +330,6 @@ module PostHog
 
         sleep(remaining ? remaining.clamp(0, 0.1) : 0.1)
       end
-      true
     end
 
     # Clears the queue without waiting.
@@ -1039,16 +1065,22 @@ module PostHog
     # When sync_mode is not set, this method calls the flush method; see flush
     # method documentation for timeout semantics. Unlike flush, this method
     # stops the worker. So any events still queued after the timeout will not be
-    # sent. After the timeout, this method may wait up to one additional second
-    # for worker and transport cleanup, which may continue after it returns.
+    # sent. It waits for worker and transport cleanup until the timeout, or up
+    # to one second without a timeout. Cleanup may continue after it returns.
     #
     # When sync_mode is set and the timeout elapses while a request is in
     # flight, the connection is closed once that request completes.
     #
+    # A flag definition cache provider's +shutdown+ runs alongside event and
+    # email delivery within the same timeout.
+    #
+    # Queued events are sent automatically for up to 5 seconds at process exit.
+    # Call shutdown yourself to wait longer.
+    #
     # @param timeout [Numeric, nil] Maximum seconds to wait for pending events
     #   to be sent, or +nil+ to wait indefinitely.
     # @return [Boolean] +true+ if all pending events were sent, +false+ if the
-    #   timeout elapsed first.
+    #   timeout elapsed first or an upload failed during this flush.
     def shutdown(timeout: nil)
       deadline = timeout && (monotonic_time + timeout)
       shutdown_result = @shutdown_mutex.synchronize do
@@ -1074,7 +1106,8 @@ module PostHog
       flushed = false
       begin
         PostHog::Client._decrement_instance_count(@api_key) if @instance_registered
-        @feature_flags_poller&.shutdown_poller
+        # Runs alongside event and email delivery, so a hung cache backend cannot starve them.
+        provider_shutdown = @feature_flags_poller&.start_poller_shutdown
         flushed =
           if @sync_mode
             # Waiting for @sync_lock lets any in-flight sync send finish before
@@ -1083,15 +1116,16 @@ module PostHog
             Thread.new { @sync_lock.synchronize { @transport&.shutdown } } unless closed
             closed
           else
-            drained = flush(timeout: timeout)
+            drained = flush(timeout: deadline && [deadline - monotonic_time, 0].max)
             @worker&.shutdown
-            @worker_thread&.join(1)
+            @worker_thread&.join(deadline ? (deadline - monotonic_time).clamp(0, 1) : 1)
             drained
           end
         @distinct_id_has_sent_flag_calls_mutex.synchronize do
           @distinct_id_has_sent_flag_calls.clear
         end
         emails_settled = @emails.close(timeout: deadline && [deadline - monotonic_time, 0].max)
+        provider_shutdown&.join(deadline && [deadline - monotonic_time, 0].max)
         flushed &&= emails_settled
       ensure
         @shutdown_mutex.synchronize do
@@ -1102,7 +1136,52 @@ module PostHog
       end
     end
 
+    # After the first, an exit flush starts only when a batch was delivered after the last exit flush started or
+    # stopped.
+    #
+    # @api private
+    def _start_exit_flush?
+      return false if shutdown? || !worker_running?
+
+      # Read before events_pending?, which a batch leaves only once it is counted as delivered.
+      delivered = @worker.delivered_batches
+      @queue_mutex.synchronize { drop_events_inherited_from_parent }
+      return false if !events_pending? || delivered == @delivered_at_last_exit_flush
+
+      @delivered_at_last_exit_flush = delivered
+      @failures_before_exit_flush = @upload_progress.value.last
+      @worker.request_flush
+      true
+    end
+
+    # Like #flush, an exit flush stops after two failed uploads in a row, even when on_error captures more events.
+    #
+    # @api private
+    def _exit_flush_settled?
+      return true if shutdown?
+
+      consecutive_failures, failures = @upload_progress.value
+      if consecutive_failures >= 2 && failures - @failures_before_exit_flush >= 2
+        @delivered_at_last_exit_flush = @worker.delivered_batches
+        warn_exit_flush_gave_up
+        return true
+      end
+      return true unless events_pending?
+
+      # The worker drops a flush request when an upload fails or its queue runs empty, so a queued event would
+      # otherwise wait for a full batch.
+      ensure_worker_running
+      @worker.request_flush
+      false
+    end
+
     private
+
+    def warn_exit_flush_gave_up
+      logger.warn("Exit flush stopped after uploads kept failing; #{@queue.length} events stay queued")
+    rescue StandardError
+      nil
+    end
 
     def active_trace_properties
       return {} unless defined?(::OpenTelemetry::Trace)
@@ -1325,6 +1404,7 @@ module PostHog
       return send_sync(action) if @sync_mode
 
       queued = @queue_mutex.synchronize do
+        drop_events_inherited_from_parent
         if @queue.length < @max_queue_size
           @queue << action
           true
@@ -1336,6 +1416,7 @@ module PostHog
       if queued
         ensure_worker_running
         @worker.notify
+        Internal::ExitFlush.arm unless @worker.is_a?(NoopWorker)
         true
       else
         logger.warn(
@@ -1480,6 +1561,18 @@ module PostHog
       ensure
         @sync_lock.unlock if locked
       end
+    end
+
+    def events_pending?
+      !@queue.empty? || @worker.is_requesting?
+    end
+
+    # A forked child inherits the parent's queue. Only the parent may send those events. Call with @queue_mutex held.
+    def drop_events_inherited_from_parent
+      return if @queue_pid == Process.pid
+
+      @queue.clear
+      @queue_pid = Process.pid
     end
 
     def worker_running?

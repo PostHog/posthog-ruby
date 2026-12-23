@@ -33,6 +33,7 @@ module PostHog
       @queue = queue
       @api_key = api_key
       @on_error = options[:on_error] || proc { |status, error| }
+      @upload_progress = options[:_upload_progress]
       batch_size = options[:batch_size] || Defaults::MessageBatch::MAX_SIZE
       flush_interval_seconds = options[:flush_interval_seconds] || Defaults::MessageBatch::FLUSH_INTERVAL_SECONDS
       @flush_interval_seconds = flush_interval_seconds.to_f
@@ -42,6 +43,7 @@ module PostHog
       @condition = ConditionVariable.new
       @flush_requested = false
       @shutdown = false
+      @delivered_batches = 0
       @pid = Process.pid
       @transport_options = {
         api_host: options[:host],
@@ -66,15 +68,25 @@ module PostHog
 
         build_batch
 
+        delivered = false
         begin
-          send_batch unless @batch.empty?
+          delivered = send_batch unless @batch.empty?
         ensure
-          @lock.synchronize { @batch.clear }
+          # Counted with the clear, so no one sees a delivered batch as both counted and pending.
+          @lock.synchronize do
+            @batch.clear
+            @delivered_batches += 1 if delivered
+          end
           clear_flush_request_if_idle
         end
       end
     ensure
       shutdown_transport
+    end
+
+    # @return [Integer] Batches the server accepted.
+    def delivered_batches
+      @lock.synchronize { @delivered_batches }
     end
 
     # Request the worker to send any pending events without waiting for the
@@ -153,9 +165,20 @@ module PostHog
       end
     end
 
+    # @return [Boolean] Whether the server accepted the batch.
     def send_batch
       res = @transport.send @api_key, @batch
-      handle_error(res.status, res.error) unless res.status.between?(200, 299)
+      success = res.status.between?(200, 299)
+      @upload_progress&.update do |consecutive_failures, failures|
+        [success ? 0 : consecutive_failures + 1, failures + (success ? 0 : 1)].freeze
+      end
+      unless success
+        # Events captured by on_error belong to a later flush cycle. Without
+        # clearing this request, a failing callback can keep forcing new batches.
+        clear_flush_request
+        handle_error(res.status, res.error)
+      end
+      success
     end
 
     def consume_message_from_queue!

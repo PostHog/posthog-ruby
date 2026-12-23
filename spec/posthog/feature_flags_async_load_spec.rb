@@ -98,6 +98,7 @@ module PostHog
 
     describe 'definitions loading, when the initial load fails' do
       it 'recovers on the polling cadence' do
+        stub_const('PostHog::Defaults::FeatureFlags::MIN_POLLING_INTERVAL_SECONDS', 0)
         attempts = Concurrent::AtomicFixnum.new(0)
         stub_request(:get, definitions_endpoint).to_return do
           if attempts.increment == 1

@@ -19,7 +19,7 @@ RSpec.describe PostHog::MCP::Analytics do
 
     [
       ['raises', -> { raise IOError, 'socket closed' }, 'Failed to flush PostHog client: IOError: socket closed'],
-      ['times out', -> { false }, 'PostHog client flush did not finish within 10s']
+      ['times out', -> { false }, 'PostHog client flush did not finish within 10s or an upload failed']
     ].each do |label, behavior, logged|
       it "returns nil and logs when the client flush #{label}" do
         allow(client).to receive(:flush) { behavior.call }

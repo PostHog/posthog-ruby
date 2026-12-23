@@ -33,9 +33,20 @@ module PostHog
     ].freeze
     # Same bound as the other server SDKs.
     MAX_FLAG_DEPENDENCY_DEPTH = 100
+    # Bounds each flag definition cache provider call, so a hung cache backend cannot stall loading, polling or
+    # shutdown. Matches the other server SDKs.
+    CACHE_PROVIDER_CALL_TIMEOUT_SECONDS = 10
+
+    # A cache provider call timed out, was skipped because an earlier call has not returned, or raised an error
+    # outside StandardError, such as NotImplementedError.
+    class CacheProviderCallError < StandardError; end
     # Path-dependent results are not cached, so a cycle or an over-deep chain could repeat work. Past this many
     # dependency evaluations in one flag evaluation, the remaining dependencies are inconclusive.
     MAX_FLAG_DEPENDENCY_EVALUATIONS = 10_000
+    # With polling disabled, a failed first load is retried on flag reads no sooner than this backoff after the
+    # last failed attempt. It starts at the initial value and doubles after each failure, up to the maximum.
+    INITIAL_LOAD_RETRY_BACKOFF_SECONDS = 5
+    MAX_INITIAL_LOAD_RETRY_BACKOFF_SECONDS = 60
     # Cached for a dependency that requires the server, so a later lookup requires it too without re-evaluating.
     DEPENDENCY_REQUIRES_SERVER = Object.new.freeze
 
@@ -50,8 +61,12 @@ module PostHog
                           ends_with not_ends_with semver_tilde semver_caret semver_wildcard] +
                        REGEX_OPERATORS + NUMERIC_OPERATORS + DATE_OPERATORS + SEMVER_COMPARISON_OPERATORS).freeze
 
-    # @param polling_interval [Integer, nil] Seconds between local feature flag definition polls.
-    #   Defaults to {Defaults::FeatureFlags::POLLING_INTERVAL_SECONDS}.
+    # @param polling_interval [Numeric, String, false, nil] Seconds between local feature flag definition polls.
+    #   +0+ or +nil+ disables automatic polling (definitions still load once at startup and on manual reload, and
+    #   flag reads retry a failed first load with a backoff). Values below
+    #   {Defaults::FeatureFlags::MIN_POLLING_INTERVAL_SECONDS}, including negatives, are raised to that minimum.
+    #   A numeric String is converted to a number; +false+, or any other value that is not a number, uses
+    #   {Defaults::FeatureFlags::POLLING_INTERVAL_SECONDS} (with a warning, except for +false+).
     # @param secret_key [String, nil] Credential used to fetch local evaluation definitions. Accepts either a
     #   Personal API Key (`phx_...`) or a Project Secret API Key (`phs_...`).
     # @param project_api_key [String] Project API key.
@@ -64,7 +79,8 @@ module PostHog
     #   Set to 0 to disable retrying.
     # @param async_load [Boolean] When true, flag definitions are fetched only on the poller thread: an
     #   immediate first tick at construction, then the regular polling cadence, which keeps retrying until a
-    #   load succeeds.
+    #   load succeeds. With polling disabled, a background load runs at construction and, if it fails, flag
+    #   reads retry it in the background with the same backoff as without async_load.
     # @param user_agent [String] User-Agent header sent with feature flag requests.
     # @param flag_definitions_update_mutex [Mutex] Internal lock shared with flag-called deduplication.
     # @param on_flag_definitions_updated [Proc, nil] Internal callback after definitions are applied or discarded,
@@ -83,7 +99,11 @@ module PostHog
       on_flag_definitions_updated: nil,
       flag_definitions_update_mutex: Mutex.new
     )
-      @polling_interval = polling_interval || Defaults::FeatureFlags::POLLING_INTERVAL_SECONDS
+      # Without local evaluation no poller runs, so an interval needing correction is not worth a warning.
+      @polling_interval = resolve_polling_interval(
+        polling_interval,
+        warn: !(secret_key.nil? && flag_definition_cache_provider.nil?)
+      )
       @secret_key = secret_key
       @project_api_key = project_api_key
       @host = host
@@ -91,6 +111,14 @@ module PostHog
       @group_type_mapping = Concurrent::Hash.new
       @cohorts = Concurrent::Hash.new
       @loaded_flags_successfully_once = Concurrent::AtomicBoolean.new
+      # Unlike @loaded_flags_successfully_once, a quota-limited response does not reset this.
+      @definitions_loaded_ever = Concurrent::AtomicBoolean.new
+      @initial_load_retry_mutex = Mutex.new
+      @initial_load_retry_backoff = INITIAL_LOAD_RETRY_BACKOFF_SECONDS
+      @next_initial_load_retry_at = nil
+      @loads_in_flight = 0
+      # A fork drops the parent's load threads, so a child resets the load counter it inherited.
+      @initial_load_retry_pid = Process.pid
       @feature_flags_by_key = nil
       @feature_flag_request_timeout_seconds = feature_flag_request_timeout_seconds
       @feature_flag_request_max_retries =
@@ -116,28 +144,58 @@ module PostHog
       }.freeze)
       @flag_definition_cache_provider = flag_definition_cache_provider
       FlagDefinitionCacheProvider.validate!(@flag_definition_cache_provider) if @flag_definition_cache_provider
+      @cache_provider_call_mutex = Mutex.new
+      @cache_provider_call_finished = ConditionVariable.new
+      @cache_provider_call_running = nil
+      @cache_provider_call_abandoned = false
+      @cache_provider_shutdown_deferred = false
+      @cache_provider_call_pid = Process.pid
+      @cache_provider_fork_mutex = Mutex.new
 
+      @shut_down = Concurrent::AtomicBoolean.new(false)
+      # nil when automatic polling is disabled.
       @task =
-        Concurrent::TimerTask.new(
-          execution_interval: @polling_interval,
-          run_now: @async_load
-        ) { _load_feature_flags }
+        if @polling_interval
+          Concurrent::TimerTask.new(
+            execution_interval: @polling_interval,
+            run_now: @async_load
+          ) { _load_feature_flags }
+        end
 
       # Local evaluation can load definitions from either the API or an external cache.
       if @secret_key.nil? && @flag_definition_cache_provider.nil?
         logger.info 'No secret_key or flag_definition_cache_provider provided, disabling local evaluation'
         @loaded_flags_successfully_once.make_true
       else
+        unless @polling_interval
+          logger.warn(
+            '[FEATURE FLAGS] Automatic flag definition polling is disabled; flag definitions refresh only when ' \
+            'reload_feature_flags is called'
+          )
+        end
         # load once synchronously before timer, unless @async_load
         load_feature_flags unless @async_load
-        @task.execute
+        if @task
+          @task.execute
+        elsif @async_load
+          # Polling is disabled, so there is no timer tick to perform the async initial load. A failure starts
+          # the same read-triggered retry backoff as a failed synchronous initial load.
+          _load_feature_flags_without_polling(true, in_background: true)
+        end
       end
     end
 
     def load_feature_flags(force_reload = false)
-      return if (@loaded_flags_successfully_once.true? || @async_load) && !force_reload
+      return if @loaded_flags_successfully_once.true? && !force_reload
 
-      _load_feature_flags
+      if @task
+        # With async_load, only the poller thread fetches until a load succeeds.
+        return if @async_load && !force_reload
+
+        return _load_feature_flags
+      end
+
+      _load_feature_flags_without_polling(force_reload, in_background: @async_load && !force_reload)
     end
 
     # Whether flag definitions are currently loaded. False until the first
@@ -366,6 +424,8 @@ module PostHog
       only_evaluate_locally = false,
       known_absent: nil, device_id: nil
     )
+      # With polling disabled, a read is the only way to retry after a quota-limited load.
+      load_feature_flags unless @task
       if @quota_limited.true?
         logger.debug 'Not fetching flags from server - quota limited'
         return {}
@@ -519,15 +579,25 @@ module PostHog
       FeatureFlagResult.validate_serialized_payload(response)
     end
 
-    def shutdown_poller
-      @task.shutdown
+    # @param timeout [Numeric, nil] Maximum seconds to wait for the cache provider shutdown, which is
+    #   also bounded by {CACHE_PROVIDER_CALL_TIMEOUT_SECONDS} and may finish after this method returns.
+    def shutdown_poller(timeout: nil)
+      start_poller_shutdown&.join(timeout)
+    end
+
+    # Stops polling at once and starts the cache provider shutdown without waiting for it.
+    #
+    # @return [Thread, nil] the thread running the cache provider shutdown, bounded by
+    #   {CACHE_PROVIDER_CALL_TIMEOUT_SECONDS}, or nil without a provider.
+    def start_poller_shutdown
+      @shut_down.make_true
+      @task&.shutdown
       return unless @flag_definition_cache_provider
 
-      begin
-        @flag_definition_cache_provider.shutdown
-      rescue StandardError => e
-        logger.error("[FEATURE FLAGS] Cache provider shutdown error: #{e}")
-      end
+      Thread.new { _shutdown_cache_provider }
+    rescue ThreadError => e
+      _log_cache_provider_shutdown_error(e)
+      nil
     end
 
     # Class methods
@@ -2251,41 +2321,338 @@ module PostHog
       lookup_table
     end
 
+    # Calls +method_name+ on the cache provider in its own thread and waits at most
+    # CACHE_PROVIDER_CALL_TIMEOUT_SECONDS for it, raising CacheProviderCallError past that. Only one call
+    # runs at a time: while a call the SDK stopped waiting for is still running, later calls raise
+    # CacheProviderCallError, at once or, with +wait_for_idle+, once that call outlasts the same deadline; a
+    # +shutdown+ that outlasts it is deferred until that call returns. Once shutting down, only +shutdown+ is called.
+    # A result returned after the caller stopped waiting is discarded, and an error raised then is logged. Errors
+    # raised in time are re-raised, any outside StandardError, fatal ones included, wrapped in CacheProviderCallError,
+    # so no provider error ever propagates past the SDK's fallbacks.
+    def _call_cache_provider(method_name, *args, wait_for_idle: false)
+      deadline = monotonic_time + CACHE_PROVIDER_CALL_TIMEOUT_SECONDS
+      _forget_parent_cache_provider_call
+      call_token = Object.new
+      results = Thread::Queue.new
+      # Claiming the slot and starting the worker that frees it happen with interrupts such as Timeout.timeout held
+      # off, so an interrupt can't leave the slot claimed with no worker to free it. Waiting for an earlier call
+      # inside still takes them, so a caller can be cut short there.
+      outcome = nil
+      started = false
+      begin
+        Thread.handle_interrupt(Object => :never) do
+          _claim_cache_provider_call(call_token, deadline, method_name, wait_for_idle)
+          begin
+            _start_cache_provider_call(call_token, deadline, results, method_name, args)
+            started = true
+          ensure
+            _release_cache_provider_call(call_token) unless started
+          end
+        end
+        outcome = results.pop(timeout: [deadline - monotonic_time, 0].max)
+      ensure
+        # Also when the caller is cut short, such as by Timeout.timeout around a reload, including by an interrupt
+        # held off until the worker started, so later calls skip the stuck call rather than each waiting for it.
+        if started && outcome.nil?
+          # Interrupts are held off so one can't skip marking the call abandoned, and the rescue only swallows the
+          # logger's own failure; a Ctrl-C or Timeout that arrives meanwhile is delivered once the block exits.
+          Thread.handle_interrupt(Object => :never) do
+            late_outcome = _abandon_cache_provider_call(call_token, results)
+            begin
+              _log_late_cache_provider_error(method_name, late_outcome[1]) if late_outcome&.[](1)
+            rescue Exception # rubocop:disable Lint/RescueException -- must not replace the caller's own exception
+              nil
+            end
+          end
+        end
+      end
+      if outcome.nil?
+        raise CacheProviderCallError,
+              "#{method_name} did not return within #{CACHE_PROVIDER_CALL_TIMEOUT_SECONDS} seconds"
+      end
+
+      value, error = outcome
+      case error
+      when nil then value
+      when StandardError then raise error
+      else raise CacheProviderCallError, "#{error.class}: #{error.message}", cause: error
+      end
+    end
+
+    def _claim_cache_provider_call(call_token, deadline, method_name, wait_for_idle)
+      shutdown = method_name == :shutdown
+      @cache_provider_call_mutex.synchronize do
+        loop do
+          # Provider shutdown may already have closed its connections.
+          raise CacheProviderCallError, 'the client is shutting down' if !shutdown && @shut_down.true?
+          break unless @cache_provider_call_running
+
+          remaining = deadline - monotonic_time
+          # A call still within its own limit is waited for, so overlapping reloads and polls take turns. One the SDK
+          # already gave up on is stuck, so only shutdown waits for it.
+          unless remaining.positive? && (wait_for_idle || !@cache_provider_call_abandoned)
+            if shutdown
+              @cache_provider_shutdown_deferred = true
+              raise CacheProviderCallError,
+                    'an earlier cache provider call has not returned; shutdown runs once it returns'
+            end
+            raise CacheProviderCallError, 'an earlier cache provider call has not returned'
+          end
+
+          Thread.handle_interrupt(Object => :immediate) do
+            @cache_provider_call_finished.wait(@cache_provider_call_mutex, remaining)
+          end
+        end
+        # Shutdown still runs when the slot frees up right at its deadline; nothing would run it later.
+        if !wait_for_idle && monotonic_time >= deadline
+          raise CacheProviderCallError, 'an earlier cache provider call has not returned'
+        end
+
+        @cache_provider_call_running = call_token
+        @cache_provider_call_abandoned = false
+      end
+    end
+
+    def _start_cache_provider_call(call_token, deadline, results, method_name, args)
+      Thread.new do
+        outcome = [nil, nil]
+        begin
+          # The worker inherits the caller's held-off interrupts; the provider gets them back, so its own
+          # Timeout.timeout still works.
+          outcome = Thread.handle_interrupt(Object => :immediate) do
+            [@flag_definition_cache_provider.public_send(method_name, *args), nil]
+          end
+        rescue Exception => e # rubocop:disable Lint/RescueException -- every provider error is contained
+          outcome = [nil, e]
+        ensure
+          late, run_deferred_shutdown =
+            _finish_cache_provider_call(call_token, results, outcome, monotonic_time >= deadline)
+          begin
+            # The caller stopped waiting, so nobody else will see this error.
+            _log_late_cache_provider_error(method_name, outcome[1]) if late && outcome[1]
+          ensure
+            begin
+              # A worker killed at process exit is aborting and can't be interrupted again, so a hung provider
+              # shutdown here would hang the exit.
+              _run_deferred_cache_provider_shutdown if run_deferred_shutdown && Thread.current.status != 'aborting'
+            ensure
+              _release_cache_provider_call(call_token) if run_deferred_shutdown
+            end
+          end
+        end
+      end
+    end
+
+    # Ends the worker's call: publishes its outcome unless the caller stopped waiting, and frees the slot unless a
+    # deferred shutdown is to run in it next. Returns whether the outcome came too late, and whether to run that
+    # shutdown, which runs at most once.
+    def _finish_cache_provider_call(call_token, results, outcome, past_deadline)
+      @cache_provider_call_mutex.synchronize do
+        own_call = @cache_provider_call_running.equal?(call_token)
+        late = past_deadline || (own_call && @cache_provider_call_abandoned)
+        run_deferred_shutdown = own_call && @cache_provider_shutdown_deferred
+        @cache_provider_shutdown_deferred = false if run_deferred_shutdown
+        if own_call && !run_deferred_shutdown
+          @cache_provider_call_running = nil
+          @cache_provider_call_abandoned = false
+          @cache_provider_call_finished.broadcast
+        end
+        # Published under the lock, so a caller giving up at the same moment finds either the call still running
+        # or its outcome in the queue.
+        results << (late ? nil : outcome)
+        [late, run_deferred_shutdown]
+      end
+    end
+
+    def _run_deferred_cache_provider_shutdown
+      Thread.handle_interrupt(Object => :immediate) { @flag_definition_cache_provider.shutdown }
+    rescue Exception => e # rubocop:disable Lint/RescueException -- every provider error is contained
+      _log_cache_provider_shutdown_error("#{e.class}: #{e.message}")
+    end
+
+    # @return [Numeric, nil] the effective polling interval, or nil when automatic polling is disabled.
+    def resolve_polling_interval(polling_interval, warn:)
+      return nil if polling_interval.nil?
+
+      default = Defaults::FeatureFlags::POLLING_INTERVAL_SECONDS
+      # +false+ meant the default before nil and 0 disabled polling, e.g. from `Rails.env.production? && 60`.
+      return default if polling_interval == false
+
+      # is_a? rather than `case/when Numeric`, which does not match ActiveSupport::Duration.
+      unless polling_interval.is_a?(Numeric)
+        # A numeric String, e.g. from an environment variable, was accepted by Concurrent::TimerTask before.
+        parsed = Float(polling_interval, exception: false) if polling_interval.is_a?(String)
+        if parsed.nil?
+          if warn
+            logger.warn(
+              "[FEATURE FLAGS] feature_flags_polling_interval #{polling_interval.inspect} is not a number; " \
+              "using the default #{default} seconds"
+            )
+          end
+          return default
+        end
+        polling_interval = parsed
+      end
+
+      return nil if polling_interval.zero?
+
+      minimum = Defaults::FeatureFlags::MIN_POLLING_INTERVAL_SECONDS
+      return polling_interval if polling_interval >= minimum
+
+      if warn
+        logger.warn(
+          "[FEATURE FLAGS] feature_flags_polling_interval #{polling_interval} is below the minimum; " \
+          "raised to #{minimum} seconds"
+        )
+      end
+      minimum
+    end
+
+    # With polling disabled, flag reads retry a failed first load only when no load is in flight and the
+    # backoff since the last failed attempt has passed. Manual reloads skip these checks. With in_background,
+    # the load runs on a background thread so the caller does not wait for it.
+    def _load_feature_flags_without_polling(force_reload, in_background: false)
+      return if !force_reload && @definitions_loaded_ever.true?
+
+      @initial_load_retry_mutex.synchronize do
+        if @initial_load_retry_pid != Process.pid
+          @initial_load_retry_pid = Process.pid
+          @loads_in_flight = 0
+        end
+        unless force_reload
+          return if @definitions_loaded_ever.true? || @loads_in_flight.positive?
+          return if @next_initial_load_retry_at && monotonic_time < @next_initial_load_retry_at
+        end
+        @loads_in_flight += 1
+      end
+
+      if in_background
+        Concurrent::Promises.future { _run_load_without_polling(skip_if_shut_down: true) }
+      else
+        _run_load_without_polling
+      end
+    end
+
+    def _run_load_without_polling(skip_if_shut_down: false)
+      _load_feature_flags unless skip_if_shut_down && @shut_down.true?
+    ensure
+      @initial_load_retry_mutex.synchronize do
+        @loads_in_flight -= 1
+        unless @definitions_loaded_ever.true?
+          @next_initial_load_retry_at = monotonic_time + @initial_load_retry_backoff
+          @initial_load_retry_backoff = [@initial_load_retry_backoff * 2, MAX_INITIAL_LOAD_RETRY_BACKOFF_SECONDS].min
+        end
+      end
+    end
+
+    def _log_late_cache_provider_error(method_name, error)
+      logger.error(
+        "[FEATURE FLAGS] Cache provider #{method_name} failed after the SDK stopped waiting: " \
+        "#{error.class}: #{error.message}"
+      )
+    rescue StandardError
+      nil
+    end
+
+    # Marks the caller's own call as stuck. By the time the caller gave up, that call may have ended and another
+    # started, which must not be marked; its outcome, already published, is returned instead.
+    def _abandon_cache_provider_call(call_token, results)
+      @cache_provider_call_mutex.synchronize do
+        @cache_provider_call_finished.broadcast
+        if @cache_provider_call_running.equal?(call_token)
+          @cache_provider_call_abandoned = true
+          next nil
+        end
+
+        results.pop(timeout: 0)
+      end
+    end
+
+    def _release_cache_provider_call(call_token)
+      @cache_provider_call_mutex.synchronize do
+        next unless @cache_provider_call_running.equal?(call_token)
+
+        @cache_provider_call_running = nil
+        @cache_provider_call_abandoned = false
+        @cache_provider_call_finished.broadcast
+      end
+    end
+
+    # A forked child inherits the parent's call state, but not the thread that would clear it. Only the thread that
+    # forked survives in the child, so the parent's lock is free there; the fork lock makes one thread reset the state.
+    def _forget_parent_cache_provider_call
+      return if @cache_provider_call_pid == Process.pid
+
+      @cache_provider_fork_mutex.synchronize do
+        next if @cache_provider_call_pid == Process.pid
+
+        @cache_provider_call_mutex = Mutex.new
+        @cache_provider_call_finished = ConditionVariable.new
+        @cache_provider_call_running = nil
+        @cache_provider_call_abandoned = false
+        @cache_provider_shutdown_deferred = false
+        @cache_provider_call_pid = Process.pid
+      end
+    end
+
+    def _shutdown_cache_provider
+      _call_cache_provider(:shutdown, wait_for_idle: true)
+    rescue StandardError => e
+      _log_cache_provider_shutdown_error(e)
+    end
+
+    # Logging can fail on a closed log device at exit, which must not escape Client#shutdown.
+    def _log_cache_provider_shutdown_error(error)
+      logger.error("[FEATURE FLAGS] Cache provider shutdown error: #{error}")
+    rescue StandardError
+      nil
+    end
+
+    # A load still in flight when shutdown starts stops before it fetches, reads or stores definitions, so it
+    # neither starts a request nor reaches the cache provider after provider shutdown.
     def _load_feature_flags
+      return if @shut_down.true?
+
       should_fetch = true
 
       if @flag_definition_cache_provider
         begin
           # Cache-only readers must not acquire or renew fetch leadership.
-          should_fetch = @secret_key && @flag_definition_cache_provider.should_fetch_flag_definitions?
+          should_fetch = @secret_key && _call_cache_provider(:should_fetch_flag_definitions?)
         rescue StandardError => e
           logger.error("[FEATURE FLAGS] Cache provider should_fetch error: #{e}")
           should_fetch = true
         end
       end
 
-      unless should_fetch
-        begin
-          cached_data = @flag_definition_cache_provider.flag_definitions
-          if cached_data
-            unless cached_data.is_a?(Hash) && get_by_symbol_or_string_key(cached_data, 'flags').is_a?(Array)
-              raise ArgumentError, 'Cached flag definitions must contain a flags array'
-            end
+      return if @shut_down.true?
+      return _fetch_and_apply_flag_definitions if should_fetch
+      return if _apply_cached_flag_definitions
+      return if @shut_down.true?
 
-            logger.debug '[FEATURE FLAGS] Using cached flag definitions from external cache'
-            _apply_flag_definitions(cached_data)
-            return
-          elsif @feature_flags.empty?
-            # Emergency fallback: cache empty and no flags loaded -> fetch from API
-            should_fetch = true
-          end
-        rescue StandardError => e
-          logger.error("[FEATURE FLAGS] Cache provider get error: #{e}")
-          should_fetch = true
-        end
+      # Emergency fallback: only a keyed client with nothing loaded fetches past a negative decision.
+      _fetch_and_apply_flag_definitions if @secret_key && !definitions_loaded?
+    end
+
+    # Returns true when the provider supplied definitions that were applied. A miss or read
+    # error leaves any loaded definitions in place.
+    def _apply_cached_flag_definitions
+      cached_data = _call_cache_provider(:flag_definitions)
+      if cached_data.nil?
+        logger.debug '[FEATURE FLAGS] External cache has no flag definitions'
+        return false
       end
 
-      _fetch_and_apply_flag_definitions if should_fetch
+      unless cached_data.is_a?(Hash) && get_by_symbol_or_string_key(cached_data, 'flags').is_a?(Array)
+        raise ArgumentError, 'Cached flag definitions must contain a flags array'
+      end
+
+      logger.debug '[FEATURE FLAGS] Using cached flag definitions from external cache'
+      _apply_flag_definitions(cached_data)
+      true
+    rescue StandardError => e
+      logger.error("[FEATURE FLAGS] Cache provider get error: #{e}")
+      false
     end
 
     def _fetch_and_apply_flag_definitions
@@ -2348,6 +2715,7 @@ module PostHog
 
     def _store_in_cache_provider
       return unless @flag_definition_cache_provider
+      return if @shut_down.true?
 
       begin
         snapshot = _evaluation_snapshot
@@ -2358,7 +2726,7 @@ module PostHog
           minimal_flag_called_events: snapshot[:minimal_flag_called_events],
           property_matching_version: snapshot[:property_matching_version]
         }
-        @flag_definition_cache_provider.on_flag_definitions_received(data)
+        _call_cache_provider(:on_flag_definitions_received, data)
       rescue StandardError => e
         logger.error("[FEATURE FLAGS] Cache provider store error: #{e}")
       end
@@ -2398,6 +2766,8 @@ module PostHog
         @minimal_flag_called_events = minimal_flag_called_events == true
         @flag_definitions_loaded_at.value = (Time.now.to_f * 1000).to_i
         @loaded_flags_successfully_once.make_true if @loaded_flags_successfully_once.false?
+        @definitions_loaded_ever.make_true
+        @quota_limited.make_false
         # Rebuilt from the current definitions, so a flag that is deleted or becomes resolvable is
         # forgotten and warns again if it later returns to an unresolvable definition.
         unwarned_flags = unresolvable_flags.reject { |key, entry| @warned_unresolvable_flags[key] == entry }

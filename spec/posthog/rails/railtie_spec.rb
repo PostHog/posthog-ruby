@@ -41,6 +41,114 @@ RSpec.describe PostHog::Rails::Railtie do
     end
   end
 
+  describe 'direct require' do
+    it 'boots an application that requires posthog/rails without requiring posthog first' do
+      script = <<~RUBY
+        require 'rails'
+        require 'action_controller/railtie'
+        require 'posthog/rails'
+
+        class BootApp < Rails::Application
+          config.eager_load = false
+          config.secret_key_base = 'secret'
+          config.logger = Logger.new(File::NULL)
+        end
+
+        Rails.application.initialize!
+      RUBY
+      stdout, stderr, status = Open3.capture3(RbConfig.ruby, '-Ilib', '-Iposthog-rails/lib', '-e', script)
+
+      expect(status).to be_success, "#{stdout}\n#{stderr}"
+      expect(stderr).not_to include('NameError')
+    end
+  end
+
+  describe 'process-exit shutdown' do
+    let(:clock) { { now: 100.0 } }
+    let(:logs_cap) { PostHog::Rails::Logs::Setup::SHUTDOWN_TIMEOUT_SECONDS }
+    let(:client) { instance_double(PostHog::Client, shutdown: nil) }
+
+    before do
+      allow(PostHog::Utils).to receive(:monotonic_time) { clock[:now] }
+      PostHog.client = client
+      allow(PostHog).to receive(:initialized?).and_return(true)
+    end
+
+    after { PostHog.client = nil }
+
+    def shutdown_for_exit(budget)
+      PostHog::Rails::Railtie.send(:shutdown_for_exit, clock[:now] + budget)
+    end
+
+    it 'caps the logs shutdown and leaves the rest of the budget to the client' do
+      logs_timeout = nil
+      allow(PostHog::Rails::Logs::Setup).to receive(:shutdown) do |timeout:|
+        logs_timeout = timeout
+        clock[:now] += timeout
+      end
+
+      shutdown_for_exit(5)
+
+      expect(logs_timeout).to eq(logs_cap)
+      expect(client).to have_received(:shutdown).with(timeout: 5 - logs_cap)
+    end
+
+    it 'gives logs only what is left when less than the cap remains' do
+      allow(PostHog::Rails::Logs::Setup).to receive(:shutdown) { |timeout:| clock[:now] += timeout }
+
+      shutdown_for_exit(1.5)
+
+      expect(PostHog::Rails::Logs::Setup).to have_received(:shutdown).with(timeout: 1.5)
+      expect(client).to have_received(:shutdown).with(timeout: 0)
+    end
+
+    it 'does not raise when the client shutdown fails and the logger raises too' do
+      allow(PostHog::Rails::Logs::Setup).to receive(:shutdown)
+      allow(client).to receive(:shutdown).and_raise('shutdown failed')
+      logger = instance_double(Logger)
+      allow(logger).to receive(:warn).and_raise('closed stream')
+      PostHog::Logging.logger = logger
+
+      expect { shutdown_for_exit(5) }.not_to raise_error
+    ensure
+      PostHog::Logging.logger = Logger.new(File::NULL)
+    end
+
+    it 'still shuts down the client when the logs shutdown and the logger both raise' do
+      allow(PostHog::Rails::Logs::Setup).to receive(:shutdown).and_raise('logs shutdown failed')
+      logger = instance_double(Logger)
+      allow(logger).to receive(:warn).and_raise('closed stream')
+      PostHog::Logging.logger = logger
+
+      expect { shutdown_for_exit(5) }.not_to raise_error
+      expect(client).to have_received(:shutdown).with(timeout: 5)
+    end
+  end
+
+  describe 'runner exception capture' do
+    around do |example|
+      previous_config = PostHog::Rails.config
+      PostHog::Rails.config = PostHog::Rails::Configuration.new
+      example.run
+    ensure
+      PostHog::Rails.config = previous_config
+      PostHog.client = nil
+    end
+
+    it 'does not raise when the capture and the logger both raise' do
+      PostHog::Rails.config.auto_capture_exceptions = true
+      client = instance_double(PostHog::Client, enabled?: true)
+      allow(client).to receive(:capture_exception).and_raise('reporting failed')
+      PostHog.client = client
+      logger = instance_double(Logger)
+      allow(logger).to receive(:warn).and_raise('closed stream')
+      PostHog::Logging.logger = logger
+
+      expect { PostHog::Rails::Railtie.send(:capture_runner_exception, SystemExit.new(3)) }.not_to raise_error
+      expect(client).to have_received(:capture_exception)
+    end
+  end
+
   describe 'posthog.set_configs initializer' do
     before do
       initializer = PostHog::Rails::Railtie.initializers.find { |i| i.name == 'posthog.set_configs' }
@@ -307,6 +415,39 @@ RSpec.describe PostHog::Rails::Railtie do
         end
 
         expect(provider).to have_received(:on_flag_definitions_received).with(hash_including(:flags))
+      ensure
+        PostHog.client&.shutdown
+      end
+
+      it 'passes the feature flag polling interval from the init block to the client' do
+        stub_request(:get, %r{https://us\.i\.posthog\.com/flags/definitions})
+          .to_return(status: 200, body: { flags: [] }.to_json)
+        polling_task = lambda do
+          PostHog.client.instance_variable_get(:@feature_flags_poller).instance_variable_get(:@task)
+        end
+        init = lambda do |**settings|
+          PostHog.client&.shutdown
+          PostHog.init do |config|
+            config.api_key = 'phc_test'
+            config.secret_key = 'phs_test'
+            config.test_mode = true
+            settings.each { |name, value| config.public_send("#{name}=", value) }
+          end
+        end
+
+        init.call
+        expect(polling_task.call.execution_interval).to eq(30)
+
+        [nil, 0.seconds].each do |disabled|
+          init.call(feature_flags_polling_interval: disabled)
+          expect(polling_task.call).to be_nil
+        end
+
+        init.call(feature_flags_polling_interval: 30.seconds)
+        expect(polling_task.call.execution_interval).to eq(30)
+
+        init.call(feature_flags_polling_interval: 1.second)
+        expect(polling_task.call.execution_interval).to eq(5)
       ensure
         PostHog.client&.shutdown
       end

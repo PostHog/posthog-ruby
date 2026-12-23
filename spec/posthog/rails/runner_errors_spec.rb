@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'spec_helper'
+require 'io/wait'
 require 'open3'
 require 'socket'
 require 'tmpdir'
@@ -8,16 +9,26 @@ require 'tmpdir'
 RSpec.describe 'Rails runner terminating exception capture' do
   around do |example|
     @requests = Queue.new
+    @silent = false
+    @status = '200 OK'
+    @held = []
     @receiver = TCPServer.new('127.0.0.1', 0)
     @receiver_thread = Thread.new do
       loop do
         socket = @receiver.accept
+        @answering = true
         headers = +''
         headers << socket.read(1) until headers.end_with?("\r\n\r\n")
         length = headers[/Content-Length: (\d+)/i, 1].to_i
         @requests << JSON.parse(socket.read(length))
-        socket.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+        if @silent
+          @held << socket
+          @answering = false
+          next
+        end
+        socket.write("HTTP/1.1 #{@status}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
         socket.close
+        @answering = false
       end
     end
     example.run
@@ -25,9 +36,11 @@ RSpec.describe 'Rails runner terminating exception capture' do
     @receiver_thread&.kill
     @receiver_thread&.join
     @receiver&.close
+    @held&.each(&:close)
   end
 
-  def run_application(code, setup: '', initialize_client: true, runner: true, runner_options: [], inline: false)
+  def run_application(code, setup: '', initialize_client: true, runner: true, runner_options: [], inline: false,
+                      limit: nil)
     Dir.mktmpdir('posthog-runner') do |root|
       Dir.mkdir(File.join(root, 'config'))
       File.write(File.join(root, 'config/application.rb'), <<~RUBY)
@@ -63,14 +76,38 @@ RSpec.describe 'Rails runner terminating exception capture' do
                     "require #{File.join(root, 'config/environment.rb').inspect}; load #{script.inspect}"
                   end
       runner_argument = inline ? code : script
-      Open3.capture3(
+      command = [
         { 'RAILS_ENV' => 'test' }, RbConfig.ruby, '-Ilib', '-Iposthog-rails/lib', '-e', bootstrap,
         *(runner ? ['--', 'runner', *runner_options, runner_argument] : [])
-      )
+      ]
+      limit ? capture_with_limit(command, limit) : Open3.capture3(*command)
     end
   end
 
+  def capture_with_limit(command, limit)
+    Open3.popen3(*command) do |stdin, stdout, stderr, thread|
+      stdin.close
+      out = Thread.new { stdout.read }
+      err = Thread.new { stderr.read }
+      unless thread.join(limit)
+        Process.kill('KILL', thread.pid)
+        thread.join
+      end
+      [out.value, err.value, thread.value]
+    end
+  end
+
+  # Measures from the end of Rails boot, so a slow boot can't fail the exit limit.
+  def run_timed(code, **options)
+    marker = '$stdout.print("booted_at=", Process.clock_gettime(Process::CLOCK_MONOTONIC), "\n"); $stdout.flush'
+    stdout, stderr, status = run_application("#{marker}\n#{code}", **options)
+    booted_at = Float(stdout[/booted_at=(\S+)/, 1])
+    [stdout, stderr, status, Process.clock_gettime(Process::CLOCK_MONOTONIC) - booted_at]
+  end
+
   def received_events
+    # A process can end with a request still waiting in the receiver's backlog.
+    sleep(0.01) while @answering || @receiver.wait_readable(0)
     batches = []
     batches << @requests.pop until @requests.empty?
     batches.flat_map { |request| request.fetch('batch') }
@@ -443,5 +480,90 @@ RSpec.describe 'Rails runner terminating exception capture' do
     expect(stderr).to include('original runner failure (RuntimeError)')
     expect(stderr).not_to include('reporting failed (RuntimeError)')
     expect(received_events.map { |event| event['event'] }).to eq(['pending event'])
+  end
+
+  it 'ends within the limit when the endpoint never answers' do
+    @silent = true
+    _stdout, stderr, status, elapsed = run_timed("raise 'original runner failure'", limit: 20)
+
+    expect(status.exitstatus).to eq(1), stderr
+    expect(stderr).to include('original runner failure (RuntimeError)')
+    expect(elapsed).to be_between(5, 6.5)
+  end
+
+  it 'does not wait twice for a client built in the runner script' do
+    @silent = true
+    code = <<~RUBY
+      PostHog.init(api_key: 'phc_test', host: 'http://127.0.0.1:#{@receiver.addr[1]}',
+                   compress_request: false, flush_interval_seconds: 3600)
+      PostHog.capture(event: 'built in script', distinct_id: 'runner-test')
+    RUBY
+    _stdout, stderr, status, elapsed = run_timed(code, initialize_client: false, limit: 20)
+
+    expect(status.exitstatus).to eq(0), stderr
+    expect(elapsed).to be_between(5, 6.5)
+  end
+
+  it 'waits once for the Rails client and another client together when the endpoint never answers' do
+    @silent = true
+    code = <<~RUBY
+      client = PostHog::Client.new(api_key: 'phc_test', host: 'http://127.0.0.1:#{@receiver.addr[1]}',
+                                   compress_request: false, flush_interval_seconds: 3600)
+      client.capture(event: 'other client', distinct_id: 'runner-test')
+      PostHog.capture(event: 'rails client', distinct_id: 'runner-test')
+    RUBY
+    _stdout, stderr, status, elapsed = run_timed(code, limit: 20)
+
+    expect(status.exitstatus).to eq(0), stderr
+    expect(received_events.map { |event| event['event'] }).to contain_exactly('other client', 'rails client')
+    expect(elapsed).to be_between(5, 6.5)
+  end
+
+  it 'leaves the logs shutdown its own timeout when on_error captures each failed upload' do
+    @status = '400 Bad Request'
+    setup = <<~RUBY
+      PostHog.init(api_key: 'phc_test', host: host, compress_request: false, flush_interval_seconds: 3600,
+                   on_error: proc { PostHog.capture(event: 'upload failed', distinct_id: 'runner-test') })
+      PostHog::Rails::Logs::Setup.singleton_class.prepend(Module.new do
+        def shutdown(timeout:)
+          puts "logs timeout: \#{timeout}"
+          super
+        end
+      end)
+    RUBY
+    stdout, stderr, status, elapsed = run_timed("raise 'original runner failure'", setup: setup,
+                                                                                   initialize_client: false, limit: 20)
+
+    expect(status.exitstatus).to eq(1), stderr
+    expect(stdout).to include('logs timeout: 2')
+    expect(received_events.map { |event| event['event'] }).to eq(['$exception', 'upload failed', 'upload failed'])
+    expect(elapsed).to be < 1.5
+  end
+
+  it 'keeps the exit status when shutdown raises' do
+    setup = <<~RUBY
+      PostHog::Logging.logger = Logger.new($stdout)
+      client = PostHog.client
+      def client.shutdown(*)
+        raise 'shutdown failed'
+      end
+    RUBY
+    stdout, stderr, status = run_application('exit 23', setup: setup, limit: 20)
+
+    expect(status.exitstatus).to eq(23), stderr
+    expect(stdout).to include('Failed to shut down the PostHog client: shutdown failed')
+    expect(stderr).not_to include('shutdown failed')
+  end
+
+  it 'delivers an event of a client that Rails does not own' do
+    code = <<~RUBY
+      client = PostHog::Client.new(api_key: 'phc_test', host: 'http://127.0.0.1:#{@receiver.addr[1]}',
+                                   compress_request: false, flush_interval_seconds: 3600)
+      client.capture(event: 'unowned client event', distinct_id: 'runner-test')
+    RUBY
+    _stdout, stderr, status = run_application(code, limit: 20)
+
+    expect(status.exitstatus).to eq(0), stderr
+    expect(received_events.map { |event| event['event'] }).to eq(['unowned client event'])
   end
 end
