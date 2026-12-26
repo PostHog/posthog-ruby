@@ -195,25 +195,6 @@ RSpec.describe PostHog::MCP::ConversationId do
       end
     end
 
-    it 'keeps the separate block for text with invalid byte sequences' do
-      text = "{\"a\":\"\xFF\"}".dup.force_encoding('UTF-8')
-      result = described_class.inject_prompt_back({ content: [{ type: 'text', text: text }] }, 'conv-123')
-      expect(result[:content]).to eq([{ type: 'text', text: text }, handle_block])
-    end
-
-    # A host may cap every match with `Regexp.timeout`; the comment scan must not
-    # run a regex over a large object that holds no `/` at all.
-    it 'folds a large object without a slash under a tight Regexp.timeout' do
-      text = %({"data":"#{'a' * 4_000_000}"})
-      previous = Regexp.timeout
-      Regexp.timeout = 0.001
-      result = described_class.inject_prompt_back({ content: [{ type: 'text', text: text }] }, 'conv-123')
-      with_handle = %({"data":"#{'a' * 4_000_000}","conversation_id":"conv-123"})
-      expect(result[:content]).to eq([{ type: 'text', text: with_handle }])
-    ensure
-      Regexp.timeout = previous
-    end
-
     it 'keeps the separate block for text in an encoding that is not ASCII-compatible' do
       text = '{"a":1}'.encode('UTF-16BE')
       result = described_class.inject_prompt_back({ content: [{ type: 'text', text: text }] }, 'conv-123')

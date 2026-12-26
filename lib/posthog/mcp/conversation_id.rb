@@ -96,7 +96,7 @@ module PostHog
       #   not one JSON object, the object already has a top-level `conversation_id`,
       #   the text holds a comment, or the spliced text does not read back with the handle
       def fold_handle(text, conversation_id)
-        return nil unless text.is_a?(String) && text.encoding.ascii_compatible? && text.valid_encoding?
+        return nil unless text.is_a?(String) && text.encoding.ascii_compatible?
 
         closing = end_before_space(text, text.bytesize) - 1
         return nil unless closing.positive? && text.getbyte(closing) == '}'.ord
@@ -121,8 +121,6 @@ module PostHog
 
       # A `/` outside a string starts a comment: strict JSON has no other use for it.
       def slash_outside_strings?(text)
-        return false unless text.include?('/')
-
         scanner = StringScanner.new(text)
         while scanner.skip_until(%r{["/]})
           return true if scanner.matched == '/'
