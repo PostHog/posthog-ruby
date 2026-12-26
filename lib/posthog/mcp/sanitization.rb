@@ -191,7 +191,7 @@ module PostHog
       def sanitize_captured_value(value)
         case value
         when nil then nil
-        when String then UrlCredentials.redact(sanitize_string(value))
+        when String then redact_urls(sanitize_string(value))
         when Array then value.map { |item| sanitize_captured_value(item) }
         when Hash
           value.to_h do |key, nested|
@@ -368,12 +368,16 @@ module PostHog
 
       # Where the word that runs off the end of the text opens a credential whose end
       # is out of sight: a URL's user info, which only its `@` marks, a JWT, which
-      # needs its second `.`, or encoded text, which can hold either.
+      # needs its second `.`, or encoded text, which can hold either. The last two
+      # can start inside user info, and a cut there would hide its `@` too.
       def open_credential_start(text)
         word = (text.rindex(/[\s<>"]/) || -1) + 1
-        authority = text.rindex('://')
-        authority = nil if authority && (authority < word || text.match?(%r{[/?#]}, authority + 3))
-        [authority && (authority + 3), text.index('%', word), text.index('eyJ', word)].compact.min
+        open = [text.index('%', word), text.index('eyJ', word)].compact.min
+        head = open ? text[0, open] : text
+        authority = head.rindex('://')
+        return open if authority.nil? || authority < word || head.match?(%r{[/?#]}, authority + 3)
+
+        authority + 3
       end
 
       # A client can send bytes that are not text, and no pass can read those.
@@ -393,35 +397,20 @@ module PostHog
         BASE64_PATTERN.match?(ends) || BASE64URL_PATTERN.match?(ends)
       end
 
-      # The credential passes are linear and see the whole intent: a private key
-      # block or a long word is judged on its full length. The personal-data
-      # passes are not, so they scan a head chosen to give the same kept text.
-      # That choice does not hold once the URL pass runs after them, as in
-      # {sanitize_message}, because it can shrink a text by any length. So an intent
-      # with a credential in a URL keeps only what {sanitize_head} is sure of.
+      # The credential pass is linear and sees the whole intent: a private key
+      # block or a long word is judged on its full length. Then come personal data
+      # and URLs, in the order of {sanitize_message}, over what can be sent.
       def sanitize_intent(intent)
         return sanitize_captured_value(intent) unless intent.is_a?(String)
 
-        text = sanitize_string(intent)
-        limit = Truncation::MAX_USER_INTENT_LENGTH
-        return redact_pii_head(text, limit) if UrlCredentials.redact(text) == text
-
-        sanitize_head(text, limit) { |head| UrlCredentials.redact(redact_pii(head)) }
+        sanitize_head(sanitize_string(intent), Truncation::MAX_USER_INTENT_LENGTH) do |head|
+          UrlCredentials.redact(redact_pii(head))
+        end
       end
 
-      # Cutting the text changes at most the last ~1.5K characters a scan
-      # returns: a match reaches back at most an email's 345 characters, and a
-      # redaction grows a match at most from 3 characters to 10. So a head whose scan returns more
-      # than twice `keep` gives the same first `keep` characters as the full
-      # text. Otherwise the head grows to 40x `keep`, which no run of
-      # redactions can shrink below `keep`: each leaves 10 characters of at
-      # most 345.
-      def redact_pii_head(text, keep)
-        head = text[0, 4 * keep]
-        redacted = redact_pii(head)
-        return redacted if head.length == text.length || redacted.length > 2 * keep
-
-        redact_pii(text[0, 40 * keep])
+      # The URL pass, over the part of a text that can be sent.
+      def redact_urls(text)
+        sanitize_head(text, Truncation::MAX_STRING_LENGTH) { |head| UrlCredentials.redact(head) }
       end
 
       def sanitize_exception_values(error)
@@ -474,7 +463,7 @@ module PostHog
         return BINARY_REDACTED_VALUE if binary_like?(line)
 
         redacted = SecretDetection.redact_private_key_blocks(line.gsub(POSTHOG_TOKEN_PATTERN, REDACTED_VALUE))
-        UrlCredentials.redact(redacted.gsub(/\S+/) { |word| SecretDetection.secret?(word) ? REDACTED_VALUE : word })
+        redact_urls(redacted.gsub(/\S+/) { |word| SecretDetection.secret?(word) ? REDACTED_VALUE : word })
       end
 
       def sanitize_response(response)

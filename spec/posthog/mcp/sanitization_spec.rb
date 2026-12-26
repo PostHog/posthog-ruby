@@ -263,7 +263,8 @@ RSpec.describe PostHog::MCP::Sanitization do
         original.call(value)
       end
       described_class.sanitize_event('user_intent' => "Charging card 4111 1111 1111 1111. #{'x' * 1_000_000}")
-      expect(scanned).to eq([4 * PostHog::MCP::Truncation::MAX_USER_INTENT_LENGTH])
+      limit = PostHog::MCP::Truncation::MAX_USER_INTENT_LENGTH
+      expect(scanned).to eq([limit + described_class::SCAN_MARGIN, limit])
     end
 
     # Lowercase and digits only until the last character, so only the whole
@@ -273,13 +274,18 @@ RSpec.describe PostHog::MCP::Sanitization do
     long_word = "#{Array.new(4_999) { alphabet.sample(random: random) }.join}Q"
     {
       'a long word whose tail makes it a credential' => ["#{long_word} trailing words", '[redacted] trailing words'],
-      'emails that shrink the head past the cut' => ['abcdefghij@example.com ' * 400, '[redacted] ' * 400],
       'tokens that shrink the head past the cut' => ['phc_123456789012345678901234567890 ' * 400, '[redacted] ' * 400]
     }.each do |label, (intent, full_scan)|
       it "keeps the same intent as a full scan for #{label}" do
         expect(PostHog::MCP::Truncation.truncate_event(described_class.sanitize_event('user_intent' => intent))['user_intent'])
           .to eq(PostHog::MCP::Truncation.truncate_string(full_scan, PostHog::MCP::Truncation::MAX_USER_INTENT_LENGTH))
       end
+    end
+
+    it 'keeps the redactions of a long intent that shrink it, and no address its cut splits' do
+      # 89 whole addresses fit in the limit.
+      expect(described_class.sanitize_event('user_intent' => 'abcdefghij@example.com ' * 400)['user_intent'])
+        .to eq("#{'[redacted] ' * 89}...")
     end
 
     it 'still redacts an intent that is binary data in full' do
@@ -396,15 +402,32 @@ RSpec.describe PostHog::MCP::Sanitization do
         end
       end
 
-      it 'keeps no part of a credential that a cut of a long intent splits' do
-        limit = PostHog::MCP::Truncation::MAX_USER_INTENT_LENGTH
-        password = 'hunter2-' * 1_000
-        ["https://svc:#{password * 100}@localhost/doc", "https://svc:#{password}@localhost/ https://svc:#{password}@localhost/",
-         "#{'word ' * ((limit / 5) - 4)}https://svc:#{password}@localhost/"].each do |intent|
-          sent = PostHog::MCP::Truncation.truncate_event(described_class.sanitize_event('user_intent' => intent))['user_intent']
-          expect(sent).to include('https://').and(end_with('...'))
-          expect(sent).not_to match(/svc|hunter2/)
+      it 'keeps no part of a credential that the cut of a long text splits' do
+        { 'user_intent' => PostHog::MCP::Truncation::MAX_USER_INTENT_LENGTH,
+          'response' => PostHog::MCP::Truncation::MAX_STRING_LENGTH }.each do |field, limit|
+          prose = "#{('word ' * limit)[0, limit - 16]} " # The limit falls inside the password.
+          {
+            "#{prose}https://svc:hunter2@localhost/ #{prose}" => "#{prose}https://...",
+            "#{prose}https://svc:#{'hunter2-' * 1_000}@localhost/" => "#{prose}https://[redacted]...",
+            "https://svc:hun%40ter2@db.example.com/#{'path/' * limit}" => 'https://[redacted]...',
+            "https://svc:#{'hunter2-' * limit}@localhost/doc" => 'https://[redacted]...'
+          }.each do |text, expected|
+            expect(described_class.sanitize_event(field => text)[field]).to eq(expected)
+          end
         end
+      end
+
+      it 'reads no further than it can send, and still judges the whole text for binary data' do
+        read = []
+        allow(PostHog::MCP::UrlCredentials).to receive(:redact).and_wrap_original do |original, text|
+          read << text.length
+          original.call(text)
+        end
+        text = 'see https://a.test/?page=2 ' * 100_000
+        event = { 'response' => text, 'parameters' => { 'a' => text }, 'user_intent' => text }
+        expect(described_class.sanitize_event(event)['response']).to start_with(text[0, 32_768]).and(end_with('...'))
+        expect(read.max).to eq(PostHog::MCP::Truncation::MAX_STRING_LENGTH + described_class::SCAN_MARGIN)
+        expect(described_class.sanitize_event('response' => 'A' * 1_000_000)['response']).to eq(binary)
       end
 
       it 'keeps text with nothing to redact byte for byte' do
