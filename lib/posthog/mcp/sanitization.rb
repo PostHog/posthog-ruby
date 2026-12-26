@@ -39,7 +39,9 @@ module PostHog
       # earlier pass never eats digits a later pass needs. `\d`, `\w` and `\b`
       # are ASCII-only in Ruby, which is what these patterns assume.
       UNICODE_SPACE_PATTERN = /[\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]/
-      EMAIL_PATTERN = /[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,255}\.[A-Za-z]{2,24}/
+      # The marker is a local part too: the URL pass turns `https://ada@example.com`
+      # into `https://[redacted]@example.com`, and the domain can name a person.
+      EMAIL_PATTERN = /(?:[A-Za-z0-9._%+-]{1,64}|\[redacted\])@[A-Za-z0-9.-]{1,255}\.[A-Za-z]{2,24}/
       IPV4_PATTERN = /\b(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b/
       IPV6_PATTERN = /
         \b(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}\b
@@ -191,7 +193,7 @@ module PostHog
       def sanitize_captured_value(value)
         case value
         when nil then nil
-        when String then sanitize_string(value)
+        when String then UrlCredentials.redact(sanitize_string(value))
         when Array then value.map { |item| sanitize_captured_value(item) }
         when Hash
           value.to_h do |key, nested|
@@ -240,9 +242,8 @@ module PostHog
       end
 
       # What a round asks for and what the user chose. Unlike the other captured
-      # values, these also get the URL pass, and no text is read further than it
-      # can be sent. Each entry is sanitized on its own, so a request named
-      # `password` is still a request.
+      # values, no text is read further than it can be sent. Each entry is
+      # sanitized on its own, so a request named `password` is still a request.
       def sanitize_input_required(event)
         requests = event['input_requests']
         if requests.is_a?(Hash)
@@ -394,13 +395,14 @@ module PostHog
         BASE64_PATTERN.match?(ends) || BASE64URL_PATTERN.match?(ends)
       end
 
-      # The credential pass is linear and sees the whole intent: a private key
-      # block or a long word is judged on its full length. The personal-data
-      # passes are not, so they scan a head chosen to give the same kept text.
+      # The credential passes are linear and see the whole intent: a private key
+      # block or a long word is judged on its full length, and no URL is cut
+      # before the `@` that marks its user info. The personal-data passes are
+      # not, so they scan a head chosen to give the same kept text.
       def sanitize_intent(intent)
         return sanitize_captured_value(intent) unless intent.is_a?(String)
 
-        redact_pii_head(sanitize_string(intent), Truncation::MAX_USER_INTENT_LENGTH)
+        redact_pii_head(sanitize_captured_value(intent), Truncation::MAX_USER_INTENT_LENGTH)
       end
 
       # Cutting the text changes at most the last ~1.5K characters a scan
@@ -468,7 +470,7 @@ module PostHog
         return BINARY_REDACTED_VALUE if binary_like?(line)
 
         redacted = SecretDetection.redact_private_key_blocks(line.gsub(POSTHOG_TOKEN_PATTERN, REDACTED_VALUE))
-        redacted.gsub(/\S+/) { |word| SecretDetection.secret?(word) ? REDACTED_VALUE : word }
+        UrlCredentials.redact(redacted.gsub(/\S+/) { |word| SecretDetection.secret?(word) ? REDACTED_VALUE : word })
       end
 
       def sanitize_response(response)

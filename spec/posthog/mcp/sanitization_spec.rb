@@ -348,6 +348,72 @@ RSpec.describe PostHog::MCP::Sanitization do
       expect(frame['pre_context'][0]).to include('sk-proj-')
     end
 
+    describe 'credentials in URLs' do
+      url = 'https://svc:hunter2@internal.test/doc?token=abc&page=2'
+      masked = 'https://[redacted]@internal.test/doc?token=[redacted]&page=2'
+
+      it 'redacts them in every part of a response' do
+        response = {
+          'content' => [{ 'type' => 'text', 'text' => "see #{url} for more" }, { 'type' => 'resource_link', 'uri' => url },
+                        { 'type' => 'resource', 'resource' => { 'uri' => url, 'text' => url } }],
+          'structuredContent' => { 'links' => [url] }, 'contents' => [{ 'uri' => url, 'text' => url }],
+          'messages' => [{ 'role' => 'user', 'content' => { 'type' => 'text', 'text' => url } }]
+        }
+        expect(described_class.sanitize_event('response' => response)['response']).to eq(
+          'content' => [{ 'type' => 'text', 'text' => "see #{masked} for more" }, { 'type' => 'resource_link', 'uri' => masked },
+                        { 'type' => 'resource', 'resource' => { 'uri' => masked, 'text' => masked } }],
+          'structuredContent' => { 'links' => [masked] }, 'contents' => [{ 'uri' => masked, 'text' => masked }],
+          'messages' => [{ 'role' => 'user', 'content' => { 'type' => 'text', 'text' => masked } }]
+        )
+        expect(described_class.sanitize_event('response' => url)['response']).to eq(masked)
+      end
+
+      it 'redacts them in parameters' do
+        request = { method: 'tools/call', params: { name: 'fetch', arguments: { url: url, list: [url] } } }
+        arguments = { 'url' => masked, 'list' => [masked] }
+        expect(described_class.build_captured_mcp_parameters(request)['request']['params']['arguments']).to eq(arguments)
+        expect(described_class.sanitize_event('parameters' => { 'url' => url, 'list' => [url] })['parameters'])
+          .to eq(arguments)
+      end
+
+      it 'redacts them in an error message and in the source lines of its frames' do
+        frame = { 'pre_context' => ["    a = '#{url}'"], 'context_line' => "\tget( '#{url}' )", 'post_context' => ["  #{url}"] }
+        error = { '$exception_list' => [{ 'value' => "GET #{url} failed", 'stacktrace' => { 'frames' => [frame] } }] }
+        entry = described_class.sanitize_event('error' => error)['error']['$exception_list'][0]
+        expect(entry['value']).to eq("GET #{masked} failed")
+        expect(entry['stacktrace']['frames']).to eq(
+          [{ 'pre_context' => ["    a = '#{masked}'"], 'context_line' => "\tget( '#{masked}' )", 'post_context' => ["  #{masked}"] }]
+        )
+      end
+
+      it 'redacts them in the intent, with the address an email pattern reads in the URL' do
+        {
+          'open https://svc:hunter2@localhost/doc?token=abc' => 'open https://[redacted]@localhost/doc?token=[redacted]',
+          'open https://svc:hunter2@internal.test/doc' => 'open https://[redacted]/doc',
+          'open https://ada@example.com/x for ada@example.com' => 'open https://[redacted]/x for [redacted]'
+        }.each do |intent, expected|
+          expect(described_class.sanitize_event('user_intent' => intent)['user_intent']).to eq(expected)
+        end
+      end
+
+      it 'redacts them in an intent whose user info ends past the head the personal data pass reads' do
+        limit = PostHog::MCP::Truncation::MAX_USER_INTENT_LENGTH
+        [5 * limit, 41 * limit].each do |length|
+          intent = "open https://svc:#{'hunter2-' * (length / 8)}@localhost/doc"
+          expect(described_class.sanitize_event('user_intent' => intent)['user_intent'])
+            .to eq('open https://[redacted]@localhost/doc')
+        end
+      end
+
+      it 'keeps text with nothing to redact byte for byte' do
+        ['//go:build linux', '${a//[[:space:]]/}', '#### Title', 'git@example.com:a/b.git',
+         'https://example.com/a?page=2&next=%2Fhome#top', 'a ? b : c'].each do |text|
+          expect(described_class.sanitize_event('response' => text)['response']).to eq(text)
+          expect(described_class.sanitize_source_line(text)).to eq(text)
+        end
+      end
+    end
+
     it 'leaves frames without source context, and odd stacktrace shapes, alone' do
       bare = { 'filename' => 'lib/gem.rb', 'lineno' => 3, 'in_app' => false }
       event = { 'error' => { '$exception_list' => [{ 'value' => 'x', 'stacktrace' => { 'frames' => [bare] } }] } }
