@@ -409,12 +409,20 @@ RSpec.describe PostHog::MCP::Sanitization do
           {
             "#{prose}https://svc:hunter2@localhost/ #{prose}" => "#{prose}https://...",
             "#{prose}https://svc:#{'hunter2-' * 1_000}@localhost/" => "#{prose}https://[redacted]...",
-            "https://svc:hun%40ter2@db.example.com/#{'path/' * limit}" => 'https://[redacted]...',
             "https://svc:#{'hunter2-' * limit}@localhost/doc" => 'https://[redacted]...'
           }.each do |text, expected|
             expect(described_class.sanitize_event(field => text)[field]).to eq(expected)
           end
         end
+      end
+
+      it 'masks whole what a long word holds before an escape' do
+        path = 'path/' * 10_000
+        intent = ->(text) { described_class.sanitize_event('user_intent' => text)['user_intent'] }
+        expect(intent.call("https://svc:hun%40ter2@db.example.com/#{path}")).to start_with('https://[redacted]/path/')
+        expect(intent.call("Contact jane.doe%tag@example.com/#{path}")).to start_with('Contact [redacted]/path/')
+        expect(described_class.sanitize_event('response' => "https://svc:hun%40ter2@localhost/#{path}")['response'])
+          .to start_with('https://[redacted]@localhost/path/')
       end
 
       it 'reads no further than it can send, and still judges the whole text for binary data' do
@@ -427,6 +435,9 @@ RSpec.describe PostHog::MCP::Sanitization do
         event = { 'response' => text, 'parameters' => { 'a' => text }, 'user_intent' => text }
         expect(described_class.sanitize_event(event)['response']).to start_with(text[0, 32_768]).and(end_with('...'))
         expect(read.max).to eq(PostHog::MCP::Truncation::MAX_STRING_LENGTH + described_class::SCAN_MARGIN)
+        read.clear
+        described_class.sanitize_event('error' => { '$exception_list' => [{ 'value' => text }] })
+        expect(read.max).to eq(PostHog::MCP::Truncation::MAX_ERROR_MESSAGE_LENGTH + described_class::SCAN_MARGIN)
         expect(described_class.sanitize_event('response' => 'A' * 1_000_000)['response']).to eq(binary)
       end
 

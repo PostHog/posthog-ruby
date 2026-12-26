@@ -356,11 +356,11 @@ module PostHog
       def sanitize_head(text, limit)
         return yield(text) if text.length <= limit + SCAN_MARGIN
 
-        wide = text[0, limit + SCAN_MARGIN]
+        # The pass comes first, because a cut before it could split what it would mask whole.
+        wide = yield(text[0, limit + SCAN_MARGIN])
         open = open_credential_start(wide)
-        return yield(wide[0, open]) + REDACTED_VALUE + Truncation::TRUNCATION_SUFFIX if open && open < limit
+        return wide[0, open] + REDACTED_VALUE + Truncation::TRUNCATION_SUFFIX if open && open < limit
 
-        wide = yield(wide)
         narrow = yield(text[0, limit])
         shared = wide.each_char.zip(narrow.each_char).take_while { |left, right| left == right }.length
         wide[0, shared] + Truncation::TRUNCATION_SUFFIX
@@ -368,16 +368,12 @@ module PostHog
 
       # Where the word that runs off the end of the text opens a credential whose end
       # is out of sight: a URL's user info, which only its `@` marks, a JWT, which
-      # needs its second `.`, or encoded text, which can hold either. The last two
-      # can start inside user info, and a cut there would hide its `@` too.
+      # needs its second `.`, or encoded text, which can hold either.
       def open_credential_start(text)
         word = (text.rindex(/[\s<>"]/) || -1) + 1
-        open = [text.index('%', word), text.index('eyJ', word)].compact.min
-        head = open ? text[0, open] : text
-        authority = head.rindex('://')
-        return open if authority.nil? || authority < word || head.match?(%r{[/?#]}, authority + 3)
-
-        authority + 3
+        authority = text.rindex('://')
+        authority = nil if authority && (authority < word || text.match?(%r{[/?#]}, authority + 3))
+        [authority && (authority + 3), text.index('%', word), text.index('eyJ', word)].compact.min
       end
 
       # A client can send bytes that are not text, and no pass can read those.
@@ -409,8 +405,8 @@ module PostHog
       end
 
       # The URL pass, over the part of a text that can be sent.
-      def redact_urls(text)
-        sanitize_head(text, Truncation::MAX_STRING_LENGTH) { |head| UrlCredentials.redact(head) }
+      def redact_urls(text, limit = Truncation::MAX_STRING_LENGTH)
+        sanitize_head(text, limit) { |head| UrlCredentials.redact(head) }
       end
 
       def sanitize_exception_values(error)
@@ -429,7 +425,13 @@ module PostHog
       def sanitize_exception_entry(exception)
         return exception unless exception.is_a?(Hash)
 
-        entry = exception.merge('value' => sanitize_captured_value(exception['value']))
+        value = exception['value']
+        value = if value.is_a?(String)
+                  redact_urls(sanitize_string(value), Truncation::MAX_ERROR_MESSAGE_LENGTH)
+                else
+                  sanitize_captured_value(value)
+                end
+        entry = exception.merge('value' => value)
         stacktrace = entry['stacktrace']
         frames = stacktrace.is_a?(Hash) ? stacktrace['frames'] : nil
         return entry unless frames.is_a?(Array)
