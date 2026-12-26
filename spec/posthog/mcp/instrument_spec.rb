@@ -832,6 +832,12 @@ RSpec.describe PostHog::MCP do
         expect(events.map { |e| e[:event] }).to eq(['$mcp_unknown_tool'])
       end
 
+      it 'redacts personal data in the name before the credentials in its URLs' do
+        described_class.instrument(server, client)
+        server.handle(rpc(2, 'tools/call', { name: 'https://ada@example.com/?token=4111 1111 1111 1111', arguments: {} }))
+        expect(drain_events(client)[0][:properties]).to include('$mcp_tool_name' => 'https://[redacted]/?token=[redacted]')
+      end
+
       it 'keeps the call in the conversation whose handle it echoes, without emitting $mcp_initialize' do
         described_class.instrument(server, client, enable_conversation_id: true)
         first = server.handle(rpc(1, 'tools/call', { name: 'echo', arguments: { message: 'hi', context: 'c' } }))

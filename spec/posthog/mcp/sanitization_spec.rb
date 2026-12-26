@@ -263,7 +263,8 @@ RSpec.describe PostHog::MCP::Sanitization do
         original.call(value)
       end
       described_class.sanitize_event('user_intent' => "Charging card 4111 1111 1111 1111. #{'x' * 1_000_000}")
-      expect(scanned).to eq([4 * PostHog::MCP::Truncation::MAX_USER_INTENT_LENGTH])
+      limit = PostHog::MCP::Truncation::MAX_USER_INTENT_LENGTH
+      expect(scanned).to eq([limit + described_class::SCAN_MARGIN, limit])
     end
 
     # Lowercase and digits only until the last character, so only the whole
@@ -273,13 +274,18 @@ RSpec.describe PostHog::MCP::Sanitization do
     long_word = "#{Array.new(4_999) { alphabet.sample(random: random) }.join}Q"
     {
       'a long word whose tail makes it a credential' => ["#{long_word} trailing words", '[redacted] trailing words'],
-      'emails that shrink the head past the cut' => ['abcdefghij@example.com ' * 400, '[redacted] ' * 400],
       'tokens that shrink the head past the cut' => ['phc_123456789012345678901234567890 ' * 400, '[redacted] ' * 400]
     }.each do |label, (intent, full_scan)|
       it "keeps the same intent as a full scan for #{label}" do
         expect(PostHog::MCP::Truncation.truncate_event(described_class.sanitize_event('user_intent' => intent))['user_intent'])
           .to eq(PostHog::MCP::Truncation.truncate_string(full_scan, PostHog::MCP::Truncation::MAX_USER_INTENT_LENGTH))
       end
+    end
+
+    it 'keeps the redactions of a long intent that shrink it, and no address its cut splits' do
+      # 89 whole addresses fit in the limit.
+      expect(described_class.sanitize_event('user_intent' => 'abcdefghij@example.com ' * 400)['user_intent'])
+        .to eq("#{'[redacted] ' * 89}...")
     end
 
     it 'still redacts an intent that is binary data in full' do
@@ -346,6 +352,102 @@ RSpec.describe PostHog::MCP::Sanitization do
       expect(sanitized['lineno']).to eq(14)
       # The input is not mutated, as everywhere else in this module.
       expect(frame['pre_context'][0]).to include('sk-proj-')
+    end
+
+    describe 'credentials in URLs' do
+      url = 'https://svc:hunter2@internal.test/doc?token=abc&page=2'
+      masked = 'https://[redacted]@internal.test/doc?token=[redacted]&page=2'
+
+      it 'redacts them in every part of a response' do
+        response = {
+          'content' => [{ 'type' => 'text', 'text' => "see #{url} for more" }, { 'type' => 'resource_link', 'uri' => url },
+                        { 'type' => 'resource', 'resource' => { 'uri' => url, 'text' => url } }],
+          'structuredContent' => { 'links' => [url] }, 'contents' => [{ 'uri' => url, 'text' => url }],
+          'messages' => [{ 'role' => 'user', 'content' => { 'type' => 'text', 'text' => url } }]
+        }
+        expect(described_class.sanitize_event('response' => response)['response']).to eq(
+          'content' => [{ 'type' => 'text', 'text' => "see #{masked} for more" }, { 'type' => 'resource_link', 'uri' => masked },
+                        { 'type' => 'resource', 'resource' => { 'uri' => masked, 'text' => masked } }],
+          'structuredContent' => { 'links' => [masked] }, 'contents' => [{ 'uri' => masked, 'text' => masked }],
+          'messages' => [{ 'role' => 'user', 'content' => { 'type' => 'text', 'text' => masked } }]
+        )
+        expect(described_class.sanitize_event('response' => url)['response']).to eq(masked)
+      end
+
+      it 'redacts them in parameters' do
+        request = { method: 'tools/call', params: { name: 'fetch', arguments: { url: url, list: [url] } } }
+        arguments = { 'url' => masked, 'list' => [masked] }
+        expect(described_class.build_captured_mcp_parameters(request)['request']['params']['arguments']).to eq(arguments)
+        expect(described_class.sanitize_event('parameters' => { 'url' => url, 'list' => [url] })['parameters'])
+          .to eq(arguments)
+      end
+
+      it 'redacts them in an error message and in the source lines of its frames' do
+        frame = { 'pre_context' => ["    a = '#{url}'"], 'context_line' => "\tget( '#{url}' )", 'post_context' => ["  #{url}"] }
+        error = { '$exception_list' => [{ 'value' => "GET #{url} failed", 'stacktrace' => { 'frames' => [frame] } }] }
+        entry = described_class.sanitize_event('error' => error)['error']['$exception_list'][0]
+        expect(entry['value']).to eq("GET #{masked} failed")
+        expect(entry['stacktrace']['frames']).to eq(
+          [{ 'pre_context' => ["    a = '#{masked}'"], 'context_line' => "\tget( '#{masked}' )", 'post_context' => ["  #{masked}"] }]
+        )
+      end
+
+      it 'redacts them in the intent after its personal data, which can start inside a URL' do
+        {
+          'open https://svc:hunter2@localhost/doc?token=abc' => 'open https://[redacted]@localhost/doc?token=[redacted]',
+          'open https://ada@example.com/x for ada@example.com' => 'open https://[redacted]/x for [redacted]',
+          'open https://a.test/?token=4111 1111 1111 1111 now' => 'open https://a.test/?token=[redacted] now'
+        }.each do |intent, expected|
+          expect(described_class.sanitize_event('user_intent' => intent)['user_intent']).to eq(expected)
+        end
+      end
+
+      it 'keeps no part of a credential that the cut of a long text splits' do
+        { 'user_intent' => PostHog::MCP::Truncation::MAX_USER_INTENT_LENGTH,
+          'response' => PostHog::MCP::Truncation::MAX_STRING_LENGTH }.each do |field, limit|
+          prose = "#{('word ' * limit)[0, limit - 16]} " # The limit falls inside the password.
+          {
+            "#{prose}https://svc:hunter2@localhost/ #{prose}" => "#{prose}https://...",
+            "#{prose}https://svc:#{'hunter2-' * 1_000}@localhost/" => "#{prose}https://[redacted]...",
+            "https://svc:#{'hunter2-' * limit}@localhost/doc" => 'https://[redacted]...'
+          }.each do |text, expected|
+            expect(described_class.sanitize_event(field => text)[field]).to eq(expected)
+          end
+        end
+      end
+
+      it 'masks whole what a long word holds before an escape' do
+        path = 'path/' * 10_000
+        intent = ->(text) { described_class.sanitize_event('user_intent' => text)['user_intent'] }
+        expect(intent.call("https://svc:hun%40ter2@db.example.com/#{path}")).to start_with('https://[redacted]/path/')
+        expect(intent.call("Contact jane.doe%tag@example.com/#{path}")).to start_with('Contact [redacted]/path/')
+        expect(described_class.sanitize_event('response' => "https://svc:hun%40ter2@localhost/#{path}")['response'])
+          .to start_with('https://[redacted]@localhost/path/')
+      end
+
+      it 'reads no further than it can send, and still judges the whole text for binary data' do
+        read = []
+        allow(PostHog::MCP::UrlCredentials).to receive(:redact).and_wrap_original do |original, text|
+          read << text.length
+          original.call(text)
+        end
+        text = 'see https://a.test/?page=2 ' * 100_000
+        event = { 'response' => text, 'parameters' => { 'a' => text }, 'user_intent' => text }
+        expect(described_class.sanitize_event(event)['response']).to start_with(text[0, 32_768]).and(end_with('...'))
+        expect(read.max).to eq(PostHog::MCP::Truncation::MAX_STRING_LENGTH + described_class::SCAN_MARGIN)
+        read.clear
+        described_class.sanitize_event('error' => { '$exception_list' => [{ 'value' => text }] })
+        expect(read.max).to eq(PostHog::MCP::Truncation::MAX_ERROR_MESSAGE_LENGTH + described_class::SCAN_MARGIN)
+        expect(described_class.sanitize_event('response' => 'A' * 1_000_000)['response']).to eq(binary)
+      end
+
+      it 'keeps text with nothing to redact byte for byte' do
+        ['//go:build linux', '${a//[[:space:]]/}', '#### Title', 'git@example.com:a/b.git',
+         'https://example.com/a?page=2&next=%2Fhome#top', 'a ? b : c'].each do |text|
+          expect(described_class.sanitize_event('response' => text)['response']).to eq(text)
+          expect(described_class.sanitize_source_line(text)).to eq(text)
+        end
+      end
     end
 
     it 'leaves frames without source context, and odd stacktrace shapes, alone' do
