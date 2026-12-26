@@ -362,7 +362,7 @@ module PostHog
         return wide[0, open] + REDACTED_VALUE + Truncation::TRUNCATION_SUFFIX if open && open < limit
 
         narrow = yield(text[0, limit])
-        shared = wide.each_char.zip(narrow.each_char).take_while { |left, right| left == right }.length
+        shared = (0...narrow.length).bsearch { |last| !wide.start_with?(narrow[0..last]) } || narrow.length
         wide[0, shared] + Truncation::TRUNCATION_SUFFIX
       end
 
