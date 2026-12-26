@@ -414,7 +414,8 @@ module PostHog
         event = base_event(EventType::MCP_UNKNOWN_TOOL, session_id, request)
         event['conversation_id'] = conversation_id
         event.delete('duration')
-        event['resource_name'] = Sanitization.redact_pii(Sanitization.sanitize_captured_value(name))
+        # Without the URL pass, which runs last: {Sanitization.sanitize_event} applies it to every name.
+        event['resource_name'] = Sanitization.redact_pii(Sanitization.sanitize_string(name))
         finish_event(event, request)
       end
 

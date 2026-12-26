@@ -2089,6 +2089,9 @@ module PostHog
       expect(FeatureFlagsPoller.match_property(property, { 'version' => '1.2.4' })).to be true
       expect(FeatureFlagsPoller.match_property(property, { 'version' => '1.2.2' })).to be true
       expect(FeatureFlagsPoller.match_property(property, { 'version' => '2.0.0' })).to be true
+      # Invalid property versions are definitive no-matches even for semver_neq
+      expect(FeatureFlagsPoller.match_property(property, { 'version' => 'not-a-version' })).to be false
+      expect(FeatureFlagsPoller.match_property(property, { 'version' => -5 })).to be false
     end
 
     it 'with semver_gt operator' do
@@ -2099,6 +2102,11 @@ module PostHog
       expect(FeatureFlagsPoller.match_property(property, { 'version' => '1.2.3' })).to be false
       expect(FeatureFlagsPoller.match_property(property, { 'version' => '1.2.2' })).to be false
       expect(FeatureFlagsPoller.match_property(property, { 'version' => '0.9.9' })).to be false
+
+      # Build metadata participates in direct ordering
+      build_prop = { 'key' => 'version', 'value' => '1.2.3+build.1', 'operator' => 'semver_gt' }
+      expect(FeatureFlagsPoller.match_property(build_prop, { 'version' => '1.2.3+build.2' })).to be true
+      expect(FeatureFlagsPoller.match_property(build_prop, { 'version' => '1.2.3' })).to be false
     end
 
     it 'with semver_gte operator' do
@@ -2148,13 +2156,19 @@ module PostHog
       expect(FeatureFlagsPoller.match_property(property2, { 'version' => '1.0.99' })).to be true
       expect(FeatureFlagsPoller.match_property(property2, { 'version' => '1.1.0' })).to be false
 
-      # Major-only tilde: ~1 means >=1.0.0 <2.0.0
+      # Major-only tilde pads to ~1.0.0 (>=1.0.0 <1.1.0), matching the flags service
       property3 = { 'key' => 'version', 'value' => '1', 'operator' => 'semver_tilde' }
       expect(FeatureFlagsPoller.match_property(property3, { 'version' => '1.0.0' })).to be true
-      expect(FeatureFlagsPoller.match_property(property3, { 'version' => '1.5.0' })).to be true
-      expect(FeatureFlagsPoller.match_property(property3, { 'version' => '1.99.99' })).to be true
+      expect(FeatureFlagsPoller.match_property(property3, { 'version' => '1.0.9' })).to be true
+      expect(FeatureFlagsPoller.match_property(property3, { 'version' => '1.1.0' })).to be false
       expect(FeatureFlagsPoller.match_property(property3, { 'version' => '0.9.9' })).to be false
       expect(FeatureFlagsPoller.match_property(property3, { 'version' => '2.0.0' })).to be false
+
+      # Range matching ignores build metadata and accepts numeric properties
+      build_tilde = { 'key' => 'version', 'value' => '1.2.3+build.7', 'operator' => 'semver_tilde' }
+      expect(FeatureFlagsPoller.match_property(build_tilde, { 'version' => '1.2.4+other' })).to be true
+      numeric_tilde = { 'key' => 'version', 'value' => '1.2.0', 'operator' => 'semver_tilde' }
+      expect(FeatureFlagsPoller.match_property(numeric_tilde, { 'version' => 1.2 })).to be true
     end
 
     it 'with semver_caret operator' do
@@ -2183,6 +2197,11 @@ module PostHog
       expect(FeatureFlagsPoller.match_property(property3, { 'version' => '0.0.2' })).to be false
       expect(FeatureFlagsPoller.match_property(property3, { 'version' => '0.0.4' })).to be false
       expect(FeatureFlagsPoller.match_property(property3, { 'version' => '0.1.0' })).to be false
+
+      # ^0 pads to ^0.0.0 (matches 0.0.0 only)
+      property4 = { 'key' => 'version', 'value' => '0', 'operator' => 'semver_caret' }
+      expect(FeatureFlagsPoller.match_property(property4, { 'version' => '0.0.0' })).to be true
+      expect(FeatureFlagsPoller.match_property(property4, { 'version' => '0.0.1' })).to be false
     end
 
     it 'with semver_wildcard operator' do
@@ -2195,75 +2214,151 @@ module PostHog
       expect(FeatureFlagsPoller.match_property(property, { 'version' => '1.3.0' })).to be false
       expect(FeatureFlagsPoller.match_property(property, { 'version' => '2.0.0' })).to be false
 
-      # 1.* means >=1.0.0 <2.0.0
-      property2 = { 'key' => 'version', 'value' => '1.*', 'operator' => 'semver_wildcard' }
-      expect(FeatureFlagsPoller.match_property(property2, { 'version' => '1.0.0' })).to be true
-      expect(FeatureFlagsPoller.match_property(property2, { 'version' => '1.2.3' })).to be true
-      expect(FeatureFlagsPoller.match_property(property2, { 'version' => '1.99.99' })).to be true
-      expect(FeatureFlagsPoller.match_property(property2, { 'version' => '0.9.9' })).to be false
-      expect(FeatureFlagsPoller.match_property(property2, { 'version' => '2.0.0' })).to be false
+      # 1.*, 1.*.*, 1.x, 1.X mean >=1.0.0 <2.0.0
+      %w[1.* 1.*.* 1.x 1.X].each do |pattern|
+        property2 = { 'key' => 'version', 'value' => pattern, 'operator' => 'semver_wildcard' }
+        expect(FeatureFlagsPoller.match_property(property2, { 'version' => '1.0.0' })).to be true
+        expect(FeatureFlagsPoller.match_property(property2, { 'version' => '1.2.3' })).to be true
+        expect(FeatureFlagsPoller.match_property(property2, { 'version' => '1.99.99' })).to be true
+        expect(FeatureFlagsPoller.match_property(property2, { 'version' => '0.9.9' })).to be false
+        expect(FeatureFlagsPoller.match_property(property2, { 'version' => '2.0.0' })).to be false
+      end
+
+      # Bare wildcard (*, x, X) matches any non-prerelease version
+      %w[* x X].each do |pattern|
+        any_prop = { 'key' => 'version', 'value' => pattern, 'operator' => 'semver_wildcard' }
+        expect(FeatureFlagsPoller.match_property(any_prop, { 'version' => '0.0.0' })).to be true
+        expect(FeatureFlagsPoller.match_property(any_prop, { 'version' => '9.8.7' })).to be true
+        expect(FeatureFlagsPoller.match_property(any_prop, { 'version' => '1.2.3-beta.1' })).to be false
+      end
+
+      # Without a wildcard token, uses caret semantics without padding
+      bare_prop = { 'key' => 'version', 'value' => '1.2', 'operator' => 'semver_wildcard' }
+      expect(FeatureFlagsPoller.match_property(bare_prop, { 'version' => '1.9.0' })).to be true
+      expect(FeatureFlagsPoller.match_property(bare_prop, { 'version' => '1.1.0' })).to be false
+
+      bare_zero = { 'key' => 'version', 'value' => '0', 'operator' => 'semver_wildcard' }
+      expect(FeatureFlagsPoller.match_property(bare_zero, { 'version' => '0.5.0' })).to be true
+      expect(FeatureFlagsPoller.match_property(bare_zero, { 'version' => '1.0.0' })).to be false
+
+      bare_zero_minor = { 'key' => 'version', 'value' => '0.2', 'operator' => 'semver_wildcard' }
+      expect(FeatureFlagsPoller.match_property(bare_zero_minor, { 'version' => '0.2.5' })).to be true
+      expect(FeatureFlagsPoller.match_property(bare_zero_minor, { 'version' => '0.3.0' })).to be false
+
+      bare_pre = { 'key' => 'version', 'value' => '1.2.3-beta.1', 'operator' => 'semver_wildcard' }
+      expect(FeatureFlagsPoller.match_property(bare_pre, { 'version' => '1.2.3-beta.2' })).to be true
+      expect(FeatureFlagsPoller.match_property(bare_pre, { 'version' => '1.3.0' })).to be true
+      expect(FeatureFlagsPoller.match_property(bare_pre, { 'version' => '1.3.0-alpha.1' })).to be false
     end
 
     it 'with semver operators and v-prefix' do
       property = { 'key' => 'version', 'value' => '1.2.3', 'operator' => 'semver_eq' }
       expect(FeatureFlagsPoller.match_property(property, { 'version' => 'v1.2.3' })).to be true
-      expect(FeatureFlagsPoller.match_property(property, { 'version' => 'V1.2.3' })).to be true
+      expect(FeatureFlagsPoller.match_property(property, { 'version' => 'v 1.2.3' })).to be true
+      # Only one leading lowercase v is removed before trimming whitespace
+      expect(FeatureFlagsPoller.match_property(property, { 'version' => ' v1.2.3 ' })).to be false
+      expect(FeatureFlagsPoller.match_property(property, { 'version' => 'V1.2.3' })).to be false
 
       property2 = { 'key' => 'version', 'value' => 'v1.2.3', 'operator' => 'semver_eq' }
       expect(FeatureFlagsPoller.match_property(property2, { 'version' => '1.2.3' })).to be true
       expect(FeatureFlagsPoller.match_property(property2, { 'version' => 'v1.2.3' })).to be true
     end
 
-    it 'with semver operators and pre-release suffixes stripped' do
-      property = { 'key' => 'version', 'value' => '1.2.3', 'operator' => 'semver_eq' }
-      expect(FeatureFlagsPoller.match_property(property, { 'version' => '1.2.3-alpha' })).to be true
-      expect(FeatureFlagsPoller.match_property(property, { 'version' => '1.2.3-beta.1' })).to be true
-      expect(FeatureFlagsPoller.match_property(property, { 'version' => '1.2.3+build' })).to be true
-      expect(FeatureFlagsPoller.match_property(property, { 'version' => '1.2.3-alpha+build' })).to be true
+    it 'with semver operators and pre-release/build metadata precedence' do
+      eq_prop = { 'key' => 'version', 'value' => '1.2.3', 'operator' => 'semver_eq' }
+      expect(FeatureFlagsPoller.match_property(eq_prop, { 'version' => '1.2.3-alpha' })).to be false
+      expect(FeatureFlagsPoller.match_property(eq_prop, { 'version' => '1.2.3+build.7' })).to be false
+      expect(FeatureFlagsPoller.match_property(eq_prop, { 'version' => '1.2.3-alpha+build' })).to be false
 
-      property2 = { 'key' => 'version', 'value' => '1.2.3-alpha', 'operator' => 'semver_eq' }
-      expect(FeatureFlagsPoller.match_property(property2, { 'version' => '1.2.3' })).to be true
+      gt_pre = { 'key' => 'version', 'value' => '1.2.3-beta.1', 'operator' => 'semver_gt' }
+      expect(FeatureFlagsPoller.match_property(gt_pre, { 'version' => '1.2.3' })).to be true
+      expect(FeatureFlagsPoller.match_property(gt_pre, { 'version' => '1.2.3-beta.2' })).to be true
+      expect(FeatureFlagsPoller.match_property(gt_pre, { 'version' => '1.2.3-beta.10' })).to be true
+      expect(FeatureFlagsPoller.match_property(gt_pre, { 'version' => '1.2.3-alpha.9' })).to be false
+
+      # Range prerelease admission: prerelease matches only when range names a prerelease
+      # with the same major.minor.patch tuple
+      expect(FeatureFlagsPoller.match_property(
+               { 'key' => 'version', 'value' => '1.2.3', 'operator' => 'semver_tilde' },
+               { 'version' => '1.2.4-beta.1' }
+             )).to be false
+      expect(FeatureFlagsPoller.match_property(
+               { 'key' => 'version', 'value' => '1.2.3', 'operator' => 'semver_caret' },
+               { 'version' => '1.3.0-beta.1' }
+             )).to be false
+      expect(FeatureFlagsPoller.match_property(
+               { 'key' => 'version', 'value' => '1.2.*', 'operator' => 'semver_wildcard' },
+               { 'version' => '1.2.4-beta.1' }
+             )).to be false
+      expect(FeatureFlagsPoller.match_property(
+               { 'key' => 'version', 'value' => '1.2.3-beta.1', 'operator' => 'semver_tilde' },
+               { 'version' => '1.2.3-beta.2' }
+             )).to be true
+      expect(FeatureFlagsPoller.match_property(
+               { 'key' => 'version', 'value' => '1.2.3-beta.1', 'operator' => 'semver_tilde' },
+               { 'version' => '1.2.4-beta.1' }
+             )).to be false
+      expect(FeatureFlagsPoller.match_property(
+               { 'key' => 'version', 'value' => '1.2.3-beta.1', 'operator' => 'semver_caret' },
+               { 'version' => '1.2.3-beta.2' }
+             )).to be true
+      expect(FeatureFlagsPoller.match_property(
+               { 'key' => 'version', 'value' => '0.2.3-alpha.1', 'operator' => 'semver_caret' },
+               { 'version' => '0.2.3-alpha.2' }
+             )).to be true
+      expect(FeatureFlagsPoller.match_property(
+               { 'key' => 'version', 'value' => '0.0.3-alpha.1', 'operator' => 'semver_caret' },
+               { 'version' => '0.0.3-alpha.2' }
+             )).to be true
+
+      # Build metadata total ordering (numeric before non-numeric, tie-broken by length)
+      ordered_builds = %w[1.0.0 1.0.0+0 1.0.0+00 1.0.0+1 1.0.0+01 1.0.0+2 1.0.0+10 1.0.0+a]
+      ordered_builds.each_cons(2) do |lower, higher|
+        gt_build = { 'key' => 'version', 'value' => lower, 'operator' => 'semver_gt' }
+        expect(FeatureFlagsPoller.match_property(gt_build, { 'version' => higher })).to be true
+      end
+      expect(FeatureFlagsPoller.match_property(
+               { 'key' => 'version', 'value' => '1.2.3+build.7', 'operator' => 'semver_eq' },
+               { 'version' => '1.2.3+build.7' }
+             )).to be true
     end
 
     it 'with semver operators and whitespace handling' do
       property = { 'key' => 'version', 'value' => '1.2.3', 'operator' => 'semver_eq' }
       expect(FeatureFlagsPoller.match_property(property, { 'version' => ' 1.2.3 ' })).to be true
       expect(FeatureFlagsPoller.match_property(property, { 'version' => '  1.2.3' })).to be true
+      expect(FeatureFlagsPoller.match_property(property, { 'version' => "\u00A01.2.3\u3000" })).to be true
+      expect(FeatureFlagsPoller.match_property(property, { 'version' => "\x001.2.3" })).to be false
 
       property2 = { 'key' => 'version', 'value' => ' 1.2.3 ', 'operator' => 'semver_eq' }
       expect(FeatureFlagsPoller.match_property(property2, { 'version' => '1.2.3' })).to be true
     end
 
-    it 'with semver operators rejects override values with leading zeros' do
+    it 'with semver operators normalizes leading zeros in override values' do
       property = { 'key' => 'version', 'value' => '1.2.3', 'operator' => 'semver_eq' }
 
-      ['01.2.3', '1.02.3', '1.2.03', '1.07.3', '001.2.3', '01.02.03', '001.002.003'].each do |bad|
-        expect do
-          FeatureFlagsPoller.match_property(property, { 'version' => bad })
-        end.to raise_error(InconclusiveMatchError), "expected #{bad.inspect} to be rejected"
+      ['01.2.3', '1.02.3', '1.2.03', '001.2.3', '01.02.03', '001.002.003', 'v1.02.03'].each do |version|
+        expect(FeatureFlagsPoller.match_property(property, { 'version' => version }))
+          .to be(true), "expected #{version.inspect} to normalize to 1.2.3"
       end
+
+      gte_prop = { 'key' => 'version', 'value' => '3.8.0', 'operator' => 'semver_gte' }
+      expect(FeatureFlagsPoller.match_property(gte_prop, { 'version' => '3.08' })).to be true
     end
 
-    it 'with semver operators rejects flag values with leading zeros' do
+    it 'with semver operators normalizes leading zeros in flag values' do
       gt = { 'key' => 'version', 'value' => '1.07.3', 'operator' => 'semver_gt' }
-      expect do
-        FeatureFlagsPoller.match_property(gt, { 'version' => '2.0.0' })
-      end.to raise_error(InconclusiveMatchError)
+      expect(FeatureFlagsPoller.match_property(gt, { 'version' => '2.0.0' })).to be true
+      expect(FeatureFlagsPoller.match_property(gt, { 'version' => '1.7.0' })).to be false
 
       caret = { 'key' => 'version', 'value' => '01.2.3', 'operator' => 'semver_caret' }
-      expect do
-        FeatureFlagsPoller.match_property(caret, { 'version' => '1.2.3' })
-      end.to raise_error(InconclusiveMatchError)
+      expect(FeatureFlagsPoller.match_property(caret, { 'version' => '1.2.3' })).to be true
 
       tilde = { 'key' => 'version', 'value' => '1.02.3', 'operator' => 'semver_tilde' }
-      expect do
-        FeatureFlagsPoller.match_property(tilde, { 'version' => '1.2.3' })
-      end.to raise_error(InconclusiveMatchError)
+      expect(FeatureFlagsPoller.match_property(tilde, { 'version' => '1.2.3' })).to be true
 
       wildcard = { 'key' => 'version', 'value' => '01.*', 'operator' => 'semver_wildcard' }
-      expect do
-        FeatureFlagsPoller.match_property(wildcard, { 'version' => '1.2.3' })
-      end.to raise_error(InconclusiveMatchError)
+      expect(FeatureFlagsPoller.match_property(wildcard, { 'version' => '1.2.3' })).to be true
     end
 
     it 'with semver operators accepts literal zero components' do
@@ -2277,57 +2372,113 @@ module PostHog
       expect(FeatureFlagsPoller.match_property(eq_major_zero, { 'version' => '1.0.0' })).to be true
     end
 
-    it 'with semver operators and partial versions' do
-      # "1.2" equals "1.2.0"
+    it 'with semver operators and partial or numeric versions' do
+      # "1.2" and JSON numeric 1.2 equal "1.2.0"
       property = { 'key' => 'version', 'value' => '1.2.0', 'operator' => 'semver_eq' }
       expect(FeatureFlagsPoller.match_property(property, { 'version' => '1.2' })).to be true
+      expect(FeatureFlagsPoller.match_property(property, { 'version' => 1.2 })).to be true
 
       property2 = { 'key' => 'version', 'value' => '1.2', 'operator' => 'semver_eq' }
       expect(FeatureFlagsPoller.match_property(property2, { 'version' => '1.2.0' })).to be true
 
-      # "1" equals "1.0.0"
+      # "1" and integer 1 equal "1.0.0"
       property3 = { 'key' => 'version', 'value' => '1.0.0', 'operator' => 'semver_eq' }
       expect(FeatureFlagsPoller.match_property(property3, { 'version' => '1' })).to be true
+      expect(FeatureFlagsPoller.match_property(property3, { 'version' => 1 })).to be true
 
       property4 = { 'key' => 'version', 'value' => '1', 'operator' => 'semver_eq' }
       expect(FeatureFlagsPoller.match_property(property4, { 'version' => '1.0.0' })).to be true
     end
 
-    it 'with semver operators and 4-part versions' do
-      # "1.2.3.4" equals "1.2.3" (extra parts ignored)
+    it 'with semver operators and Symbol property values' do
+      [
+        ['semver_eq', '2.0.0', :v2, true],
+        ['semver_eq', '1.2.3', :'1.2.3', true],
+        ['semver_neq', '1.2.3', :'1.2.5', true],
+        ['semver_gt', '1.2.3', :'1.2.5', true],
+        ['semver_gte', '2.0.0', :v2, true],
+        ['semver_lt', '1.2.5', :'1.2.3', true],
+        ['semver_lte', '1.2.3', :'1.2.5', false],
+        ['semver_tilde', '1.2.3', :'1.2.5', true],
+        ['semver_tilde', '1.2.3', :v2, false],
+        ['semver_caret', '1.2.3', :'1.2.5', true],
+        ['semver_caret', '2.0.0', :v2, true],
+        ['semver_wildcard', '1.2.*', :'1.2.5', true],
+        ['semver_wildcard', '2.*', :v2, true]
+      ].each do |operator, filter_value, sym_value, expected|
+        property = { 'key' => 'version', 'value' => filter_value, 'operator' => operator }
+        expect(FeatureFlagsPoller.match_property(property, { 'version' => sym_value })).to be(expected)
+        expect(FeatureFlagsPoller.match_property(property, { 'version' => sym_value.name })).to be(expected)
+      end
+
+      invalid_symbols = [:'-beta', "1.2.\xFF".b.to_sym]
+      %w[semver_eq semver_neq semver_gt semver_tilde semver_caret semver_wildcard].each do |operator|
+        filter_value = operator == 'semver_wildcard' ? '1.2.*' : '1.2.3'
+        property = { 'key' => 'version', 'value' => filter_value, 'operator' => operator }
+        invalid_symbols.each do |bad_symbol|
+          expect(FeatureFlagsPoller.match_property(property, { 'version' => bad_symbol })).to be(false)
+        end
+      end
+    end
+
+    it 'with semver operators and custom objects implementing #to_s' do
+      custom_version = Struct.new(:text) do
+        def to_s
+          text
+        end
+      end
+
+      eq_prop = { 'key' => 'version', 'value' => '1.2.3', 'operator' => 'semver_eq' }
+      gte_prop = { 'key' => 'version', 'value' => '1.2.0', 'operator' => 'semver_gte' }
+
+      expect(FeatureFlagsPoller.match_property(eq_prop, { 'version' => Gem::Version.new('1.2.3') })).to be true
+      expect(FeatureFlagsPoller.match_property(gte_prop, { 'version' => Gem::Version.new('1.2.3') })).to be true
+      expect(FeatureFlagsPoller.match_property(eq_prop, { 'version' => custom_version.new('v1.2.3') })).to be true
+      expect(FeatureFlagsPoller.match_property(eq_prop, { 'version' => custom_version.new('-beta') })).to be false
+      expect(FeatureFlagsPoller.match_property(eq_prop, { 'version' => custom_version.new("1.2.\xFF".b) })).to be false
+      expect(FeatureFlagsPoller.match_property(eq_prop, { 'version' => Object.new })).to be false
+      expect(FeatureFlagsPoller.match_property(eq_prop, { 'version' => ['1.2.3'] })).to be false
+      expect(FeatureFlagsPoller.match_property(eq_prop, { 'version' => { version: '1.2.3' } })).to be false
+      expect(FeatureFlagsPoller.match_property(eq_prop, { 'version' => true })).to be false
+    end
+
+    it 'with semver operators rejects 4-part versions' do
       property = { 'key' => 'version', 'value' => '1.2.3', 'operator' => 'semver_eq' }
-      expect(FeatureFlagsPoller.match_property(property, { 'version' => '1.2.3.4' })).to be true
-      expect(FeatureFlagsPoller.match_property(property, { 'version' => '1.2.3.999' })).to be true
+      expect(FeatureFlagsPoller.match_property(property, { 'version' => '1.2.3.4' })).to be false
+      expect(FeatureFlagsPoller.match_property(property, { 'version' => '1.2.3.999' })).to be false
 
       property2 = { 'key' => 'version', 'value' => '1.2.3.4', 'operator' => 'semver_eq' }
-      expect(FeatureFlagsPoller.match_property(property2, { 'version' => '1.2.3' })).to be true
+      expect do
+        FeatureFlagsPoller.match_property(property2, { 'version' => '1.2.3' })
+      end.to raise_error(InconclusiveMatchError)
     end
 
     it 'with semver operators and invalid values' do
       property = { 'key' => 'version', 'value' => '1.2.3', 'operator' => 'semver_eq' }
 
-      # Non-numeric strings raise InconclusiveMatchError
-      expect do
-        FeatureFlagsPoller.match_property(property, { 'version' => 'not-a-version' })
-      end.to raise_error(InconclusiveMatchError)
+      # Invalid property versions resolve locally to false (including leading -/+, non-ASCII digits, u64 overflow)
+      [
+        'not-a-version', '', '.1.2.3', '1.2.', 'abc.def.ghi', '1.2.3-', '1.2.3+', '1.2.3-rc.01',
+        -5, '-1', '-beta', '+build', '+', '+-1', 'v-1', 'v+',
+        "\u0661\u0662.0.0", "1.2.\uff13", '18446744073709551616.0.0',
+        Float::NAN, Float::INFINITY, "-\xFF".b, "\xFF".dup.force_encoding('UTF-8'),
+        '1.2.3'.dup.force_encoding(Encoding::UTF_7)
+      ].each do |bad|
+        expect(FeatureFlagsPoller.match_property(property, { 'version' => bad }))
+          .to be(false), "expected #{bad.inspect} to return false"
+      end
 
-      expect do
-        FeatureFlagsPoller.match_property(property, { 'version' => '' })
-      end.to raise_error(InconclusiveMatchError)
+      # u64::MAX is accepted
+      u64_max_prop = { 'key' => 'version', 'value' => '18446744073709551615.0.0', 'operator' => 'semver_eq' }
+      expect(FeatureFlagsPoller.match_property(u64_max_prop, { 'version' => '18446744073709551615.0.0' })).to be true
 
-      expect do
-        FeatureFlagsPoller.match_property(property, { 'version' => '.1.2.3' })
-      end.to raise_error(InconclusiveMatchError)
-
-      expect do
-        FeatureFlagsPoller.match_property(property, { 'version' => 'abc.def.ghi' })
-      end.to raise_error(InconclusiveMatchError)
-
-      # Invalid flag condition value
-      invalid_property = { 'key' => 'version', 'value' => 'invalid', 'operator' => 'semver_eq' }
-      expect do
-        FeatureFlagsPoller.match_property(invalid_property, { 'version' => '1.2.3' })
-      end.to raise_error(InconclusiveMatchError)
+      # Invalid flag condition values stay inconclusive
+      ['invalid', '1.2.3-', '1.2.3+', '-1.0.0', '+', "\u0661\u0662.0.0", '18446744073709551616.0.0'].each do |bad|
+        invalid_property = { 'key' => 'version', 'value' => bad, 'operator' => 'semver_eq' }
+        expect do
+          FeatureFlagsPoller.match_property(invalid_property, { 'version' => '1.2.3' })
+        end.to raise_error(InconclusiveMatchError)
+      end
     end
 
     it 'with semver operators and missing property key' do
@@ -2343,22 +2494,16 @@ module PostHog
 
     it 'with semver operators and null property value' do
       property = { 'key' => 'version', 'value' => '1.2.3', 'operator' => 'semver_eq' }
-      expect do
-        FeatureFlagsPoller.match_property(property, { 'version' => nil })
-      end.to raise_error(InconclusiveMatchError)
+      expect(FeatureFlagsPoller.match_property(property, { 'version' => nil })).to be false
     end
 
     it 'with semver_wildcard invalid patterns' do
-      # Invalid wildcard pattern - completely empty after cleaning
-      property = { 'key' => 'version', 'value' => '*', 'operator' => 'semver_wildcard' }
-      expect do
-        FeatureFlagsPoller.match_property(property, { 'version' => '1.2.3' })
-      end.to raise_error(InconclusiveMatchError)
-
-      property2 = { 'key' => 'version', 'value' => '*.*', 'operator' => 'semver_wildcard' }
-      expect do
-        FeatureFlagsPoller.match_property(property2, { 'version' => '1.2.3' })
-      end.to raise_error(InconclusiveMatchError)
+      ['*.*', '1.*.3', '1x.*', '-1.*', '+'].each do |bad_pattern|
+        property = { 'key' => 'version', 'value' => bad_pattern, 'operator' => 'semver_wildcard' }
+        expect do
+          FeatureFlagsPoller.match_property(property, { 'version' => '1.2.3' })
+        end.to raise_error(InconclusiveMatchError)
+      end
     end
   end
 

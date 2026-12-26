@@ -191,7 +191,7 @@ module PostHog
       def sanitize_captured_value(value)
         case value
         when nil then nil
-        when String then sanitize_string(value)
+        when String then redact_urls(sanitize_string(value))
         when Array then value.map { |item| sanitize_captured_value(item) }
         when Hash
           value.to_h do |key, nested|
@@ -240,9 +240,8 @@ module PostHog
       end
 
       # What a round asks for and what the user chose. Unlike the other captured
-      # values, these also get the URL pass, and no text is read further than it
-      # can be sent. Each entry is sanitized on its own, so a request named
-      # `password` is still a request.
+      # values, no text is read further than it can be sent. Each entry is
+      # sanitized on its own, so a request named `password` is still a request.
       def sanitize_input_required(event)
         requests = event['input_requests']
         if requests.is_a?(Hash)
@@ -357,13 +356,13 @@ module PostHog
       def sanitize_head(text, limit)
         return yield(text) if text.length <= limit + SCAN_MARGIN
 
-        wide = text[0, limit + SCAN_MARGIN]
+        # The pass comes first, because a cut before it could split what it would mask whole.
+        wide = yield(text[0, limit + SCAN_MARGIN])
         open = open_credential_start(wide)
-        return yield(wide[0, open]) + REDACTED_VALUE + Truncation::TRUNCATION_SUFFIX if open && open < limit
+        return wide[0, open] + REDACTED_VALUE + Truncation::TRUNCATION_SUFFIX if open && open < limit
 
-        wide = yield(wide)
         narrow = yield(text[0, limit])
-        shared = wide.each_char.zip(narrow.each_char).take_while { |left, right| left == right }.length
+        shared = (0...narrow.length).bsearch { |last| !wide.start_with?(narrow[0..last]) } || narrow.length
         wide[0, shared] + Truncation::TRUNCATION_SUFFIX
       end
 
@@ -395,27 +394,19 @@ module PostHog
       end
 
       # The credential pass is linear and sees the whole intent: a private key
-      # block or a long word is judged on its full length. The personal-data
-      # passes are not, so they scan a head chosen to give the same kept text.
+      # block or a long word is judged on its full length. Then come personal data
+      # and URLs, in the order of {sanitize_message}, over what can be sent.
       def sanitize_intent(intent)
         return sanitize_captured_value(intent) unless intent.is_a?(String)
 
-        redact_pii_head(sanitize_string(intent), Truncation::MAX_USER_INTENT_LENGTH)
+        sanitize_head(sanitize_string(intent), Truncation::MAX_USER_INTENT_LENGTH) do |head|
+          UrlCredentials.redact(redact_pii(head))
+        end
       end
 
-      # Cutting the text changes at most the last ~1.5K characters a scan
-      # returns: a match reaches back at most an email's 345 characters, and a
-      # redaction grows a match at most from 3 characters to 10. So a head whose scan returns more
-      # than twice `keep` gives the same first `keep` characters as the full
-      # text. Otherwise the head grows to 40x `keep`, which no run of
-      # redactions can shrink below `keep`: each leaves 10 characters of at
-      # most 345.
-      def redact_pii_head(text, keep)
-        head = text[0, 4 * keep]
-        redacted = redact_pii(head)
-        return redacted if head.length == text.length || redacted.length > 2 * keep
-
-        redact_pii(text[0, 40 * keep])
+      # The URL pass, over the part of a text that can be sent.
+      def redact_urls(text, limit = Truncation::MAX_STRING_LENGTH)
+        sanitize_head(text, limit) { |head| UrlCredentials.redact(head) }
       end
 
       def sanitize_exception_values(error)
@@ -434,7 +425,13 @@ module PostHog
       def sanitize_exception_entry(exception)
         return exception unless exception.is_a?(Hash)
 
-        entry = exception.merge('value' => sanitize_captured_value(exception['value']))
+        value = exception['value']
+        value = if value.is_a?(String)
+                  redact_urls(sanitize_string(value), Truncation::MAX_ERROR_MESSAGE_LENGTH)
+                else
+                  sanitize_captured_value(value)
+                end
+        entry = exception.merge('value' => value)
         stacktrace = entry['stacktrace']
         frames = stacktrace.is_a?(Hash) ? stacktrace['frames'] : nil
         return entry unless frames.is_a?(Array)
@@ -468,7 +465,7 @@ module PostHog
         return BINARY_REDACTED_VALUE if binary_like?(line)
 
         redacted = SecretDetection.redact_private_key_blocks(line.gsub(POSTHOG_TOKEN_PATTERN, REDACTED_VALUE))
-        redacted.gsub(/\S+/) { |word| SecretDetection.secret?(word) ? REDACTED_VALUE : word }
+        redact_urls(redacted.gsub(/\S+/) { |word| SecretDetection.secret?(word) ? REDACTED_VALUE : word })
       end
 
       def sanitize_response(response)
