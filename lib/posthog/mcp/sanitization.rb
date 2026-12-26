@@ -39,9 +39,7 @@ module PostHog
       # earlier pass never eats digits a later pass needs. `\d`, `\w` and `\b`
       # are ASCII-only in Ruby, which is what these patterns assume.
       UNICODE_SPACE_PATTERN = /[\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]/
-      # The marker is a local part too: the URL pass turns `https://ada@example.com`
-      # into `https://[redacted]@example.com`, and the domain can name a person.
-      EMAIL_PATTERN = /(?:[A-Za-z0-9._%+-]{1,64}|\[redacted\])@[A-Za-z0-9.-]{1,255}\.[A-Za-z]{2,24}/
+      EMAIL_PATTERN = /[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,255}\.[A-Za-z]{2,24}/
       IPV4_PATTERN = /\b(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b/
       IPV6_PATTERN = /
         \b(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}\b
@@ -396,13 +394,19 @@ module PostHog
       end
 
       # The credential passes are linear and see the whole intent: a private key
-      # block or a long word is judged on its full length, and no URL is cut
-      # before the `@` that marks its user info. The personal-data passes are
-      # not, so they scan a head chosen to give the same kept text.
+      # block or a long word is judged on its full length. The personal-data
+      # passes are not, so they scan a head chosen to give the same kept text.
+      # That choice does not hold once the URL pass runs after them, as in
+      # {sanitize_message}, because it can shrink a text by any length. So an intent
+      # with a credential in a URL keeps only what {sanitize_head} is sure of.
       def sanitize_intent(intent)
         return sanitize_captured_value(intent) unless intent.is_a?(String)
 
-        redact_pii_head(sanitize_captured_value(intent), Truncation::MAX_USER_INTENT_LENGTH)
+        text = sanitize_string(intent)
+        limit = Truncation::MAX_USER_INTENT_LENGTH
+        return redact_pii_head(text, limit) if UrlCredentials.redact(text) == text
+
+        sanitize_head(text, limit) { |head| UrlCredentials.redact(redact_pii(head)) }
       end
 
       # Cutting the text changes at most the last ~1.5K characters a scan

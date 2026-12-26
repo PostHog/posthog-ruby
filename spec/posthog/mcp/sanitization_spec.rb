@@ -386,22 +386,24 @@ RSpec.describe PostHog::MCP::Sanitization do
         )
       end
 
-      it 'redacts them in the intent, with the address an email pattern reads in the URL' do
+      it 'redacts them in the intent after its personal data, which can start inside a URL' do
         {
           'open https://svc:hunter2@localhost/doc?token=abc' => 'open https://[redacted]@localhost/doc?token=[redacted]',
-          'open https://svc:hunter2@internal.test/doc' => 'open https://[redacted]/doc',
-          'open https://ada@example.com/x for ada@example.com' => 'open https://[redacted]/x for [redacted]'
+          'open https://ada@example.com/x for ada@example.com' => 'open https://[redacted]/x for [redacted]',
+          'open https://a.test/?token=4111 1111 1111 1111 now' => 'open https://a.test/?token=[redacted] now'
         }.each do |intent, expected|
           expect(described_class.sanitize_event('user_intent' => intent)['user_intent']).to eq(expected)
         end
       end
 
-      it 'redacts them in an intent whose user info ends past the head the personal data pass reads' do
+      it 'keeps no part of a credential that a cut of a long intent splits' do
         limit = PostHog::MCP::Truncation::MAX_USER_INTENT_LENGTH
-        [5 * limit, 41 * limit].each do |length|
-          intent = "open https://svc:#{'hunter2-' * (length / 8)}@localhost/doc"
-          expect(described_class.sanitize_event('user_intent' => intent)['user_intent'])
-            .to eq('open https://[redacted]@localhost/doc')
+        password = 'hunter2-' * 1_000
+        ["https://svc:#{password * 100}@localhost/doc", "https://svc:#{password}@localhost/ https://svc:#{password}@localhost/",
+         "#{'word ' * ((limit / 5) - 4)}https://svc:#{password}@localhost/"].each do |intent|
+          sent = PostHog::MCP::Truncation.truncate_event(described_class.sanitize_event('user_intent' => intent))['user_intent']
+          expect(sent).to include('https://').and(end_with('...'))
+          expect(sent).not_to match(/svc|hunter2/)
         end
       end
 
