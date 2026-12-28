@@ -30,7 +30,7 @@ effective default rather than changing GeoIP lookup behavior.
 
 CI uses published harness **1.34.0**, server wire format, sequential execution, and separate
 async/sync artifacts. Each profile selects **47** definitions:
-30 V0 capture and 17 feature flags. Assertion failures remain advisory; a
+30 V0 capture and 17 feature flags. A failing test fails its job; a
 separate inventory check requires both complete reports. V1, dedicated AI and
 non-gzip codecs are unsupported and are not advertised.
 
@@ -59,7 +59,7 @@ The reusable workflow is pinned to release commit
 `53e9bc16d14f973809f80049864866d5b6d9bdff`. The published V1 image digest is
 `sha256:43f75861fbcf5bc6c3d35511caa2be2d55274054c6071ebeb943aca0bcd0633a`.
 Actual async and sync reports must each show 47/47 passing to establish compliance;
-a green advisory job or inventory check alone does not prove this.
+a green inventory check alone does not prove this.
 
 `/state` retains diagnostic limitations: transport observation covers capture
 requests, not flags HTTP retries; capture counts exclude automatic flag-access
