@@ -471,12 +471,35 @@ RSpec.describe PostHog::MCP::Sanitization do
         end
       end
 
-      it 'drops long encoded text that holds a known key or a PostHog token' do
-        ["xoxb-#{'1' * 10}", "xoxb%2D#{'1' * 10}", "phc_#{'a' * 24}"].each do |key|
-          text = "open x%3D#{key}%20#{'a' * 5_000}"
-          intent = described_class.sanitize_event('user_intent' => text)['user_intent']
-          expect(intent).to eq('open x[redacted]...')
+      it 'drops long encoded text that hides a known key or a PostHog token, and masks only a readable key' do
+        intent = ->(key) { described_class.sanitize_event('user_intent' => "open x%3D#{key}%20#{'a' * 5_000}")['user_intent'] }
+        expect(["xoxb%2D#{'1' * 10}", "phc_#{'a' * 24}"].map(&intent)).to all(eq('open x[redacted]...'))
+        expect(intent.call("xoxb-#{'1' * 10}")).to start_with('open x%3D[redacted]%20aaa')
+      end
+
+      it 'drops a long encoded relative URL that carries a credential' do
+        text = "open /callback%3Fclient_secret%3Dhunter2%26state%3D#{'a' * 5_000}"
+        expect(described_class.sanitize_event('user_intent' => text)['user_intent']).to eq('open /callback[redacted]...')
+      end
+
+      it 'redacts a known key anywhere in a word that is too long for the word check' do
+        jwt = "eyJ#{'a' * 100}.#{'b' * 100}.#{'c' * 40}"
+        ["https://a.test/cb?code=#{'x' * 200}&state=#{jwt}&page=2", "next%3D#{jwt}%20#{'p/' * 200}", "(\"#{jwt}\")",
+         "xoxb-#{'1' * 10}%20#{'a' * 5_000}"].each do |text|
+          error = { '$exception_list' => [{ 'value' => text }] }
+          event = { 'user_intent' => text, 'error' => error, 'parameters' => { 'a' => text },
+                    'response' => { 'structuredContent' => { 'a' => text }, 'content' => [{ 'type' => 'text', 'text' => text }] } }
+          sent = JSON.generate(described_class.sanitize_event(event))
+          expect(sent).not_to match(/eyJ|xoxb/)
+          expect(sent.scan('[redacted]').length).to be >= 5
         end
+      end
+
+      it 'reads a key in any encoding' do
+        key = 'café'.encode(Encoding::UTF_16LE)
+        properties = { key => 1, 'password'.encode(Encoding::UTF_16LE) => 'x', "caf\xE9" => 2 }
+        expect(described_class.sanitize_event('properties' => properties)['properties'])
+          .to eq('café' => 1, 'password' => '[redacted]', "caf\u{FFFD}" => 2)
       end
 
       it 'masks whole what a long word holds before an escape' do

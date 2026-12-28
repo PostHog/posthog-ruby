@@ -80,7 +80,7 @@ module PostHog
       end
 
       def redact_key?(key)
-        SENSITIVE_KEY_PATTERN.match?(key.to_s)
+        SENSITIVE_KEY_PATTERN.match?(readable(key.to_s))
       end
 
       def base64_data_url?(value)
@@ -197,7 +197,7 @@ module PostHog
             [key.to_s, redact_key?(key) ? REDACTED_VALUE : sanitize_captured_value(nested)]
           end
           sanitize_captured_keys(entries)
-        else sanitize_leaf(value) { |text| redact_urls(sanitize_string(text)) }
+        else sanitize_leaf(value) { |text| redact_keys_and_urls(sanitize_string(text)) }
         end
       end
 
@@ -218,8 +218,7 @@ module PostHog
 
       # {sanitize_captured_value} within truncation's depth and breadth limits,
       # so the cost follows what is captured rather than what the caller sent.
-      # {Truncation.normalize} of the result equals it of a full sanitize. A block
-      # replaces the passes over the keys and the text of the values.
+      # A block replaces the passes over the keys and the text of the values.
       def sanitize_limited_value(value, remaining_depth = Truncation::MAX_DEPTH, &sanitize)
         case value
         when Array
@@ -306,8 +305,8 @@ module PostHog
         sanitized.merge('message' => sanitize_round_value(params['message']) { |text| sanitize_message(text) })
       end
 
-      # {sanitize_limited_value}, with the keys sanitized too. What is not JSON is
-      # read as the text it would be sent as.
+      # {sanitize_limited_value} for a round: its entries are sorted by key, and what
+      # is not JSON, a time too, is read as text.
       def sanitize_round_value(value, remaining_depth = Truncation::MAX_DEPTH - 2, &sanitize)
         case value
         when nil, true, false, Numeric then value
@@ -413,11 +412,10 @@ module PostHog
         [authority && (authority + 3), encoded, text.index('eyJ', word)].compact.min
       end
 
-      # The word check skips a word this long, so a known key in it counts too.
       def hides_credential?(word)
         decoded = UrlCredentials.decode(word)
         decoded.nil? || decoded.scan(CREDENTIAL_START).length > word.scan(CREDENTIAL_START).length ||
-          redact_known_credentials(decoded) != decoded
+          UrlCredentials.names_a_credential?(decoded) || redact_known_credentials(decoded) != decoded
       end
 
       # A client can send bytes that are not text, and no pass can read those.
@@ -439,18 +437,19 @@ module PostHog
 
       # The credential pass is linear and sees the whole intent: a private key
       # block or a long word is judged on its full length. Then come personal data
-      # and URLs, in the order of {sanitize_message}, over what can be sent.
+      # and URLs, over what can be sent, in the order and for the reasons of {sanitize_message}.
       def sanitize_intent(intent)
         return sanitize_captured_value(intent) unless intent.is_a?(String)
 
         sanitize_head(sanitize_string(intent), Truncation::MAX_USER_INTENT_LENGTH) do |head|
-          UrlCredentials.redact(redact_pii(head))
+          UrlCredentials.redact(redact_pii(SecretDetection.redact_known(head)))
         end
       end
 
-      # The URL pass, over the part of a text that can be sent.
-      def redact_urls(text, limit = Truncation::MAX_STRING_LENGTH)
-        sanitize_head(text, limit) { |head| UrlCredentials.redact(head) }
+      # Known key formats, which the word check skips in a word over 200 characters
+      # and in one in brackets, then URLs, over the part of a text that can be sent.
+      def redact_keys_and_urls(text, limit = Truncation::MAX_STRING_LENGTH)
+        sanitize_head(text, limit) { |head| UrlCredentials.redact(SecretDetection.redact_known(head)) }
       end
 
       def sanitize_exception_values(error)
@@ -471,7 +470,7 @@ module PostHog
 
         value = exception['value']
         value = if value.is_a?(String)
-                  redact_urls(sanitize_string(value), Truncation::MAX_ERROR_MESSAGE_LENGTH)
+                  redact_keys_and_urls(sanitize_string(value), Truncation::MAX_ERROR_MESSAGE_LENGTH)
                 else
                   sanitize_captured_value(value)
                 end
@@ -509,7 +508,7 @@ module PostHog
         return BINARY_REDACTED_VALUE if binary_like?(line)
 
         redacted = SecretDetection.redact_private_key_blocks(line.gsub(POSTHOG_TOKEN_PATTERN, REDACTED_VALUE))
-        redact_urls(redacted.gsub(/\S+/) { |word| SecretDetection.secret?(word) ? REDACTED_VALUE : word })
+        redact_keys_and_urls(redacted.gsub(/\S+/) { |word| SecretDetection.secret?(word) ? REDACTED_VALUE : word })
       end
 
       def sanitize_response(response)
@@ -659,11 +658,13 @@ module PostHog
         KNOWN_SECRET_RE = Regexp.union(*SK_KEYS, *OTHER_KEYS)
         # `sk-` starts a key at the start of a word, or after an escape (`%3Dsk-`,
         # `\\nsk-`). In `task-confirm-delete-production` it starts nothing.
-        SK_START = /(?:(?<![A-Za-z0-9])|(?<=%\h\h)|(?<=\\[a-z]))/
+        AFTER_ESCAPE = /(?<=%\h\h)|(?<=\\[a-z])/
+        SK_START = /(?:(?<![A-Za-z0-9])|#{AFTER_ESCAPE})/
         # A JWT starts a word too. Read from inside one, `eyJeyJeyJ...` makes the pattern
         # rescan the rest of the name from every `eyJ`.
-        KNOWN_SECRET_IN_NAME_RE = Regexp.union(/#{SK_START}(?:#{Regexp.union(SK_KEYS)})/, *(OTHER_KEYS - [JWT]),
-                                               /(?<![A-Za-z0-9_-])#{JWT}/)
+        KNOWN_SECRETS_IN_TEXT = [/#{SK_START}(?:#{Regexp.union(SK_KEYS)})/, *(OTHER_KEYS - [JWT]),
+                                 /(?:(?<![A-Za-z0-9_-])|#{AFTER_ESCAPE})#{JWT}/].freeze
+        KNOWN_SECRET_IN_TEXT_RE = Regexp.union(KNOWN_SECRETS_IN_TEXT)
 
         module_function
 
@@ -691,9 +692,13 @@ module PostHog
           value.gsub(PEM_PRIVATE_KEY_BLOCK, REDACTED_VALUE)
         end
 
-        # Known formats only, and only the key itself.
+        # Known formats only, and only the key itself. One format at a time is about ten
+        # times as fast to look for as all together, and most texts hold none.
         def redact_known(value)
-          redact_private_key_blocks(value).gsub(KNOWN_SECRET_IN_NAME_RE, REDACTED_VALUE)
+          value = redact_private_key_blocks(value)
+          return value if KNOWN_SECRETS_IN_TEXT.none? { |format| format.match?(value) }
+
+          value.gsub(KNOWN_SECRET_IN_TEXT_RE, REDACTED_VALUE)
         end
 
         def path_or_url?(value)
