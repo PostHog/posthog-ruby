@@ -489,6 +489,18 @@ RSpec.describe PostHog::MCP::Sanitization do
         end
       end
 
+      it 'keeps long encoded keys and host properties that hold an id or a name' do
+        keys = %w[one two].map { |word| "label%20Get_Organization_Memberships%20#{word}%20#{'a%20b' * 400}" }
+        cut = keys.map { |key| "#{key[0, 253]}..." }
+        text = "Trace%20ord_V1StGXR8Z5jdHi6BmyT%20#{'a%20b' * 9_000}"
+        event = { 'parameters' => keys.to_h { |key| [key, 1] }, 'response' => keys.to_h { |key| [key, 1] },
+                  'properties' => { 'trace' => text } }
+        sanitized = described_class.sanitize_event(event)
+        expect(sanitized['parameters'].keys).to eq(cut)
+        expect(sanitized['response'].keys).to eq(cut)
+        expect(sanitized['properties']['trace']).to start_with(text[0, 32_768])
+      end
+
       it 'redacts a known key anywhere in a word that is too long for the word check' do
         jwt = "eyJ#{'a' * 100}.#{'b' * 100}.#{'c' * 40}"
         ["https://a.test/cb?code=#{'x' * 200}&state=#{jwt}&page=2", "next%3D#{jwt}%20#{'p/' * 200}", "(\"#{jwt}\")",
