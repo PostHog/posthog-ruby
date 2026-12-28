@@ -418,10 +418,12 @@ module PostHog
         [authority && (authority + 3), encoded, text.index('eyJ', word)].compact.min
       end
 
+      # Whether a credential pass would mask anything in the decoded text.
       def hides_credential?(word)
         decoded = UrlCredentials.decode(word)
         decoded.nil? || decoded.scan(CREDENTIAL_START).length > word.scan(CREDENTIAL_START).length ||
-          UrlCredentials.names_a_credential?(decoded) || redact_known_credentials(decoded) != decoded
+          UrlCredentials.names_a_credential?(decoded) || redact_known_credentials(decoded) != decoded ||
+          decoded.split.any? { |part| SecretDetection.secret?(part) }
       end
 
       # A client can send bytes that are not text, and no pass can read those.

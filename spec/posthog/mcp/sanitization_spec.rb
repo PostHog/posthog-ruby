@@ -456,7 +456,7 @@ RSpec.describe PostHog::MCP::Sanitization do
 
       it 'keeps long encoded text that opens no credential' do
         limit = PostHog::MCP::Truncation::MAX_USER_INTENT_LENGTH
-        ['a%20b' * 700, "read https://a.test/#{'%E3%81%82' * 700}", "50%#{'-off' * 1_000}"].each do |text|
+        ['a%20b' * 700, 'line%0A%20%20next' * 300, "read https://a.test/#{'%E3%81%82' * 700}", "50%#{'-off' * 1_000}"].each do |text|
           intent = described_class.sanitize_event('user_intent' => text)['user_intent']
           expect(intent).to eq("#{text[0, limit]}...")
         end
@@ -480,6 +480,13 @@ RSpec.describe PostHog::MCP::Sanitization do
       it 'drops a long encoded relative URL that carries a credential' do
         text = "open /callback%3Fclient_secret%3Dhunter2%26state%3D#{'a' * 5_000}"
         expect(described_class.sanitize_event('user_intent' => text)['user_intent']).to eq('open /callback[redacted]...')
+      end
+
+      it 'drops long encoded text with a word that the word check masks in plain text' do
+        ['Authorization: Basic c3ZjOkh1bnRlcjItOTg3', 'pass Tr0ub4dor&3-xK9!'].each do |secret|
+          text = "open x%3D#{URI.encode_www_form_component(secret).gsub('+', '%20')}%0A%20#{'a%20b' * 1_000}"
+          expect(described_class.sanitize_event('user_intent' => text)['user_intent']).to eq('open x[redacted]...')
+        end
       end
 
       it 'redacts a known key anywhere in a word that is too long for the word check' do
