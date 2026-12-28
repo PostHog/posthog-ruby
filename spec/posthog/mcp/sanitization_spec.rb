@@ -382,6 +382,38 @@ RSpec.describe PostHog::MCP::Sanitization do
           .to eq(arguments)
       end
 
+      it 'redacts them in the keys of a parameter or a response, and keeps the values' do
+        links = { url => 'logo', 'Get_Organization_Memberships' => { url => 1 }, 'z' => 1, 'a' => 2 }
+        expected = { masked => 'logo', 'Get_Organization_Memberships' => { masked => 1 }, 'z' => 1, 'a' => 2 }
+        event = { 'parameters' => { 'links' => links }, 'response' => { 'structuredContent' => links } }
+        sanitized = described_class.sanitize_event(event)
+        expect(sanitized['parameters']).to eq('links' => expected)
+        expect(sanitized['response']).to eq('structuredContent' => expected)
+      end
+
+      it 'keeps the entry whose key as received sorts first when two keys become equal' do
+        links = { 'https://b:c@a.test' => 'second', 'https://a:c@a.test' => 'first' }
+        expect(described_class.sanitize_captured_value(links)).to eq('https://[redacted]@a.test' => 'first')
+      end
+
+      it 'keeps the order of the entries when no key changes' do
+        expect(described_class.sanitize_captured_value('z' => 1, 'a' => 2).keys).to eq(%w[z a])
+      end
+
+      it 'redacts them in an object that is sent as text' do
+        value = { 'uri' => URI(url), 'list' => [URI(url)], 'symbol' => url.to_sym }
+        event = { 'parameters' => value, 'response' => { 'structuredContent' => value } }
+        sanitized = described_class.sanitize_event(event)
+        expected = { 'uri' => masked, 'list' => [masked], 'symbol' => masked }
+        expect(sanitized['parameters']).to eq(expected)
+        expect(sanitized['response']).to eq('structuredContent' => expected)
+      end
+
+      it 'leaves values that are not text for the truncation to convert' do
+        value = { 'time' => Time.utc(2026, 1, 2), 'date' => Date.new(2026, 1, 2), 'float' => Float::NAN, 'proc' => proc {} }
+        expect(described_class.sanitize_captured_value(value)).to eq(value)
+      end
+
       it 'redacts them in an error message and in the source lines of its frames' do
         frame = { 'pre_context' => ["    a = '#{url}'"], 'context_line' => "\tget( '#{url}' )", 'post_context' => ["  #{url}"] }
         error = { '$exception_list' => [{ 'value' => "GET #{url} failed", 'stacktrace' => { 'frames' => [frame] } }] }
@@ -413,6 +445,23 @@ RSpec.describe PostHog::MCP::Sanitization do
           }.each do |text, expected|
             expect(described_class.sanitize_event(field => text)[field]).to eq(expected)
           end
+        end
+      end
+
+      it 'keeps long encoded text that opens no credential' do
+        limit = PostHog::MCP::Truncation::MAX_USER_INTENT_LENGTH
+        ['a%20b' * 700, "read https://a.test/#{'%E3%81%82' * 700}", "50%#{'-off' * 1_000}"].each do |text|
+          intent = described_class.sanitize_event('user_intent' => text)['user_intent']
+          expect(intent).to eq("#{text[0, limit]}...")
+        end
+      end
+
+      it 'drops long encoded text that can open a credential' do
+        password = 'hunter2-' * 1_000
+        ["https%3A%2F%2Fsvc%3A#{password}", "https:%2F%2Fsvc:#{password}", "https%25253A%25252F%25252Fsvc:#{password}",
+         "https%2525253A%2525252F%2525252Fsvc:#{password}", "x%3Dey%4Ahbg#{'Ab1' * 1_500}"].each do |text|
+          intent = described_class.sanitize_event('user_intent' => "open #{text}")['user_intent']
+          expect(intent).to eq("open #{text[/\A[^%]*/]}[redacted]...")
         end
       end
 

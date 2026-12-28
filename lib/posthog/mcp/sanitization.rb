@@ -32,6 +32,7 @@ module PostHog
       # Source lines an in-app stack frame carries around the raise.
       SOURCE_CONTEXT_FIELDS = %w[pre_context context_line post_context].freeze
       POSTHOG_TOKEN_PATTERN = /\bph[a-z]_[A-Za-z0-9_-]{20,}\b/
+      CREDENTIAL_START = %r{://|eyJ}
       SENSITIVE_KEY_PATTERN = /\A(authorization|cookie|set-cookie|x-api-key|api[-_]?key|api[-_]?token|
         access[-_]?token|refresh[-_]?token|token|password|secret|client[-_]?secret|private[-_]?key)\z/ix
 
@@ -190,46 +191,78 @@ module PostHog
 
       def sanitize_captured_value(value)
         case value
-        when nil then nil
-        when String then redact_urls(sanitize_string(value))
         when Array then value.map { |item| sanitize_captured_value(item) }
         when Hash
-          value.to_h do |key, nested|
+          entries = value.to_h do |key, nested|
             [key.to_s, redact_key?(key) ? REDACTED_VALUE : sanitize_captured_value(nested)]
           end
-        else value
+          sanitize_captured_keys(entries)
+        else sanitize_leaf(value) { |text| redact_urls(sanitize_string(text)) }
         end
+      end
+
+      # Yields the text a value is sent as. What {Truncation.normalize} converts in
+      # its own way (a time, a proc) holds no text of a caller, so it stays as it is.
+      def sanitize_leaf(value)
+        case value
+        when nil, true, false, Numeric, Proc, Method then value
+        else value.respond_to?(:iso8601) ? value : yield("#{value}") # rubocop:disable Style/RedundantInterpolation
+        end
+      end
+
+      # {sanitize_keys}, but entries whose keys hold no credential keep their order.
+      def sanitize_captured_keys(entries, &sanitize)
+        sanitize ||= method(:sanitize_name)
+        entries.each_key.all? { |key| sanitize.call(key) == key } ? entries : sanitize_keys(entries, &sanitize)
       end
 
       # {sanitize_captured_value} within truncation's depth and breadth limits,
       # so the cost follows what is captured rather than what the caller sent.
-      # {Truncation.normalize} of the result equals it of a full sanitize.
-      def sanitize_limited_value(value, remaining_depth = Truncation::MAX_DEPTH)
+      # {Truncation.normalize} of the result equals it of a full sanitize. A block
+      # replaces the passes over the keys and the text of the values.
+      def sanitize_limited_value(value, remaining_depth = Truncation::MAX_DEPTH, &sanitize)
         case value
         when Array
           return '[Array]' if remaining_depth <= 0
 
-          limited = value.first(Truncation::MAX_BREADTH).map { |item| sanitize_limited_value(item, remaining_depth - 1) }
+          limited = value.first(Truncation::MAX_BREADTH)
+                         .map { |item| sanitize_limited_value(item, remaining_depth - 1, &sanitize) }
           value.length > Truncation::MAX_BREADTH ? limited << '[MaxProperties ~]' : limited
         when Hash
           return '[Object]' if remaining_depth <= 0
 
           limited = value.first(Truncation::MAX_BREADTH).to_h do |key, nested|
-            [key.to_s, redact_key?(key) ? REDACTED_VALUE : sanitize_limited_value(nested, remaining_depth - 1)]
+            entry = redact_key?(key) ? REDACTED_VALUE : sanitize_limited_value(nested, remaining_depth - 1, &sanitize)
+            [key.to_s, entry]
           end
+          limited = sanitize_captured_keys(limited, &sanitize)
           limited['...'] = '[MaxProperties ~]' if value.length > Truncation::MAX_BREADTH
           limited
-        else sanitize_captured_value(value)
+        else sanitize ? sanitize_leaf(value, &sanitize) : sanitize_captured_value(value)
         end
       end
 
-      # Sanitize an event's response, parameters, intent and error. Returns a
-      # new shallow copy; does not mutate the input.
+      # The host set these on purpose, so only credentials go, and no name is cut.
+      # The entropy check stays out, because it reads an id such as
+      # `ord_V1StGXR8Z5jdHi6BmyT` as a credential.
+      def sanitize_properties(properties)
+        sanitize_limited_value(properties) do |text|
+          sanitize_head(readable(text), Truncation::MAX_STRING_LENGTH) { |head| redact_known_credentials(head) }
+        end
+      end
+
+      def redact_known_credentials(text)
+        UrlCredentials.redact(SecretDetection.redact_known(text.gsub(POSTHOG_TOKEN_PATTERN, REDACTED_VALUE)))
+      end
+
+      # Sanitize an event's response, parameters, intent, error and host properties.
+      # Returns a new shallow copy; does not mutate the input.
       def sanitize_event(event)
         result = event.dup
         result['response'] = sanitize_response(result['response']) unless result['response'].nil?
         result['parameters'] = sanitize_limited_value(result['parameters']) unless result['parameters'].nil?
         result['user_intent'] = sanitize_intent(result['user_intent']) unless result['user_intent'].nil?
+        result['properties'] = sanitize_properties(result['properties']) if result['properties'].is_a?(Hash)
         if result['resource_name'].is_a?(String)
           result['resource_name'] = sanitize_name(result['resource_name'])
         else
@@ -313,15 +346,14 @@ module PostHog
       # A key or a method. The entropy check stays out, because it reads a name such
       # as `Get_Organization_Memberships` as a credential.
       def sanitize_name(name)
-        sanitize_bounded(name, Truncation::MAX_NAME_LENGTH) do |head|
-          UrlCredentials.redact(SecretDetection.redact_known(head.gsub(POSTHOG_TOKEN_PATTERN, REDACTED_VALUE)))
-        end
+        sanitize_bounded(name, Truncation::MAX_NAME_LENGTH) { |head| redact_known_credentials(head) }
       end
 
       # Of keys that become equal, the one that sorts first as received is kept.
-      def sanitize_keys(entries)
+      def sanitize_keys(entries, &sanitize)
+        sanitize ||= method(:sanitize_name)
         entries.sort_by(&:first).each_with_object({}) do |(key, entry), kept|
-          name = sanitize_name(key)
+          name = sanitize.call(key)
           kept[name] = entry unless kept.key?(name)
         end
       end
@@ -368,12 +400,19 @@ module PostHog
 
       # Where the word that runs off the end of the text opens a credential whose end
       # is out of sight: a URL's user info, which only its `@` marks, a JWT, which
-      # needs its second `.`, or encoded text, which can hold either.
+      # needs its second `.`, or encoded text that hides either.
       def open_credential_start(text)
         word = (text.rindex(/[\s<>"]/) || -1) + 1
         authority = text.rindex('://')
         authority = nil if authority && (authority < word || text.match?(%r{[/?#]}, authority + 3))
-        [authority && (authority + 3), text.index('%', word), text.index('eyJ', word)].compact.min
+        encoded = text.index('%', word)
+        encoded = nil if encoded && !hides_credential_start?(text[word..])
+        [authority && (authority + 3), encoded, text.index('eyJ', word)].compact.min
+      end
+
+      def hides_credential_start?(word)
+        decoded = UrlCredentials.decode(word)
+        decoded.nil? || decoded.scan(CREDENTIAL_START).length > word.scan(CREDENTIAL_START).length
       end
 
       # A client can send bytes that are not text, and no pass can read those.
@@ -473,7 +512,7 @@ module PostHog
           return sanitize_captured_value(response)
         end
 
-        sanitized = sanitize_captured_value(response)
+        sanitized = sanitize_limited_value(response)
         return sanitized unless sanitized.is_a?(Hash)
 
         result = sanitized.dup
