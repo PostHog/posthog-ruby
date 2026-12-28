@@ -252,6 +252,9 @@ module PostHog
       end
 
       def redact_known_credentials(text)
+        # Most names are too short for a key, and hold no URL.
+        return text if text.length < SecretDetection::KNOWN_SECRET_MIN_LENGTH && !text.include?(':')
+
         UrlCredentials.redact(SecretDetection.redact_known(text.gsub(POSTHOG_TOKEN_PATTERN, REDACTED_VALUE)))
       end
 
@@ -519,11 +522,6 @@ module PostHog
         result['content'] = sanitize_content_blocks(result['content']) if result['content'].is_a?(Array)
         result['messages'] = sanitize_prompt_messages(result['messages']) if result['messages'].is_a?(Array)
         result['contents'] = sanitize_resource_contents(result['contents']) if result['contents'].is_a?(Array)
-        structured = result['structuredContent']
-        if structured.is_a?(Hash) || structured.is_a?(Array)
-          result['structuredContent'] =
-            sanitize_captured_value(structured)
-        end
         result
       end
 
@@ -627,6 +625,7 @@ module PostHog
           (?:-----END[A-Z0-9\ ]*\ PRIVATE\ KEY(?:\ BLOCK)?-----|\z)
         /mx
         KNOWN_SECRET_MAX_SCAN_LENGTH = 200
+        KNOWN_SECRET_MIN_LENGTH = 15 # `xoxb-` and ten characters
         SK_KEYS = [/sk-ant-[A-Za-z0-9_-]{16,}/, /sk-(?:proj-)?[A-Za-z0-9_-]{20,}/].freeze
         JWT = /eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}/
         OTHER_KEYS = [

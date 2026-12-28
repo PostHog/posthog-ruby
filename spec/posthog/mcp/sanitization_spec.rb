@@ -383,8 +383,8 @@ RSpec.describe PostHog::MCP::Sanitization do
       end
 
       it 'redacts them in the keys of a parameter or a response, and keeps the values' do
-        links = { url => 'logo', 'Get_Organization_Memberships' => { url => 1 }, 'z' => 1, 'a' => 2 }
-        expected = { masked => 'logo', 'Get_Organization_Memberships' => { masked => 1 }, 'z' => 1, 'a' => 2 }
+        links = { url => 'logo', 'Get_Organization_Memberships' => { url => 1 }, "xoxb-#{'1' * 10}" => 1, 'a://u:p@h' => 2 }
+        expected = { masked => 'logo', 'Get_Organization_Memberships' => { masked => 1 }, '[redacted]' => 1, 'a://[redacted]@h' => 2 }
         event = { 'parameters' => { 'links' => links }, 'response' => { 'structuredContent' => links } }
         sanitized = described_class.sanitize_event(event)
         expect(sanitized['parameters']).to eq('links' => expected)
