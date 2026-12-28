@@ -9,7 +9,7 @@ RSpec.describe 'feature flag payload validation' do
   let(:definitions_endpoint) do
     'https://us.i.posthog.com/flags/definitions?token=testsecret&send_cohorts=true'
   end
-  let(:flags_endpoint) { 'https://us.i.posthog.com/flags/?v=2' }
+  let(:flags_endpoint) { 'https://us.i.posthog.com/flags/?v=4' }
 
   def local_flag(key, payload)
     {

@@ -35,7 +35,8 @@ RSpec.describe ComplianceServer do
         health = server.send(:health).last
         expect(health[:sdk_name]).to eq("posthog-ruby-#{mode}")
         expect(health[:capabilities]).to eq(
-          %w[capture_v0 encoding_gzip] + (mode == 'sync' ? ['synchronous_capture'] : [])
+          %w[capture_v0 encoding_gzip flags_response_v4 feature_flag_payloads] +
+          (mode == 'sync' ? ['synchronous_capture'] : [])
         )
         request(server, '/capture', distinct_id: 'user', event: 'example')
         request(server, '/flush')
@@ -110,7 +111,7 @@ RSpec.describe ComplianceServer do
       [nil, false, true].each do |disable_geoip|
         it "preserves #{disable_geoip.inspect} GeoIP input through snapshot evaluation and real access capture" do
           flag_requests = []
-          stub_request(:post, "#{host}/flags/?v=2").to_return do |req|
+          stub_request(:post, "#{host}/flags/?v=4").to_return do |req|
             flag_requests << JSON.parse(req.body)
             { status: 200, body: JSON.generate(featureFlags: { example: 'variant' }) }
           end

@@ -54,8 +54,8 @@ jobs:
               report = path.read_text()
               assert report.startswith(f'# posthog-ruby-{mode} Compliance Report\n'), path
               counts = re.findall(r'\*\*(\d+)/(\d+)\*\* tests passed', report)
-              assert [int(total) for _, total in counts] == [47, 30, 17], (path, counts)
+              assert [int(total) for _, total in counts] == [197, 30, 17, 150], (path, counts)
               rows = re.findall(r'^\| .+ \| [✅❌] \| \d+ms \|$', report, re.MULTILINE)
-              assert len(rows) == 47, (path, len(rows))
-              print(f'{mode}: {counts[0][0]}/47 passed; all 47 results present')
+              assert len(rows) == 197, (path, len(rows))
+              print(f'{mode}: {counts[0][0]}/197 passed; all 197 results present')
           PY

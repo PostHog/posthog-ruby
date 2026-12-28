@@ -4,7 +4,7 @@ require 'spec_helper'
 
 module PostHog
   describe 'failed flag records (spec 211)' do
-    let(:flags_endpoint) { 'https://us.i.posthog.com/flags/?v=2' }
+    let(:flags_endpoint) { 'https://us.i.posthog.com/flags/?v=4' }
     let(:definitions_endpoint) { 'https://us.i.posthog.com/flags/definitions?token=testsecret&send_cohorts=true' }
     let(:client) { Client.new(api_key: API_KEY, test_mode: true) }
 

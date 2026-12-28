@@ -854,8 +854,10 @@ module PostHog
             reason = ff.reason
             enabled = ff.enabled ? true : false
             # nil marks no evaluated value; retain the record only for failure diagnostics.
-            enabled = nil if ff.failed == true
-            records[key_str] = FeatureFlagEvaluations::EvaluatedFlagRecord.new(
+            # An unreadable record reads as disabled instead.
+            enabled = nil if ff.failed == true && !ff.unreadable?
+            records[key_str] = FeatureFlagEvaluations::RemoteFlagRecord.new(
+              details: ff,
               key: key_str,
               enabled: enabled,
               variant: ff.failed == true ? nil : ff.variant,

@@ -616,7 +616,7 @@ module PostHog
 
   describe Client, 'feature enrollment' do
     let(:definitions_endpoint) { 'https://us.i.posthog.com/flags/definitions?token=testsecret&send_cohorts=true' }
-    let(:flags_endpoint) { 'https://us.i.posthog.com/flags/?v=2' }
+    let(:flags_endpoint) { 'https://us.i.posthog.com/flags/?v=4' }
     let(:beta) do
       { id: 1, key: 'beta', active: true,
         filters: { feature_enrollment: true, groups: [{ properties: [], rollout_percentage: 100 }] } }

@@ -7,7 +7,7 @@ require 'timecop'
 module PostHog
   RSpec::Support::ObjectFormatter.default_instance.max_formatted_output_length = nil
 
-  flags_endpoint = 'https://us.i.posthog.com/flags/?v=2'
+  flags_endpoint = 'https://us.i.posthog.com/flags/?v=4'
 
   describe 'local evaluation' do
     describe 'numeric ordering' do
@@ -5329,7 +5329,7 @@ module PostHog
       ).to_return(status: 200, body: api_feature_flag_res.to_json)
 
       # Add the exact stub for the `/flags` endpoint as recommended in the error
-      stub_request(:post, 'https://us.i.posthog.com/flags/?v=2').with(
+      stub_request(:post, 'https://us.i.posthog.com/flags/?v=4').with(
         body: '{"distinct_id":"distinct_id","groups":{},"person_properties":{"region":"USA"},"group_properties":{},"geoip_disable":false,"token":"testsecret"}', # rubocop:disable Layout/LineLength
         headers: {
           'Accept' => '*/*',
@@ -5412,7 +5412,7 @@ module PostHog
       ).to_return(status: 200, body: api_feature_flag_res.to_json)
 
       # Mock API response - user is in the static cohort
-      stub_request(:post, 'https://us.i.posthog.com/flags/?v=2')
+      stub_request(:post, 'https://us.i.posthog.com/flags/?v=4')
         .to_return(status: 200, body: {
           'featureFlags' => { 'multi-condition-flag' => 'set-1' }
         }.to_json)
@@ -5469,7 +5469,7 @@ module PostHog
       ).to_return(status: 200, body: api_feature_flag_res.to_json)
 
       # Mock API response - user is in the static cohort
-      stub_request(:post, 'https://us.i.posthog.com/flags/?v=2')
+      stub_request(:post, 'https://us.i.posthog.com/flags/?v=4')
         .to_return(status: 200, body: {
           'featureFlags' => { 'multi-condition-flag' => 'variant-1' },
           'featureFlagPayloads' => { 'multi-condition-flag' => '{"message": "from-api"}' }
@@ -5489,7 +5489,7 @@ module PostHog
   end
 
   describe 'get_feature_flag_result' do
-    let(:flags_endpoint) { 'https://us.i.posthog.com/flags/?v=2' }
+    let(:flags_endpoint) { 'https://us.i.posthog.com/flags/?v=4' }
 
     it 'returns a FeatureFlagResult with flag value and payload' do
       api_feature_flag_res = {

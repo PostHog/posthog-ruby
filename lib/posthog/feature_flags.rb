@@ -8,6 +8,7 @@ require 'posthog/logging'
 require 'posthog/defaults'
 require 'posthog/backoff_policy'
 require 'posthog/feature_flag'
+require 'posthog/flag_record_reader'
 require 'posthog/feature_flag_result'
 require 'posthog/flag_definition_cache'
 require 'posthog/unresolved_flag_reason'
@@ -158,6 +159,7 @@ module PostHog
         feature_flag_request_max_retries || Defaults::FeatureFlags::FLAG_REQUEST_MAX_RETRIES
       @on_error = on_error || proc { |status, error| }
       @quota_limited = Concurrent::AtomicBoolean.new(false)
+      @logged_untyped_flags_response = Concurrent::AtomicBoolean.new(false)
       @flags_etag = Concurrent::AtomicReference.new(nil)
       @flag_definitions_loaded_at = Concurrent::AtomicReference.new(nil)
       @async_load = async_load
@@ -319,19 +321,23 @@ module PostHog
 
       flags_response = _request_feature_flag_evaluation(request_data)
 
+      if FlagRecordReader.untyped_records?(flags_response) && @logged_untyped_flags_response.make_true
+        logger.debug(
+          '[FEATURE FLAGS] The /flags response has no typed flag values, so the server may not support ' \
+          '/flags?v=4. Its flags are read as config version 1.'
+        )
+      end
+
       # Only normalize if we have flags in the response
       if flags_response[:flags]
-        # v4 format
-        flags_hash = flags_response[:flags].transform_values do |flag|
-          FeatureFlag.new(flag)
-        end
+        flags_hash = flags_response[:flags].each_pair.to_h { |key, flag| [key, FlagRecordReader.read(key, flag)] }
         flags_response[:flags] = flags_hash
         # Filter out flags that failed evaluation to avoid overwriting cached values
         successful_flags = flags_hash.reject { |_, flag| flag.failed == true }
         flags_response[:featureFlags] = successful_flags.transform_values(&:get_value).transform_keys(&:to_sym)
         flags_response[:featureFlagPayloads] = successful_flags.transform_values(&:payload).transform_keys(&:to_sym)
       elsif flags_response[:featureFlags]
-        # v3 format
+        # Response without flag records, from an old server
         flags_response[:featureFlags] = flags_response[:featureFlags] || {}
         flags_response[:featureFlagPayloads] = flags_response[:featureFlagPayloads] || {}
         flags_response[:flags] = flags_response[:featureFlags].to_h do |key, value|
@@ -428,6 +434,12 @@ module PostHog
           response = false if response.nil? && !failed
           payload = payloads[key]
           feature_flag_error = errors.join(',') unless errors.empty?
+          if flag_detail&.unreadable?
+            # Reports what a failed request reports: an unknown error and no request details.
+            feature_flag_error = FeatureFlagError::UNKNOWN_ERROR
+            request_id = nil
+            evaluated_at = nil
+          end
 
           has_experiment = flag_detail&.metadata&.has_experiment
           minimal_flag_called_events = flags_data[:minimalFlagCalledEvents]
@@ -553,6 +565,8 @@ module PostHog
               flags = stringify_keys(flags).slice(*failed_keys).merge(server_flags)
               payloads = stringify_keys(payloads).slice(*failed_keys).merge(server_payloads)
             end
+            # An unreadable record reads as disabled, unless the flag has a local value.
+            flag_details&.each { |key, flag| flags[key.to_s] = false if flag.unreadable? && !flags.key?(key.to_s) }
           end
         rescue StandardError => e
           @on_error.call(-1, "Error computing flag remotely: #{e}")
@@ -2994,7 +3008,7 @@ module PostHog
     end
 
     def _request_feature_flag_evaluation(data = {})
-      uri = URI("#{@host}/flags/?v=2")
+      uri = URI("#{@host}/flags/?v=4")
       req = Net::HTTP::Post.new(uri)
       req['Content-Type'] = 'application/json'
       data['token'] = @project_api_key

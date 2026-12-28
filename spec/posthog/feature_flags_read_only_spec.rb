@@ -87,7 +87,7 @@ RSpec.describe PostHog::FeatureFlagsPoller do
     expect(errors).to be_empty
     expect(JSON.generate([snapshot[:flags].to_a, snapshot[:cohorts].to_h])).to eq(before)
     expect(poller._evaluation_snapshot).to equal(snapshot)
-    assert_not_requested :post, 'https://us.i.posthog.com/flags/?v=2'
+    assert_not_requested :post, 'https://us.i.posthog.com/flags/?v=4'
   ensure
     client&.shutdown
   end

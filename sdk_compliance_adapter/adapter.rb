@@ -211,7 +211,9 @@ class ComplianceServer
     when ['POST', '/flush']
       flush
     when ['POST', '/get_feature_flag']
-      get_feature_flag(parse_json(body))
+      read_flag(parse_json(body)) { |flags, key| flags.get_flag(key) }
+    when ['POST', '/get_feature_flag_payload']
+      read_flag(parse_json(body)) { |flags, key| flags.get_flag_payload(key) }
     when ['GET', '/state']
       [200, SDKComplianceAdapter.state.snapshot]
     when ['POST', '/reset']
@@ -243,7 +245,8 @@ class ComplianceServer
         sdk_name: "posthog-ruby-#{@mode}",
         sdk_version: PostHog::VERSION,
         adapter_version: '1.0.0',
-        capabilities: %w[capture_v0 encoding_gzip] + (@mode == 'sync' ? ['synchronous_capture'] : [])
+        capabilities: %w[capture_v0 encoding_gzip flags_response_v4 feature_flag_payloads] +
+          (@mode == 'sync' ? ['synchronous_capture'] : [])
       }
     ]
   end
@@ -323,7 +326,8 @@ class ComplianceServer
     [500, { error: e.message, errors: [e.message] }]
   end
 
-  def get_feature_flag(data)
+  # Evaluates the requested flag and yields the snapshot and the key to the accessor under test.
+  def read_flag(data)
     client = SDKComplianceAdapter.state.client
     return [400, { error: 'SDK not initialized' }] unless client
 
@@ -343,7 +347,7 @@ class ComplianceServer
       flag_keys: [key],
       **options
     )
-    value = flags.get_flag(key)
+    value = yield(flags, key)
     client.flush
 
     [200, { success: true, value: value }]

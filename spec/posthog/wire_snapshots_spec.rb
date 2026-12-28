@@ -16,7 +16,7 @@ RSpec.describe 'PostHog server wire snapshots' do
   # rubocop:disable Lint/ConstantDefinitionInBlock
   FIXED_TIME = Time.utc(2025, 1, 2, 3, 4, 5, 678_000)
   FIXED_VERSION = '0.0.0-snapshot'
-  SNAPSHOT_FLAGS_ENDPOINT = 'https://us.i.posthog.com/flags/?v=2'
+  SNAPSHOT_FLAGS_ENDPOINT = 'https://us.i.posthog.com/flags/?v=4'
   QUERY_SECRET = 'query-secret-should-not-leak'
   AUTHORIZATION_SECRET = 'Bearer authorization-secret-should-not-leak'
   # rubocop:enable Lint/ConstantDefinitionInBlock

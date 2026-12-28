@@ -17,6 +17,20 @@ module PostHog
       keyword_init: true
     )
 
+    # The record of a remotely evaluated flag. It also keeps the parsed /flags record, with its typed value,
+    # reason and rule metadata.
+    #
+    # @api private
+    class RemoteFlagRecord < EvaluatedFlagRecord
+      attr_reader :details
+
+      # @param details [PostHog::FeatureFlag] The parsed /flags record.
+      def initialize(details:, **fields)
+        super(**fields)
+        @details = details
+      end
+    end
+
     Host = Struct.new(:capture_flag_called_event_if_needed, :log_warning, keyword_init: true)
 
     # @return [String] The distinct id these evaluations belong to.

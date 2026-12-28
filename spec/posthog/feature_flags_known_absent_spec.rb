@@ -5,7 +5,7 @@ require 'spec_helper'
 module PostHog
   describe 'known-absent property keys' do
     let(:definitions_endpoint) { 'https://us.i.posthog.com/flags/definitions?token=testsecret&send_cohorts=true' }
-    let(:flags_endpoint) { 'https://us.i.posthog.com/flags/?v=2' }
+    let(:flags_endpoint) { 'https://us.i.posthog.com/flags/?v=4' }
     let(:remote_response) do
       { flags: { 'remote-flag' => { key: 'remote-flag', enabled: true, variant: nil, metadata: { id: 9 } } } }
     end

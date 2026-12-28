@@ -19,7 +19,8 @@ produce HTTP 500. Async capture continues to acknowledge queue acceptance and
 does not return `delivered`.
 
 Flags use `evaluate_flags(..., flag_keys: [key]).get_flag(key)`, not the deprecated
-`get_feature_flag` API. The SDK owns response parsing, retries and the real
+`get_feature_flag` API, and payloads use `get_flag_payload(key)` on the same snapshot.
+The adapter declares `flags_response_v4` and `feature_flag_payloads` for these reads. The SDK owns response parsing, retries and the real
 `$feature_flag_called` event. No local-evaluation secret is configured, so the
 remote profile evaluates on each action. Omitted `disable_geoip` remains omitted
 when calling the SDK; explicit values are forwarded. The native SDK serializes
@@ -29,8 +30,8 @@ effective default rather than changing GeoIP lookup behavior.
 ## Inventory and interpretation
 
 CI uses published harness **1.34.0**, server wire format, sequential execution, and separate
-async/sync artifacts. Each profile selects **47** definitions:
-30 V0 capture and 17 feature flags. Assertion failures remain advisory; a
+async/sync artifacts. Each profile selects **197** definitions:
+30 V0 capture, 17 feature flags and 150 `/flags?v=4` reads. Assertion failures remain advisory; a
 separate inventory check requires both complete reports. V1, dedicated AI and
 non-gzip codecs are unsupported and are not advertised.
 
@@ -58,7 +59,7 @@ The reusable workflow is pinned to release commit
 `574c029da75e96d55c11a54d942a6df983a58ea2`, whose release inputs pin specs commit
 `53e9bc16d14f973809f80049864866d5b6d9bdff`. The published V1 image digest is
 `sha256:43f75861fbcf5bc6c3d35511caa2be2d55274054c6071ebeb943aca0bcd0633a`.
-Actual async and sync reports must each show 47/47 passing to establish compliance;
+Actual async and sync reports must each show 197/197 passing to establish compliance;
 a green advisory job or inventory check alone does not prove this.
 
 `/state` retains diagnostic limitations: transport observation covers capture
