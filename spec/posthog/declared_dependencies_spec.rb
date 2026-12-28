@@ -11,7 +11,6 @@ describe 'the declared dependencies' do
     script = <<~RUBY
       require 'bundler/inline'
       gemfile do
-        source 'https://rubygems.org'
         gem 'posthog-ruby', path: #{File.expand_path('../..', __dir__).inspect}, require: false
         #{gems.map { |name| "gem '#{name}', '#{Gem.loaded_specs.fetch(name).version}', require: false" }.join("\n  ")}
       end
@@ -22,8 +21,11 @@ describe 'the declared dependencies' do
     Bundler.with_unbundled_env { Open3.capture2e(environment, RbConfig.ruby, '-e', script) }
   end
 
-  { 'posthog' => [], 'posthog/mcp' => ['mcp'] }.each do |library, gems|
-    it "cover everything that #{library} loads" do
+  # With the optional `mcp` gem too, because its own dependencies can hide a missing one.
+  [
+    ['posthog'], ['posthog/mcp'], ['posthog/mcp', 'mcp'], ['posthog/otel/context_span_processor']
+  ].each do |library, *gems|
+    it "cover everything that #{[library, *gems].join(' with ')} loads" do
       output, status = require_in_a_minimal_app(library, *gems)
 
       expect(output).not_to include('default gems')
