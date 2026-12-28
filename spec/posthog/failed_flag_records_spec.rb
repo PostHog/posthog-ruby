@@ -31,7 +31,8 @@ module PostHog
       poller = client.instance_variable_get(:@feature_flags_poller)
       allow(poller).to receive(:get_all_flags_and_payloads).and_return(
         featureFlags: { checkout: 'blue' }, featureFlagPayloads: { checkout: '{"copy":"local"}' },
-        flagDetails: { checkout: FeatureFlag.new(failed_record('checkout')) }, errorsWhileComputingFlags: true
+        flagDetails: { checkout: FlagRecordReader.read(:checkout, failed_record('checkout')) },
+        errorsWhileComputingFlags: true
       )
       result = client.get_feature_flag_result('checkout', 'user')
       expect(result.value).to eq('blue')

@@ -196,8 +196,7 @@ module PostHog
     # Variant string when present, else boolean enabled status; `nil` for
     # unknown and failed flags, and false for a flag whose record could not be read.
     def _flag_value(flag)
-      return nil if flag.nil?
-      return _unreadable?(flag) ? false : nil if flag.enabled.nil?
+      return nil if flag.nil? || (flag.enabled.nil? && !_unreadable?(flag))
       return flag.variant if flag.variant
 
       flag.enabled ? true : false
@@ -232,24 +231,14 @@ module PostHog
         end
       end
 
-      # An unreadable record reports what a failed request reports: an unknown error and no request details.
-      unreadable = _unreadable?(flag)
-      unless unreadable
+      if _unreadable?(flag)
+        # Reports what a failed request reports: an unknown error and no request details.
+        errors = [FeatureFlagError::UNKNOWN_ERROR]
+      else
         properties['$feature_flag_request_id'] = @request_id if @request_id
         properties['$feature_flag_evaluated_at'] = @evaluated_at if @evaluated_at && !(flag && flag.locally_evaluated)
+        errors = _read_errors(key, flag, failed)
       end
-
-      errors = []
-      errors << 'errors_while_computing_flags' if @errors_while_computing
-      errors << 'quota_limited' if @quota_limited
-      if failed
-        errors << FeatureFlagError::EVALUATION_FAILED
-      elsif flag.nil? && @unresolved_flags.key?(key)
-        errors << FeatureFlagError::LOCAL_EVALUATION_INCONCLUSIVE
-      elsif flag.nil?
-        errors << FeatureFlagError::FLAG_MISSING
-      end
-      errors = [FeatureFlagError::UNKNOWN_ERROR] if unreadable
       properties['$feature_flag_error'] = errors.join(',') unless errors.empty?
 
       # Emit a minimal event only when the server gate is on and the flag is
@@ -266,6 +255,20 @@ module PostHog
         disable_geoip: @disable_geoip,
         minimal: minimal
       )
+    end
+
+    def _read_errors(key, flag, failed)
+      errors = []
+      errors << 'errors_while_computing_flags' if @errors_while_computing
+      errors << 'quota_limited' if @quota_limited
+      if failed
+        errors << FeatureFlagError::EVALUATION_FAILED
+      elsif flag.nil? && @unresolved_flags.key?(key)
+        errors << FeatureFlagError::LOCAL_EVALUATION_INCONCLUSIVE
+      elsif flag.nil?
+        errors << FeatureFlagError::FLAG_MISSING
+      end
+      errors
     end
 
     def _clone_with(flags)

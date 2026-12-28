@@ -18,16 +18,15 @@ module PostHog
     #   the record unreadable. nil for a readable record, including one the server marks failed.
     attr_reader :unreadable_field
 
-    # @param json [Hash] Raw feature flag data returned by /flags.
+    # @param json [Hash] The fields of the record, with string keys. {FlagRecordReader} reads a raw record.
     def initialize(json)
-      json.transform_keys!(&:to_s)
       @key = json['key']
       @enabled = json['enabled']
       @variant = json['variant']
       @reason = json['reason'] ? EvaluationReason.new(json['reason']) : nil
-      @metadata = json['metadata'] ? FeatureFlagMetadata.new(json['metadata'].transform_keys(&:to_s)) : nil
+      @metadata = json['metadata'] ? FeatureFlagMetadata.new(json['metadata']) : nil
       @failed = json['failed']
-      @value = json.fetch('value') { @variant.nil? ? @enabled : @variant }
+      @value = json.fetch('value') { get_value }
       @unreadable_field = json['unreadable_field']
     end
 
@@ -74,9 +73,8 @@ module PostHog
   class EvaluationReason
     attr_reader :code, :description, :condition_index
 
-    # @param json [Hash] Raw reason data returned by /flags.
+    # @param json [Hash] The reason's fields, with string keys.
     def initialize(json)
-      json.transform_keys!(&:to_s)
       @code = json['code']
       @description = json['description']
       @condition_index = json['condition_index'].to_i if json['condition_index']
@@ -92,9 +90,8 @@ module PostHog
     # The flag's configuration format, the rule that produced the result, and the assigned variant.
     attr_reader :config_version, :rule_type, :rule_id, :variant_key, :forced_variant
 
-    # @param json [Hash] Raw metadata returned by /flags.
+    # @param json [Hash] The metadata's fields, with string keys.
     def initialize(json)
-      json.transform_keys!(&:to_s)
       @id = json['id']
       @version = json['version']
       @payload = json['payload']

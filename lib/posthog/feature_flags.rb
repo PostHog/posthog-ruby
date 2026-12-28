@@ -425,11 +425,12 @@ module PostHog
           errors << FeatureFlagError::ERRORS_WHILE_COMPUTING if flags_data[:errorsWhileComputingFlags]
           errors << FeatureFlagError::QUOTA_LIMITED if flags_data[:quotaLimited]&.include?('feature_flags')
           flag_detail = flags_data[:flagDetails]&.[](key.to_sym)
-          unreadable = flag_detail&.unreadable? && !flags.key?(key)
-          failed = flag_detail&.failed == true && !unreadable && !flags.key?(key)
+          missing = !flags.key?(key)
+          unreadable = missing && flag_detail&.unreadable?
+          failed = missing && !unreadable && flag_detail&.failed == true
           if failed
             errors << FeatureFlagError::EVALUATION_FAILED
-          elsif !flags.key?(key)
+          elsif missing
             errors << FeatureFlagError::FLAG_MISSING
           end
 

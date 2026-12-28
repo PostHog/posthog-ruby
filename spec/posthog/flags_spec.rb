@@ -413,7 +413,7 @@ module PostHog
     it 'transforms v4 response flags into hash of FeatureFlag instances' do
       json = flags_v4_response[:flags][:'enabled-flag']
 
-      result = FeatureFlag.new(json)
+      result = FlagRecordReader.read(json[:key], json)
 
       expect(result).to have_attributes(
         class: FeatureFlag,
