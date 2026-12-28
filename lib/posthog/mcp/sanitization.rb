@@ -197,7 +197,7 @@ module PostHog
             [key.to_s, redact_key?(key) ? REDACTED_VALUE : sanitize_captured_value(nested)]
           end
           sanitize_captured_keys(entries)
-        else sanitize_leaf(value) { |text| redact_keys_and_urls(sanitize_string(text)) }
+        else sanitize_leaf(value) { |text| redact_in_words(sanitize_string(text)) }
         end
       end
 
@@ -254,7 +254,13 @@ module PostHog
         # Most names are too short for a key, and hold no URL.
         return text if text.length < SecretDetection::KNOWN_SECRET_MIN_LENGTH && !text.include?(':')
 
-        UrlCredentials.redact(SecretDetection.redact_known(text.gsub(POSTHOG_TOKEN_PATTERN, REDACTED_VALUE)))
+        redact_urls_and_keys(text).gsub(POSTHOG_TOKEN_PATTERN, REDACTED_VALUE)
+      end
+
+      # URLs first, because a field's name can hold a known key: in `?sk-...-token=x`
+      # the name must still be there to tell that `x` is a credential.
+      def redact_urls_and_keys(text)
+        SecretDetection.redact_known(UrlCredentials.redact(text))
       end
 
       # Sanitize an event's response, parameters, intent, error and host properties.
@@ -437,19 +443,19 @@ module PostHog
 
       # The credential pass is linear and sees the whole intent: a private key
       # block or a long word is judged on its full length. Then come personal data
-      # and URLs, over what can be sent, in the order and for the reasons of {sanitize_message}.
+      # and URLs, over what can be sent: the URL pass must not hide an email either.
       def sanitize_intent(intent)
         return sanitize_captured_value(intent) unless intent.is_a?(String)
 
         sanitize_head(sanitize_string(intent), Truncation::MAX_USER_INTENT_LENGTH) do |head|
-          UrlCredentials.redact(redact_pii(SecretDetection.redact_known(head)))
+          redact_urls_and_keys(redact_pii(head))
         end
       end
 
-      # Known key formats, which the word check skips in a word over 200 characters
-      # and in one in brackets, then URLs, over the part of a text that can be sent.
-      def redact_keys_and_urls(text, limit = Truncation::MAX_STRING_LENGTH)
-        sanitize_head(text, limit) { |head| UrlCredentials.redact(SecretDetection.redact_known(head)) }
+      # The credentials the word check leaves: URLs, and a known key in a word over 200
+      # characters or in brackets. Reads the part of a text that can be sent.
+      def redact_in_words(text, limit = Truncation::MAX_STRING_LENGTH)
+        sanitize_head(text, limit) { |head| redact_urls_and_keys(head) }
       end
 
       def sanitize_exception_values(error)
@@ -470,7 +476,7 @@ module PostHog
 
         value = exception['value']
         value = if value.is_a?(String)
-                  redact_keys_and_urls(sanitize_string(value), Truncation::MAX_ERROR_MESSAGE_LENGTH)
+                  redact_in_words(sanitize_string(value), Truncation::MAX_ERROR_MESSAGE_LENGTH)
                 else
                   sanitize_captured_value(value)
                 end
@@ -508,7 +514,7 @@ module PostHog
         return BINARY_REDACTED_VALUE if binary_like?(line)
 
         redacted = SecretDetection.redact_private_key_blocks(line.gsub(POSTHOG_TOKEN_PATTERN, REDACTED_VALUE))
-        redact_keys_and_urls(redacted.gsub(/\S+/) { |word| SecretDetection.secret?(word) ? REDACTED_VALUE : word })
+        redact_in_words(redacted.gsub(/\S+/) { |word| SecretDetection.secret?(word) ? REDACTED_VALUE : word })
       end
 
       def sanitize_response(response)
@@ -664,7 +670,6 @@ module PostHog
         # rescan the rest of the name from every `eyJ`.
         KNOWN_SECRETS_IN_TEXT = [/#{SK_START}(?:#{Regexp.union(SK_KEYS)})/, *(OTHER_KEYS - [JWT]),
                                  /(?:(?<![A-Za-z0-9_-])|#{AFTER_ESCAPE})#{JWT}/].freeze
-        KNOWN_SECRET_IN_TEXT_RE = Regexp.union(KNOWN_SECRETS_IN_TEXT)
 
         module_function
 
@@ -696,9 +701,8 @@ module PostHog
         # times as fast to look for as all together, and most texts hold none.
         def redact_known(value)
           value = redact_private_key_blocks(value)
-          return value if KNOWN_SECRETS_IN_TEXT.none? { |format| format.match?(value) }
-
-          value.gsub(KNOWN_SECRET_IN_TEXT_RE, REDACTED_VALUE)
+          held = KNOWN_SECRETS_IN_TEXT.select { |format| format.match?(value) } # rubocop:disable Style/SelectByRegexp
+          held.empty? ? value : value.gsub(Regexp.union(held), REDACTED_VALUE)
         end
 
         def path_or_url?(value)

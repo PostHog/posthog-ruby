@@ -495,6 +495,14 @@ RSpec.describe PostHog::MCP::Sanitization do
         end
       end
 
+      it 'masks a URL field whose name holds a known key' do
+        text = "https://a.test/?xoxb-#{'1' * 10}-token=hunter2&padding=#{'a' * 300}"
+        error = { '$exception_list' => [{ 'value' => text }] }
+        event = { 'user_intent' => text, 'error' => error, 'parameters' => { text => text }, 'response' => text,
+                  'properties' => { text => text } }
+        expect(JSON.generate(described_class.sanitize_event(event))).not_to match(/hunter2|xoxb/)
+      end
+
       it 'reads a key in any encoding' do
         key = 'café'.encode(Encoding::UTF_16LE)
         properties = { key => 1, 'password'.encode(Encoding::UTF_16LE) => 'x', "caf\xE9" => 2 }
