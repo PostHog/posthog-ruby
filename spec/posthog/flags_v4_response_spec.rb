@@ -226,10 +226,11 @@ module PostHog
             respond_with(response_with('garden-layout' => record, 'sibling' => typed_record))
             snapshot = client.evaluate_flags('user')
             expect(snapshot.get_flag('garden-layout')).to be(false)
-            expect(snapshot.enabled?('garden-layout', default_value: true)).to be(false)
+            expect(snapshot.enabled?('garden-layout')).to be(false)
+            expect(snapshot.enabled?('garden-layout', default_value: true)).to be(true)
             expect(snapshot.get_flag_payload('garden-layout')).to be_nil
             expect(snapshot.get_flag('sibling')).to eq('compact')
-            expect(client.get_all_flags('user')).to eq('garden-layout' => false, 'sibling' => 'compact')
+            expect(client.get_all_flags('user')).to eq('sibling' => 'compact')
           end
         end
       end
@@ -251,13 +252,47 @@ module PostHog
       end
     end
 
-    it 'reports an unknown error without request details for a single read of an unreadable record' do
-      respond_with(response_with('garden-layout' => typed_record('compact', 'reason' => 'oops')))
+    {
+      'single' => ->(reader) { reader.get_feature_flag('garden-layout', 'user') },
+      'snapshot' => ->(reader) { reader.evaluate_flags('user').get_flag('garden-layout') }
+    }.each do |kind, get|
+      it "reports an unknown error without request details for a #{kind} read of an unreadable record" do
+        respond_with(response_with('garden-layout' => typed_record('compact', 'reason' => 'oops')))
 
-      expect(client.get_feature_flag('garden-layout', 'user')).to be(false)
-      properties = client.dequeue_last_message[:properties]
-      expect(properties).to include('$feature_flag_response' => false, '$feature_flag_error' => 'unknown_error')
-      expect(properties).not_to include('$feature_flag_request_id', '$feature_flag_evaluated_at')
+        expect(get.call(client)).to be(false)
+        properties = client.dequeue_last_message[:properties]
+        expect(properties).to include('$feature_flag_response' => false, '$feature_flag_error' => 'unknown_error')
+        expect(properties.keys).not_to include('$feature_flag_request_id', '$feature_flag_evaluated_at')
+      end
+    end
+
+    it 'leaves a flag with an unreadable record out of event enrichment' do
+      respond_with(response_with('garden-layout' => typed_record('compact', 'reason' => 'oops'),
+                                 'sibling' => typed_record))
+      client.capture(distinct_id: 'user', event: 'example', flags: client.evaluate_flags('user'))
+      client.capture(distinct_id: 'user', event: 'example', send_feature_flags: true)
+
+      2.times do
+        properties = client.dequeue_last_message[:properties]
+        expect(properties).to include('$feature/sibling' => 'compact')
+        expect(properties).not_to have_key('$feature/garden-layout')
+      end
+    end
+
+    it 'keeps a record the server marks failed as failed when another field is unreadable' do
+      respond_with(response_with('garden-layout' => typed_record(nil, 'failed' => true, 'metadata.id' => '201')))
+      snapshot = client.evaluate_flags('user')
+
+      expect(snapshot.get_flag('garden-layout')).to be_nil
+      expect(client.dequeue_last_message[:properties]['$feature_flag_error']).to eq('evaluation_failed')
+    end
+
+    it 'warns once per flag about an unreadable record' do
+      allow(Logging).to receive(:logger).and_return(logger)
+      respond_with(response_with('garden-layout' => typed_record('compact', 'metadata.id' => '201')))
+      2.times { client.evaluate_flags('user') }
+
+      expect(logger).to have_received(:warn).with(/garden-layout.*`metadata.id`/).once
     end
 
     it 'keeps the local value of a flag whose remote record is unreadable' do
@@ -269,7 +304,7 @@ module PostHog
       respond_with(response_with('local' => unreadable, 'garden-layout' => unreadable))
       local_client = Client.new(api_key: API_KEY, personal_api_key: API_KEY, test_mode: true)
 
-      expect(local_client.get_all_flags('user')).to eq('local' => true, 'garden-layout' => false)
+      expect(local_client.get_all_flags('user')).to eq('local' => true)
     ensure
       local_client&.shutdown
     end

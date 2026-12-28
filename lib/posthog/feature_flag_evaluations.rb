@@ -29,6 +29,10 @@ module PostHog
         super(**fields)
         @details = details
       end
+
+      def unreadable?
+        @details.unreadable?
+      end
     end
 
     Host = Struct.new(:capture_flag_called_event_if_needed, :log_warning, keyword_init: true)
@@ -134,7 +138,7 @@ module PostHog
       key = key.to_s
       flag = @flags[key]
       _record_access(key, flag)
-      _flag_value(flag)
+      _flag_value(flag || @failed_flags[key])
     end
 
     # @param key [String, Symbol] The feature flag key.
@@ -190,12 +194,17 @@ module PostHog
     # `$feature_flag_response` event property and the dedup cache key, so
     # `enabled?` and `get_flag` collapse to a single exposure per flag.
     # Variant string when present, else boolean enabled status; `nil` for
-    # unknown flags.
+    # unknown and failed flags, and false for a flag whose record could not be read.
     def _flag_value(flag)
-      return nil if flag.nil? || flag.enabled.nil?
+      return nil if flag.nil?
+      return _unreadable?(flag) ? false : nil if flag.enabled.nil?
       return flag.variant if flag.variant
 
       flag.enabled ? true : false
+    end
+
+    def _unreadable?(flag)
+      flag.is_a?(RemoteFlagRecord) && flag.unreadable?
     end
 
     def _record_access(key, flag)
@@ -223,8 +232,12 @@ module PostHog
         end
       end
 
-      properties['$feature_flag_request_id'] = @request_id if @request_id
-      properties['$feature_flag_evaluated_at'] = @evaluated_at if @evaluated_at && !(flag && flag.locally_evaluated)
+      # An unreadable record reports what a failed request reports: an unknown error and no request details.
+      unreadable = _unreadable?(flag)
+      unless unreadable
+        properties['$feature_flag_request_id'] = @request_id if @request_id
+        properties['$feature_flag_evaluated_at'] = @evaluated_at if @evaluated_at && !(flag && flag.locally_evaluated)
+      end
 
       errors = []
       errors << 'errors_while_computing_flags' if @errors_while_computing
@@ -236,6 +249,7 @@ module PostHog
       elsif flag.nil?
         errors << FeatureFlagError::FLAG_MISSING
       end
+      errors = [FeatureFlagError::UNKNOWN_ERROR] if unreadable
       properties['$feature_flag_error'] = errors.join(',') unless errors.empty?
 
       # Emit a minimal event only when the server gate is on and the flag is

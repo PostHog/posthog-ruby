@@ -31,8 +31,8 @@ module PostHog
       @unreadable_field = json['unreadable_field']
     end
 
-    # @return [Boolean] Whether the record could not be read. Such a record is also `failed`, but it reads as
-    #   disabled, where a flag the server marks failed has no value.
+    # @return [Boolean] Whether the record could not be read. Such a record is also `failed`, but value getters
+    #   return false for it, where they return nil for a flag the server marks failed.
     def unreadable?
       !@unreadable_field.nil?
     end

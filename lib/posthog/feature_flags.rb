@@ -160,6 +160,7 @@ module PostHog
       @on_error = on_error || proc { |status, error| }
       @quota_limited = Concurrent::AtomicBoolean.new(false)
       @logged_untyped_flags_response = Concurrent::AtomicBoolean.new(false)
+      @warned_unreadable_flags = Concurrent::Map.new
       @flags_etag = Concurrent::AtomicReference.new(nil)
       @flag_definitions_loaded_at = Concurrent::AtomicReference.new(nil)
       @async_load = async_load
@@ -331,6 +332,7 @@ module PostHog
       # Only normalize if we have flags in the response
       if flags_response[:flags]
         flags_hash = flags_response[:flags].each_pair.to_h { |key, flag| [key, FlagRecordReader.read(key, flag)] }
+        _warn_about_unreadable_flags(flags_hash)
         flags_response[:flags] = flags_hash
         # Filter out flags that failed evaluation to avoid overwriting cached values
         successful_flags = flags_hash.reject { |_, flag| flag.failed == true }
@@ -423,7 +425,8 @@ module PostHog
           errors << FeatureFlagError::ERRORS_WHILE_COMPUTING if flags_data[:errorsWhileComputingFlags]
           errors << FeatureFlagError::QUOTA_LIMITED if flags_data[:quotaLimited]&.include?('feature_flags')
           flag_detail = flags_data[:flagDetails]&.[](key.to_sym)
-          failed = flag_detail&.failed == true && !flags.key?(key)
+          unreadable = flag_detail&.unreadable? && !flags.key?(key)
+          failed = flag_detail&.failed == true && !unreadable && !flags.key?(key)
           if failed
             errors << FeatureFlagError::EVALUATION_FAILED
           elsif !flags.key?(key)
@@ -434,7 +437,7 @@ module PostHog
           response = false if response.nil? && !failed
           payload = payloads[key]
           feature_flag_error = errors.join(',') unless errors.empty?
-          if flag_detail&.unreadable?
+          if unreadable
             # Reports what a failed request reports: an unknown error and no request details.
             feature_flag_error = FeatureFlagError::UNKNOWN_ERROR
             request_id = nil
@@ -565,8 +568,6 @@ module PostHog
               flags = stringify_keys(flags).slice(*failed_keys).merge(server_flags)
               payloads = stringify_keys(payloads).slice(*failed_keys).merge(server_payloads)
             end
-            # An unreadable record reads as disabled, unless the flag has a local value.
-            flag_details&.each { |key, flag| flags[key.to_s] = false if flag.unreadable? && !flags.key?(key.to_s) }
           end
         rescue StandardError => e
           @on_error.call(-1, "Error computing flag remotely: #{e}")
@@ -2953,6 +2954,18 @@ module PostHog
       rescue StandardError
         # Evaluation reports a definition this malformed when the flag is used.
         next
+      end
+    end
+
+    # Warns once per flag key.
+    def _warn_about_unreadable_flags(flags)
+      flags.each_value do |flag|
+        next unless flag.unreadable? && @warned_unreadable_flags.put_if_absent(flag.key, true).nil?
+
+        logger.warn(
+          "[FEATURE FLAGS] Could not read flag #{flag.key} from the /flags response: `#{flag.unreadable_field}` " \
+          'has an unexpected type. The flag reads as disabled.'
+        )
       end
     end
 

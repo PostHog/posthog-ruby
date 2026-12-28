@@ -11,7 +11,7 @@ module PostHog
   # value is `variant`, or `enabled` when there is no variant, and its config version is 1.
   #
   # Unknown fields are ignored. A known field with the wrong JSON type makes only its own record
-  # unreadable, and an unreadable record reads as disabled.
+  # unreadable, unless the server marked the record failed: it then stays a failed record.
   #
   # @api private
   module FlagRecordReader
@@ -35,7 +35,7 @@ module PostHog
         FeatureFlag.new(fields.merge('key' => key.to_s))
       rescue UnreadableField => e
         FeatureFlag.new('key' => key.to_s, 'enabled' => false, 'value' => nil, 'failed' => true,
-                        'unreadable_field' => e.message)
+                        'unreadable_field' => (e.message unless record && record['failed'] == true))
       end
 
       # Whether a /flags response has flags without typed values, so the server may not serve v=4.
