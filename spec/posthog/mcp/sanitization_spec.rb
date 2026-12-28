@@ -401,17 +401,23 @@ RSpec.describe PostHog::MCP::Sanitization do
       end
 
       it 'redacts them in an object that is sent as text' do
-        value = { 'uri' => URI(url), 'list' => [URI(url)], 'symbol' => url.to_sym }
+        value = { 'uri' => URI(url), 'list' => [URI(url)], 'symbol' => url.to_sym, 'iso' => Struct.new(:iso8601).new(url) }
         event = { 'parameters' => value, 'response' => { 'structuredContent' => value } }
         sanitized = described_class.sanitize_event(event)
-        expected = { 'uri' => masked, 'list' => [masked], 'symbol' => masked }
+        expected = { 'uri' => masked, 'list' => [masked], 'symbol' => masked, 'iso' => masked }
         expect(sanitized['parameters']).to eq(expected)
         expect(sanitized['response']).to eq('structuredContent' => expected)
       end
 
       it 'leaves values that are not text for the truncation to convert' do
-        value = { 'time' => Time.utc(2026, 1, 2), 'date' => Date.new(2026, 1, 2), 'float' => Float::NAN, 'proc' => proc {} }
+        value = { 'time' => Time.utc(2026, 1, 2), 'float' => Float::NAN, 'proc' => proc {} }
         expect(described_class.sanitize_captured_value(value)).to eq(value)
+      end
+
+      it 'keeps the text of a date' do
+        dates = { 'date' => Date.new(2026, 12, 28), 'at' => DateTime.new(2026, 12, 28, 13, 47, 59, '+05:30') }
+        expect(described_class.sanitize_captured_value(dates))
+          .to eq('date' => '2026-12-28', 'at' => '2026-12-28T13:47:59+05:30')
       end
 
       it 'redacts them in an error message and in the source lines of its frames' do
@@ -462,6 +468,14 @@ RSpec.describe PostHog::MCP::Sanitization do
          "https%2525253A%2525252F%2525252Fsvc:#{password}", "x%3Dey%4Ahbg#{'Ab1' * 1_500}"].each do |text|
           intent = described_class.sanitize_event('user_intent' => "open #{text}")['user_intent']
           expect(intent).to eq("open #{text[/\A[^%]*/]}[redacted]...")
+        end
+      end
+
+      it 'drops long encoded text that holds a known key or a PostHog token' do
+        ["xoxb-#{'1' * 10}", "xoxb%2D#{'1' * 10}", "phc_#{'a' * 24}"].each do |key|
+          text = "open x%3D#{key}%20#{'a' * 5_000}"
+          intent = described_class.sanitize_event('user_intent' => text)['user_intent']
+          expect(intent).to eq('open x[redacted]...')
         end
       end
 

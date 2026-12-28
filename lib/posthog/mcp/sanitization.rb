@@ -201,12 +201,12 @@ module PostHog
         end
       end
 
-      # Yields the text a value is sent as. What {Truncation.normalize} converts in
-      # its own way (a time, a proc) holds no text of a caller, so it stays as it is.
+      # Yields the text {Truncation.normalize} would send a value as. A time and a proc
+      # hold no text of a caller, so they stay as they are.
       def sanitize_leaf(value)
         case value
-        when nil, true, false, Numeric, Proc, Method then value
-        else value.respond_to?(:iso8601) ? value : yield("#{value}") # rubocop:disable Style/RedundantInterpolation
+        when nil, true, false, Numeric, Time, Proc, Method then value
+        else yield((value.respond_to?(:iso8601) ? value.iso8601 : value).to_s)
         end
       end
 
@@ -403,19 +403,21 @@ module PostHog
 
       # Where the word that runs off the end of the text opens a credential whose end
       # is out of sight: a URL's user info, which only its `@` marks, a JWT, which
-      # needs its second `.`, or encoded text that hides either.
+      # needs its second `.`, or encoded text that hides a credential.
       def open_credential_start(text)
         word = (text.rindex(/[\s<>"]/) || -1) + 1
         authority = text.rindex('://')
         authority = nil if authority && (authority < word || text.match?(%r{[/?#]}, authority + 3))
         encoded = text.index('%', word)
-        encoded = nil if encoded && !hides_credential_start?(text[word..])
+        encoded = nil if encoded && !hides_credential?(text[word..])
         [authority && (authority + 3), encoded, text.index('eyJ', word)].compact.min
       end
 
-      def hides_credential_start?(word)
+      # The word check skips a word this long, so a known key in it counts too.
+      def hides_credential?(word)
         decoded = UrlCredentials.decode(word)
-        decoded.nil? || decoded.scan(CREDENTIAL_START).length > word.scan(CREDENTIAL_START).length
+        decoded.nil? || decoded.scan(CREDENTIAL_START).length > word.scan(CREDENTIAL_START).length ||
+          redact_known_credentials(decoded) != decoded
       end
 
       # A client can send bytes that are not text, and no pass can read those.
@@ -511,10 +513,6 @@ module PostHog
       end
 
       def sanitize_response(response)
-        unless response.is_a?(Hash) || response.is_a?(Array) || response.is_a?(String)
-          return sanitize_captured_value(response)
-        end
-
         sanitized = sanitize_limited_value(response)
         return sanitized unless sanitized.is_a?(Hash)
 
