@@ -1,5 +1,11 @@
 # posthog-ruby
 
+## 3.51.4
+
+### Patch Changes
+
+- 24d9cb3: MCP analytics now redacts credentials in URLs (the user info and fields such as `token` or `sig`) in tool responses, parameters, error messages, stack-frame source lines and intents.
+
 ## 3.51.3
 
 ### Patch Changes
