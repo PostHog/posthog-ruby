@@ -1,5 +1,11 @@
 # posthog-ruby
 
+## 3.51.6
+
+### Patch Changes
+
+- 6cafa36: Declare `base64` and `logger` as dependencies. Without them in the app's own bundle, `require 'posthog/mcp'` failed on Ruby 3.4, and `require 'posthog'` failed on Ruby 4.0.
+
 ## 3.51.5
 
 ### Patch Changes
