@@ -48,6 +48,15 @@ module PostHog
         @mutex.synchronize { @cache.delete(session_id) }
       end
 
+      def delete_unless_distinct_id(session_id, distinct_id)
+        @mutex.synchronize do
+          previous = @cache[session_id]
+          next nil if previous.nil? || (distinct_id && previous.distinct_id == distinct_id)
+
+          @cache.delete(session_id)
+        end
+      end
+
       def has?(session_id)
         @mutex.synchronize { @cache.key?(session_id) }
       end

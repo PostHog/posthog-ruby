@@ -623,12 +623,12 @@ module PostHog
       # A stdio connection may have been identified by initialize or tools/list before
       # an anchored call switched accounts. Keep a valid same-account fallback only.
       def clear_connection_identity(session_id, actor)
-        return if http? || session_id == @data.session_id
+        return if http? || @data.http_transport_seen
 
-        previous = @data.identified_sessions.get(@data.session_id)
-        return if previous.nil? || (actor && previous.distinct_id == actor.distinct_id)
+        connection_session_id = @data.synchronize { @data.session_id }
+        return if session_id == connection_session_id
 
-        @data.identified_sessions.delete(@data.session_id)
+        @data.identified_sessions.delete_unless_distinct_id(connection_session_id, actor&.distinct_id)
       end
 
       # Era is decided by the version the client *asked for*:
