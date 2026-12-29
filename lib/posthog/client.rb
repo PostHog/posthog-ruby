@@ -50,6 +50,14 @@ module PostHog
     ].flat_map { |key| [key, key.to_sym] }.freeze
     private_constant :MINIMAL_FLAG_CALLED_EVENT_PROPERTIES
 
+    # Events whose whole purpose is a person, alias or group update. PostHog drops them when person
+    # processing is off, so a configured `$process_person_profile` never reaches them.
+    IDENTITY_EVENTS = %w[$identify $create_alias $merge_dangerously $groupidentify $set $set_once].freeze
+    private_constant :IDENTITY_EVENTS
+
+    PROCESS_PERSON_PROFILE_PROPERTY = '$process_person_profile'
+    private_constant :PROCESS_PERSON_PROFILE_PROPERTY
+
     # Holds the id that `posthog-cli release resolve` prints. Error tracking
     # links an exception to its release by this id, because a Ruby app has no
     # build step that could inject it.
@@ -144,6 +152,15 @@ module PostHog
     #   error, a rate limit or an unavailable service. Defaults to 2. Set to 0 when a job runner already retries.
     # @option opts [String, nil] :migrated_from The email provider you moved from, such as `resend`. {#emails} sends
     #   it with every request.
+    # @option opts [Hash, nil] :super_properties Properties attached to every event this client produces —
+    #   `capture`, `capture_exception`, `identify`, `alias`, `group_identify`, and the AI and MCP integrations
+    #   that capture through the same path. They apply from initialization, are held for the client's lifetime,
+    #   and are never written to disk. A property the caller passes on the call, or one the request context
+    #   carries, wins over the configured value for the same key, and so do the properties the SDK stamps
+    #   itself (`$lib`, `$lib_version`, `$is_server`). A configured `$process_person_profile` is left off the
+    #   identity events (`$identify`, `$create_alias`, `$merge_dangerously`, `$groupidentify`, `$set` and
+    #   `$set_once`), because a `false` there would stop them from taking effect. A value that is not a Hash is
+    #   ignored with a warning. e.g. `super_properties: { 'environment' => 'production' }`.
     # @option opts [Boolean] :is_server +true+ to stamp captured events with `$is_server => true` so PostHog
     #   attributes them as server-side. Defaults to +true+. Set to +false+ when running posthog-ruby as a
     #   client/CLI so the device OS is attributed normally and `$is_server` is omitted.
@@ -275,6 +292,7 @@ module PostHog
       end
 
       @before_send = opts[:before_send]
+      @super_properties = normalize_super_properties(opts[:super_properties])
       @is_server = opts.fetch(:is_server, true) != false
       release_id = normalize_string_option(ENV.fetch(RELEASE_ID_ENV_VAR, nil), blank_as_nil: true)
       @env_release_properties = ({ '$release_id' => release_id }.freeze if release_id)
@@ -384,6 +402,7 @@ module PostHog
       lib_override = attrs.delete(:_lib)
       lib_version_override = attrs.delete(:_lib_version)
       enrich_capture_attrs_with_context(attrs)
+      attrs[:properties] = with_super_properties(attrs[:properties], event: attrs[:event])
 
       # Precedence: an explicit `flags` snapshot always wins, regardless of
       # `send_feature_flags`. The snapshot guarantees the event carries the same
@@ -489,7 +508,7 @@ module PostHog
       attrs[:is_server] = @is_server
       attrs[:lib] = @lib
       attrs[:lib_version] = @lib_version
-      enqueue(FieldParser.parse_for_identify(attrs))
+      enqueue(with_event_super_properties(FieldParser.parse_for_identify(attrs)))
     end
 
     # Identifies a group
@@ -509,7 +528,7 @@ module PostHog
       attrs[:is_server] = @is_server
       attrs[:lib] = @lib
       attrs[:lib_version] = @lib_version
-      enqueue(FieldParser.parse_for_group_identify(attrs))
+      enqueue(with_event_super_properties(FieldParser.parse_for_group_identify(attrs)))
     end
 
     # Aliases a user from one id to another
@@ -526,7 +545,7 @@ module PostHog
       attrs[:is_server] = @is_server
       attrs[:lib] = @lib
       attrs[:lib_version] = @lib_version
-      enqueue(FieldParser.parse_for_alias(attrs))
+      enqueue(with_event_super_properties(FieldParser.parse_for_alias(attrs)))
     end
 
     # @return [Hash] Pops the last message from the queue. Intended for test mode.
@@ -1239,9 +1258,11 @@ module PostHog
 
       attrs[:distinct_id] = SecureRandom.uuid
       return unless properties_are_hash
-      return if property_key?(explicit_properties, '$process_person_profile')
+      return if property_key?(explicit_properties, PROCESS_PERSON_PROFILE_PROPERTY)
+      # A configured super property stands for the same reason a caller's does: it is a choice the app made.
+      return if property_key?(@super_properties, PROCESS_PERSON_PROFILE_PROPERTY)
 
-      attrs[:properties]['$process_person_profile'] = false
+      attrs[:properties][PROCESS_PERSON_PROFILE_PROPERTY] = false
     end
 
     def present_id?(value)
@@ -1502,6 +1523,42 @@ module PostHog
       return nil if blank_as_nil && normalized.empty?
 
       normalized
+    end
+
+    def normalize_super_properties(properties)
+      return nil if properties.nil?
+
+      unless properties.is_a?(Hash)
+        logger.warn('The :super_properties option must be a Hash; ignoring it.')
+        return nil
+      end
+      return nil if properties.empty?
+
+      isoify_dates(properties).freeze
+    end
+
+    # Applies the configured super properties to an assembled message. `identify` keeps person properties in
+    # `$set`, so this reaches the event's own properties only, like the SDK metadata it sits beside.
+    def with_event_super_properties(message)
+      return message if @super_properties.nil?
+
+      merged = with_super_properties(message[:properties], event: message[:event])
+      merged.equal?(message[:properties]) ? message : message.merge(properties: merged)
+    end
+
+    # Configured super properties sit under everything an event already carries: the caller's properties,
+    # the request context's, and the ones the SDK stamps itself.
+    def with_super_properties(properties, event: nil)
+      return properties if @super_properties.nil?
+      return properties unless properties.nil? || properties.is_a?(Hash)
+
+      base = @super_properties
+      if IDENTITY_EVENTS.include?(event.to_s)
+        base = base.reject { |key, _| key.to_s == PROCESS_PERSON_PROFILE_PROPERTY }
+        return properties if base.empty?
+      end
+
+      Internal::Context.merge_properties(base, properties || {})
     end
 
     def normalize_host_option(host)
