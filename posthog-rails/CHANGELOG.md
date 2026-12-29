@@ -1,5 +1,12 @@
 # posthog-rails
 
+## 3.30.5
+
+### Patch Changes
+
+- Updated dependencies [60ec148]
+  - posthog-ruby@3.51.5
+
 ## 3.30.4
 
 ### Patch Changes

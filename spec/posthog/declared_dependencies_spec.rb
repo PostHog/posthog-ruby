@@ -21,7 +21,7 @@ describe 'the declared dependencies' do
     Bundler.with_unbundled_env { Open3.capture2e(environment, RbConfig.ruby, '-e', script) }
   end
 
-  # With the optional `mcp` gem too, because its own dependencies can hide a missing one.
+  # Test `posthog/mcp` without `mcp` (so `mcp`'s dependencies cannot hide a missing one) and with it.
   [
     ['posthog'], ['posthog/mcp'], ['posthog/mcp', 'mcp'], ['posthog/otel/context_span_processor']
   ].each do |library, *gems|
