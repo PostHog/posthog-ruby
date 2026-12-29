@@ -723,14 +723,17 @@ RSpec.describe PostHog::MCP do
 
     it 'keeps the conversation handle out of the error message so failures still group' do
       described_class.instrument(server, client, enable_conversation_id: true)
-      2.times { |i| server.handle(rpc(i + 1, 'tools/call', { name: 'soft_fail', arguments: { context: 'c' } })) }
+      results = Array.new(2) do |i|
+        server.handle(rpc(i + 1, 'tools/call', { name: 'soft_fail', arguments: { context: 'c' } }))
+      end
       events = drain_events(client)
       calls = events.select { |e| e[:event] == '$mcp_tool_call' }
       expect(calls.map { |c| c[:properties]['$mcp_error_message'] }).to eq(['tool failed badly'] * 2)
       expect(events.select { |e| e[:event] == '$exception' }
                    .map { |e| e[:properties]['$exception_list'][0]['value'] }).to eq(['tool failed badly'] * 2)
-      # The handle still reaches the agent on the delivered result.
-      expect(calls[0][:properties]['$mcp_response']['content'].length).to eq(2)
+      # The handle still reaches the agent on the delivered result, and the event records what the tool returned.
+      expect(results[0][:result][:content].length).to eq(2)
+      expect(calls[0][:properties]['$mcp_response']['content']).to eq([{ 'type' => 'text', 'text' => 'tool failed badly' }])
       expect(calls[0][:properties]['$mcp_conversation_id']).to be_a(String)
     end
 
