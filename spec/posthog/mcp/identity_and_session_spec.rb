@@ -63,6 +63,23 @@ RSpec.describe PostHog::MCP::Identity do
     expect(cache.has?('a')).to be(true)
     expect(cache.size).to eq(2)
   end
+
+  it 'deletes cached identities atomically unless the distinct_id still matches' do
+    cache = PostHog::MCP::IdentityCache.new
+    account_a = PostHog::MCP::UserIdentity.new(distinct_id: 'account-a')
+    cache.set('ses_1', account_a)
+
+    expect(cache.delete_unless_distinct_id('missing', 'account-b')).to be_nil
+    expect(cache.delete_unless_distinct_id('ses_1', 'account-a')).to be_nil
+    expect(cache.has?('ses_1')).to be(true)
+
+    expect(cache.delete_unless_distinct_id('ses_1', 'account-b')).to eq(account_a)
+    expect(cache.has?('ses_1')).to be(false)
+
+    cache.set('ses_1', account_a)
+    expect(cache.delete_unless_distinct_id('ses_1', nil)).to eq(account_a)
+    expect(cache.has?('ses_1')).to be(false)
+  end
 end
 
 RSpec.describe PostHog::MCP::Session do
