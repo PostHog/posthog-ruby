@@ -2,7 +2,9 @@ PATH
   remote: ../..
   specs:
     posthog-ruby (3.51.5)
+      base64 (>= 0.1)
       concurrent-ruby (~> 1)
+      logger (>= 1.4)
 
 GEM
   remote: https://rubygems.org/
