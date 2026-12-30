@@ -449,6 +449,15 @@ module PostHog
         @base_options[:before_send] = value
       end
 
+      # Properties attached to every event the client produces, such as `{ 'environment' => Rails.env }`.
+      # See the +:super_properties+ option of {PostHog::Client#initialize}.
+      #
+      # @param value [Hash, nil]
+      # @return [Hash, nil]
+      def super_properties=(value)
+        @base_options[:super_properties] = value
+      end
+
       # An object implementing the {PostHog::FlagDefinitionCacheProvider} interface so multiple
       # Rails processes (Puma workers, Sidekiq, Kubernetes pods) can share flag definitions
       # through an external cache instead of each polling PostHog independently.
