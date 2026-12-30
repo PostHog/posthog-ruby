@@ -435,6 +435,14 @@ module PostHog
       end
     end
 
+    it 'accepts frozen event attributes and properties' do
+      properties = { created_at: Time.utc(2026, 1, 1) }.freeze
+      expect(client.capture({ event: 'signup', properties: properties }.freeze)).to be(true)
+      expect(client.identify({ distinct_id: 'user', properties: properties }.freeze)).to be(true)
+      expect(client.group_identify({ group_type: 'org', group_key: 'one', properties: properties }.freeze)).to be(true)
+      expect(client.alias({ distinct_id: 'user', alias: 'other' }.freeze)).to be(true)
+    end
+
     describe '#capture' do
       it 'honours the private per-event _lib/_lib_version override without relabeling the client' do
         client.capture(distinct_id: 'u', event: 'mcp', _lib: 'posthog-ruby-mcp', _lib_version: '1.2.3')
@@ -1479,6 +1487,28 @@ module PostHog
         expect(message[:properties]).not_to have_key('$process_person_profile')
       end
 
+      it 'resolves each request independently when reusing capture attributes' do
+        attrs = { 'event' => 'checkout', 'properties' => { 'plan' => 'pro' } }
+        %w[first second].each do |id|
+          context_class.with_context(distinct_id: id, session_id: "session-#{id}") do
+            client.capture(attrs)
+          end
+          message = client.dequeue_last_message
+          expect(message[:distinct_id]).to eq(id)
+          expect(message[:properties]).to include('$session_id' => "session-#{id}", 'plan' => 'pro')
+        end
+        expect(attrs).to eq('event' => 'checkout', 'properties' => { 'plan' => 'pro' })
+      end
+
+      it 'generates a fresh id for each anonymous event when reusing capture attributes' do
+        attrs = { event: 'checkout' }
+        ids = Array.new(2) do
+          client.capture(attrs)
+          client.dequeue_last_message[:distinct_id]
+        end
+        expect(ids.uniq.length).to eq(2)
+      end
+
       it 'allows explicit distinct_id and properties to override context' do
         context_class.with_context(
           distinct_id: 'context-user',
@@ -1634,6 +1664,13 @@ module PostHog
         end
       end
 
+      it 'keeps the original top-level properties when reusing an identify payload' do
+        properties = { plan: 'free' }
+        client.identify(distinct_id: 'user', properties: properties)
+        properties[:plan] = 'pro'
+        expect(client.dequeue_last_message[:$set]).to eq(plan: 'free')
+      end
+
       it 'keeps person properties in $set and out of the event properties' do
         client.identify(distinct_id: 'user', properties: { email: 'user@example.com', 'plan' => 'pro' })
         message = client.dequeue_last_message
@@ -1682,6 +1719,15 @@ module PostHog
         it "rejects missing group identity: #{message}" do
           expect { client.group_identify(attributes) }.to raise_error(ArgumentError, message)
           expect(client.queued_messages).to eq(0)
+        end
+      end
+
+      it 'recomputes the default id when reusing group_identify attributes' do
+        attrs = { group_type: 'org' }
+        %w[first second].each do |key|
+          attrs[:group_key] = key
+          client.group_identify(attrs)
+          expect(client.dequeue_last_message[:distinct_id]).to eq("$org_#{key}")
         end
       end
 

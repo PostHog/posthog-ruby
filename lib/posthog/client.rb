@@ -376,7 +376,7 @@ module PostHog
     def capture(attrs)
       return false if @disabled
 
-      symbolize_keys! attrs
+      attrs = symbolize_keys(attrs)
       minimal_flag_called_event = attrs.delete(:_minimal_flag_called_event) == true
       # Integrations that ride on a host application's client (e.g. PostHog::MCP)
       # may relabel a single event's `$lib`/`$lib_version` without relabeling the
@@ -485,7 +485,7 @@ module PostHog
     def identify(attrs)
       return false if @disabled
 
-      symbolize_keys! attrs
+      attrs = symbolize_keys(attrs)
       attrs[:is_server] = @is_server
       attrs[:lib] = @lib
       attrs[:lib_version] = @lib_version
@@ -505,7 +505,7 @@ module PostHog
     def group_identify(attrs)
       return false if @disabled
 
-      symbolize_keys! attrs
+      attrs = symbolize_keys(attrs)
       attrs[:is_server] = @is_server
       attrs[:lib] = @lib
       attrs[:lib_version] = @lib_version
@@ -522,7 +522,7 @@ module PostHog
     def alias(attrs)
       return false if @disabled
 
-      symbolize_keys! attrs
+      attrs = symbolize_keys(attrs)
       attrs[:is_server] = @is_server
       attrs[:lib] = @lib
       attrs[:lib_version] = @lib_version
