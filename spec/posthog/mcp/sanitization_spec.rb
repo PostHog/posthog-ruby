@@ -396,6 +396,11 @@ RSpec.describe PostHog::MCP::Sanitization do
         expect(described_class.sanitize_captured_value(links)).to eq('https://[redacted]@a.test' => 'first')
       end
 
+      it 'keeps the entry whose key sorts first when two long keys become equal after the cut' do
+        keys = %w[b a].map { |last| "#{'k' * 300}#{last}" }
+        expect(described_class.sanitize_captured_value(keys.to_h { |key| [key, key[-1]] })).to eq("#{'k' * 253}..." => 'a')
+      end
+
       it 'keeps the order of the entries when no key changes' do
         expect(described_class.sanitize_captured_value('z' => 1, 'a' => 2).keys).to eq(%w[z a])
       end
@@ -454,38 +459,26 @@ RSpec.describe PostHog::MCP::Sanitization do
         end
       end
 
-      it 'keeps long encoded text that opens no credential' do
-        limit = PostHog::MCP::Truncation::MAX_USER_INTENT_LENGTH
-        ['a%20b' * 700, 'line%0A%20%20next' * 300, "read https://a.test/#{'%E3%81%82' * 700}", "50%#{'-off' * 1_000}"].each do |text|
-          intent = described_class.sanitize_event('user_intent' => text)['user_intent']
-          expect(intent).to eq("#{text[0, limit]}...")
+      it 'drops long encoded text from an intent, an error message and a name' do
+        ["%7B%22password%22%3A%22hunter2%22%2C%22pad%22%3A%22#{'x' * 5_000}%22%7D", 'a%20b' * 1_000].each do |text|
+          error = { '$exception_list' => [{ 'value' => "open #{text}" }] }
+          event = { 'user_intent' => "open #{text}", 'error' => error, 'resource_name' => "open #{text}" }
+          dropped = "open #{text[/\A[^%]*/]}[redacted]..."
+          expect(described_class.sanitize_event(event))
+            .to eq('user_intent' => dropped, 'error' => { '$exception_list' => [{ 'value' => dropped }] }, 'resource_name' => dropped)
         end
       end
 
-      it 'drops long encoded text that can open a credential' do
-        password = 'hunter2-' * 1_000
+      it 'drops long encoded keys and host properties that hide a credential' do
+        password = 'hunter2-' * 5_000
+        relative = "/callback%3Fclient_secret%3Dhunter2%26state%3D#{'a' * 40_000}"
         ["https%3A%2F%2Fsvc%3A#{password}", "https:%2F%2Fsvc:#{password}", "https%25253A%25252F%25252Fsvc:#{password}",
-         "https%2525253A%2525252F%2525252Fsvc:#{password}", "x%3Dey%4Ahbg#{'Ab1' * 1_500}"].each do |text|
-          intent = described_class.sanitize_event('user_intent' => "open #{text}")['user_intent']
-          expect(intent).to eq("open #{text[/\A[^%]*/]}[redacted]...")
-        end
-      end
-
-      it 'drops long encoded text that hides a known key or a PostHog token, and masks only a readable key' do
-        intent = ->(key) { described_class.sanitize_event('user_intent' => "open x%3D#{key}%20#{'a' * 5_000}")['user_intent'] }
-        expect(["xoxb%2D#{'1' * 10}", "phc_#{'a' * 24}"].map(&intent)).to all(eq('open x[redacted]...'))
-        expect(intent.call("xoxb-#{'1' * 10}")).to start_with('open x%3D[redacted]%20aaa')
-      end
-
-      it 'drops a long encoded relative URL that carries a credential' do
-        text = "open /callback%3Fclient_secret%3Dhunter2%26state%3D#{'a' * 5_000}"
-        expect(described_class.sanitize_event('user_intent' => text)['user_intent']).to eq('open /callback[redacted]...')
-      end
-
-      it 'drops long encoded text with a word that the word check masks in plain text' do
-        ['Authorization: Basic c3ZjOkh1bnRlcjItOTg3', 'pass Tr0ub4dor&3-xK9!'].each do |secret|
-          text = "open x%3D#{URI.encode_www_form_component(secret).gsub('+', '%20')}%0A%20#{'a%20b' * 1_000}"
-          expect(described_class.sanitize_event('user_intent' => text)['user_intent']).to eq('open x[redacted]...')
+         "https%2525253A%2525252F%2525252Fsvc:#{password}", "x%3Dey%4Ahbg#{'Ab1' * 15_000}", relative,
+         "x%3Dxoxb%2D#{'1' * 10}%20#{'a' * 40_000}", "x%3Dphc_#{'a' * 24}%20#{'a' * 40_000}"].each do |text|
+          dropped = "open #{text[/\A[^%]*/]}[redacted]..."
+          event = { 'parameters' => { "open #{text}" => 1 }, 'properties' => { 'a' => "open #{text}" } }
+          expect(described_class.sanitize_event(event))
+            .to eq('parameters' => { dropped => 1 }, 'properties' => { 'a' => dropped })
         end
       end
 

@@ -212,7 +212,7 @@ module PostHog
 
       # {sanitize_keys}, but entries whose keys hold no credential keep their order.
       def sanitize_captured_keys(entries, &sanitize)
-        sanitize ||= method(:sanitize_name)
+        sanitize ||= ->(key) { sanitize_name(key, keep_encoded: true) }
         entries.each_key.all? { |key| sanitize.call(key) == key } ? entries : sanitize_keys(entries, &sanitize)
       end
 
@@ -246,7 +246,7 @@ module PostHog
       # `ord_V1StGXR8Z5jdHi6BmyT` as a credential.
       def sanitize_properties(properties)
         sanitize_limited_value(properties) do |text|
-          sanitize_head(readable(text), Truncation::MAX_STRING_LENGTH, entropy: false) do |head|
+          sanitize_head(readable(text), Truncation::MAX_STRING_LENGTH, keep_encoded: true) do |head|
             redact_known_credentials(head)
           end
         end
@@ -355,8 +355,10 @@ module PostHog
 
       # A key or a method. The entropy check stays out, because it reads a name such
       # as `Get_Organization_Memberships` as a credential.
-      def sanitize_name(name)
-        sanitize_bounded(name, Truncation::MAX_NAME_LENGTH, entropy: false) { |head| redact_known_credentials(head) }
+      def sanitize_name(name, keep_encoded: false)
+        sanitize_bounded(name, Truncation::MAX_NAME_LENGTH, keep_encoded: keep_encoded) do |head|
+          redact_known_credentials(head)
+        end
       end
 
       # Of keys that become equal, the one that sorts first as received is kept.
@@ -388,20 +390,21 @@ module PostHog
       # limit. A longer text is cut at two places and only the start both results
       # share is kept, so a match that one cut splits is never kept raw. The last cut
       # comes after the pass, because a redaction can lengthen the text.
-      def sanitize_bounded(text, limit, entropy: true, &)
+      def sanitize_bounded(text, limit, keep_encoded: false, &)
         text = readable(text)
         return BINARY_REDACTED_VALUE if binary_ends?(text)
 
-        Truncation.truncate_text(sanitize_head(text, limit, entropy: entropy, &), limit)
+        Truncation.truncate_text(sanitize_head(text, limit, keep_encoded: keep_encoded, &), limit)
       end
 
-      # `entropy` is false where the pass leaves the entropy check out.
-      def sanitize_head(text, limit, entropy: true)
+      # `keep_encoded` is for keys and host properties: two long keys must not become
+      # equal, so encoded text goes only when it hides a credential.
+      def sanitize_head(text, limit, keep_encoded: false)
         return yield(text) if text.length <= limit + SCAN_MARGIN
 
         # The pass comes first, because a cut before it could split what it would mask whole.
         wide = yield(text[0, limit + SCAN_MARGIN])
-        open = open_credential_start(wide, entropy)
+        open = open_credential_start(wide, keep_encoded)
         return wide[0, open] + REDACTED_VALUE + Truncation::TRUNCATION_SUFFIX if open && open < limit
 
         narrow = yield(text[0, limit])
@@ -411,22 +414,21 @@ module PostHog
 
       # Where the word that runs off the end of the text opens a credential whose end
       # is out of sight: a URL's user info, which only its `@` marks, a JWT, which
-      # needs its second `.`, or encoded text that hides a credential.
-      def open_credential_start(text, entropy)
+      # needs its second `.`, or encoded text, which can hold either.
+      def open_credential_start(text, keep_encoded)
         word = (text.rindex(/[\s<>"]/) || -1) + 1
         authority = text.rindex('://')
         authority = nil if authority && (authority < word || text.match?(%r{[/?#]}, authority + 3))
         encoded = text.index('%', word)
-        encoded = nil if encoded && !hides_credential?(text[word..], entropy)
+        encoded = nil if encoded && keep_encoded && !hides_credential?(text[word..])
         [authority && (authority + 3), encoded, text.index('eyJ', word)].compact.min
       end
 
-      # Whether a credential pass would mask anything in the decoded text.
-      def hides_credential?(word, entropy)
+      # Whether {redact_known_credentials} would mask anything in the decoded text.
+      def hides_credential?(word)
         decoded = UrlCredentials.decode(word)
         decoded.nil? || decoded.scan(CREDENTIAL_START).length > word.scan(CREDENTIAL_START).length ||
-          UrlCredentials.names_a_credential?(decoded) || redact_known_credentials(decoded) != decoded ||
-          (entropy && decoded.split.any? { |part| SecretDetection.secret?(part) })
+          UrlCredentials.names_a_credential?(decoded) || redact_known_credentials(decoded) != decoded
       end
 
       # A client can send bytes that are not text, and no pass can read those.
