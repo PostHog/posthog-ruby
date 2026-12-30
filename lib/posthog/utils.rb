@@ -167,7 +167,11 @@ module PostHog
       Process.clock_gettime(Process::CLOCK_MONOTONIC)
     end
 
-    # Hash that clears itself when it reaches a maximum length.
+    # Hash that drops its oldest entries when it reaches a maximum length.
+    #
+    # Eviction is incremental on purpose: the `$feature_flag_called` tracker is
+    # built on this, and clearing every entry at capacity would re-arm the
+    # dedupe for every distinct_id at once and flood analytics with duplicates.
     #
     # @api private
     class SizeLimitedHash < Hash
@@ -181,7 +185,7 @@ module PostHog
       # @param value [Object]
       # @return [Object]
       def []=(key, value)
-        clear if length >= @max_length
+        shift while !key?(key) && length.positive? && length >= @max_length
         super
       end
     end
