@@ -8,7 +8,7 @@ module PostHog
   # locally without a /flags request.
   describe 'unusable group keys' do
     let(:definitions_endpoint) { 'https://us.i.posthog.com/flags/definitions?token=testsecret&send_cohorts=true' }
-    let(:flags_endpoint) { 'https://us.i.posthog.com/flags/?v=2' }
+    let(:flags_endpoint) { 'https://us.i.posthog.com/flags/?v=4' }
     let(:remote_response) do
       { flags: { 'org-flag' => { key: 'org-flag', enabled: true, variant: nil, metadata: { id: 9 } } } }
     end

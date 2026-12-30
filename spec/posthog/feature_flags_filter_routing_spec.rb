@@ -7,7 +7,7 @@ module PostHog
   # flags service does: a person filter reads the person, and a group filter reads the group type it names.
   describe 'property filter routing' do
     let(:definitions_endpoint) { 'https://us.i.posthog.com/flags/definitions?token=testsecret&send_cohorts=true' }
-    let(:flags_endpoint) { 'https://us.i.posthog.com/flags/?v=2' }
+    let(:flags_endpoint) { 'https://us.i.posthog.com/flags/?v=4' }
     let(:group_type_mapping) { { '0' => 'organization', '1' => 'project' } }
 
     def local_client(*flags)

@@ -302,7 +302,7 @@ end
 
 RSpec.describe PostHog::Client, 'device id bucketing' do
   let(:definitions_endpoint) { 'https://us.i.posthog.com/flags/definitions?token=testsecret&send_cohorts=true' }
-  let(:flags_endpoint) { 'https://us.i.posthog.com/flags/?v=2' }
+  let(:flags_endpoint) { 'https://us.i.posthog.com/flags/?v=4' }
   let(:device_flag) do
     { key: 'device-flag', active: true, bucketing_identifier: 'device_id',
       filters: { groups: [{ properties: [], rollout_percentage: 50 }] } }

@@ -146,7 +146,7 @@ module PostHog
         status: 200, body: { flags: [flag('first-seen', condition(in_cohort))], cohorts: cohort(first_seen) }.to_json
       )
       # The person was created in 2020, so the flags service answers false.
-      stub_request(:post, 'https://us.i.posthog.com/flags/?v=2').to_return(
+      stub_request(:post, 'https://us.i.posthog.com/flags/?v=4').to_return(
         status: 200, body: { flags: { 'first-seen' => { key: 'first-seen', enabled: false, variant: nil } } }.to_json
       )
 
@@ -154,7 +154,7 @@ module PostHog
                                                    flag_keys: ['first-seen'])
 
       expect(snapshot.get_flag('first-seen')).to be(false)
-      expect(WebMock).to have_requested(:post, 'https://us.i.posthog.com/flags/?v=2').once
+      expect(WebMock).to have_requested(:post, 'https://us.i.posthog.com/flags/?v=4').once
     end
 
     describe '.definition_unresolved_reason' do

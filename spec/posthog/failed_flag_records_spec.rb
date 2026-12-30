@@ -4,7 +4,7 @@ require 'spec_helper'
 
 module PostHog
   describe 'failed flag records (spec 211)' do
-    let(:flags_endpoint) { 'https://us.i.posthog.com/flags/?v=2' }
+    let(:flags_endpoint) { 'https://us.i.posthog.com/flags/?v=4' }
     let(:definitions_endpoint) { 'https://us.i.posthog.com/flags/definitions?token=testsecret&send_cohorts=true' }
     let(:client) { Client.new(api_key: API_KEY, test_mode: true) }
 
@@ -31,7 +31,8 @@ module PostHog
       poller = client.instance_variable_get(:@feature_flags_poller)
       allow(poller).to receive(:get_all_flags_and_payloads).and_return(
         featureFlags: { checkout: 'blue' }, featureFlagPayloads: { checkout: '{"copy":"local"}' },
-        flagDetails: { checkout: FeatureFlag.new(failed_record('checkout')) }, errorsWhileComputingFlags: true
+        flagDetails: { checkout: FlagRecordReader.read(:checkout, failed_record('checkout')) },
+        errorsWhileComputingFlags: true
       )
       result = client.get_feature_flag_result('checkout', 'user')
       expect(result.value).to eq('blue')

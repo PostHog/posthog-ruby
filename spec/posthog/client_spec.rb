@@ -3,7 +3,7 @@
 require 'spec_helper'
 
 module PostHog
-  flags_endpoint = 'https://us.i.posthog.com/flags/?v=2'
+  flags_endpoint = 'https://us.i.posthog.com/flags/?v=4'
 
   RSpec::Support::ObjectFormatter.default_instance.max_formatted_output_length = nil
 

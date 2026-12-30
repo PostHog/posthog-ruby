@@ -135,7 +135,7 @@ module PostHog
         stub_request(:get, local_eval_url).to_return(status: 200, body: sample_flags_data.to_json)
       end
       let(:flags_request) do
-        stub_request(:post, 'https://us.i.posthog.com/flags/?v=2')
+        stub_request(:post, 'https://us.i.posthog.com/flags/?v=4')
           .to_return(status: 200, body: { featureFlags: {} }.to_json)
       end
       let(:disabled_flags_data) do

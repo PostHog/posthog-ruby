@@ -481,7 +481,7 @@ RSpec.describe PostHog::Rails::Railtie do
 
       it 'uses the Rails user agent for event and feature flag requests' do
         batch_request = stub_request(:post, 'https://us.i.posthog.com/batch/').to_return(status: 200, body: '{}')
-        flags_request = stub_request(:post, 'https://us.i.posthog.com/flags/?v=2')
+        flags_request = stub_request(:post, 'https://us.i.posthog.com/flags/?v=4')
                         .to_return(status: 200, body: { flags: {} }.to_json)
 
         PostHog.init(api_key: 'phc_test', sync_mode: true)

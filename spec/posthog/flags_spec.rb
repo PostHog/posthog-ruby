@@ -5,7 +5,7 @@ require 'posthog/client'
 
 module PostHog
   describe 'FeatureFlagsPoller#get_flags' do
-    let(:flags_endpoint) { 'https://us.i.posthog.com/flags/?v=2' }
+    let(:flags_endpoint) { 'https://us.i.posthog.com/flags/?v=4' }
     let(:feature_flag_endpoint) { 'https://us.i.posthog.com/flags/definitions?token=testsecret&send_cohorts=true' }
     let(:client) { Client.new(api_key: API_KEY, personal_api_key: API_KEY, test_mode: true) }
     let(:poller) { client.instance_variable_get(:@feature_flags_poller) }
@@ -413,7 +413,7 @@ module PostHog
     it 'transforms v4 response flags into hash of FeatureFlag instances' do
       json = flags_v4_response[:flags][:'enabled-flag']
 
-      result = FeatureFlag.new(json)
+      result = FlagRecordReader.read(json[:key], json)
 
       expect(result).to have_attributes(
         class: FeatureFlag,
@@ -486,7 +486,7 @@ module PostHog
 
   describe 'Client#get_feature_flag' do
     let(:client) { Client.new(api_key: API_KEY, personal_api_key: nil, test_mode: true) }
-    let(:flags_endpoint) { 'https://us.i.posthog.com/flags/?v=2' }
+    let(:flags_endpoint) { 'https://us.i.posthog.com/flags/?v=4' }
     let(:flags_v4_response) do
       JSON.parse(File.read(File.join(__dir__, 'fixtures', 'test-flags-v4.json')), symbolize_names: true)
     end
@@ -1002,7 +1002,7 @@ module PostHog
   end
 
   describe 'Flag dependencies' do
-    let(:flags_endpoint) { 'https://us.i.posthog.com/flags/?v=2' }
+    let(:flags_endpoint) { 'https://us.i.posthog.com/flags/?v=4' }
     let(:feature_flag_endpoint) { 'https://us.i.posthog.com/flags/definitions?token=testsecret&send_cohorts=true' }
     let(:client) { Client.new(api_key: API_KEY, personal_api_key: API_KEY, test_mode: true) }
     let(:poller) { client.instance_variable_get(:@feature_flags_poller) }
@@ -2758,7 +2758,7 @@ module PostHog
         expect(logged.length).to eq(1)
         expect(logged.first).to include('WARN')
         expect(logged.first).not_to include('beta-ui')
-        expect(WebMock).not_to have_requested(:post, 'https://us.i.posthog.com/flags/?v=2')
+        expect(WebMock).not_to have_requested(:post, 'https://us.i.posthog.com/flags/?v=4')
       end
     end
 
@@ -2773,7 +2773,7 @@ module PostHog
 
         after do
           @runtime_client&.shutdown
-          expect(WebMock).not_to have_requested(:post, 'https://us.i.posthog.com/flags/?v=2')
+          expect(WebMock).not_to have_requested(:post, 'https://us.i.posthog.com/flags/?v=4')
         end
 
         def load_runtime_flags(*flags)
@@ -2902,7 +2902,7 @@ module PostHog
                    { status: 200, body: definitions(checkout.merge(id: 3)) })
 
       expect(warnings('checkout', UnresolvedFlagReason::EXPERIENCE_CONTINUITY).length).to eq(2)
-      expect(WebMock).not_to have_requested(:post, 'https://us.i.posthog.com/flags/?v=2')
+      expect(WebMock).not_to have_requested(:post, 'https://us.i.posthog.com/flags/?v=4')
     end
 
     it 'does not log the warning again when another flag changes' do

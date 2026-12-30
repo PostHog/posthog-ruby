@@ -17,6 +17,24 @@ module PostHog
       keyword_init: true
     )
 
+    # The record of a remotely evaluated flag. It also keeps the parsed /flags record, with its typed value,
+    # reason and rule metadata.
+    #
+    # @api private
+    class RemoteFlagRecord < EvaluatedFlagRecord
+      attr_reader :details
+
+      # @param details [PostHog::FeatureFlag] The parsed /flags record.
+      def initialize(details:, **fields)
+        super(**fields)
+        @details = details
+      end
+
+      def unreadable?
+        @details.unreadable?
+      end
+    end
+
     Host = Struct.new(:capture_flag_called_event_if_needed, :log_warning, keyword_init: true)
 
     # @return [String] The distinct id these evaluations belong to.
@@ -120,7 +138,7 @@ module PostHog
       key = key.to_s
       flag = @flags[key]
       _record_access(key, flag)
-      _flag_value(flag)
+      _flag_value(flag || @failed_flags[key])
     end
 
     # @param key [String, Symbol] The feature flag key.
@@ -176,12 +194,16 @@ module PostHog
     # `$feature_flag_response` event property and the dedup cache key, so
     # `enabled?` and `get_flag` collapse to a single exposure per flag.
     # Variant string when present, else boolean enabled status; `nil` for
-    # unknown flags.
+    # unknown and failed flags, and false for a flag whose record could not be read.
     def _flag_value(flag)
-      return nil if flag.nil? || flag.enabled.nil?
+      return nil if flag.nil? || (flag.enabled.nil? && !_unreadable?(flag))
       return flag.variant if flag.variant
 
       flag.enabled ? true : false
+    end
+
+    def _unreadable?(flag)
+      flag.is_a?(RemoteFlagRecord) && flag.unreadable?
     end
 
     def _record_access(key, flag)
@@ -209,18 +231,13 @@ module PostHog
         end
       end
 
-      properties['$feature_flag_request_id'] = @request_id if @request_id
-      properties['$feature_flag_evaluated_at'] = @evaluated_at if @evaluated_at && !(flag && flag.locally_evaluated)
-
-      errors = []
-      errors << 'errors_while_computing_flags' if @errors_while_computing
-      errors << 'quota_limited' if @quota_limited
-      if failed
-        errors << FeatureFlagError::EVALUATION_FAILED
-      elsif flag.nil? && @unresolved_flags.key?(key)
-        errors << FeatureFlagError::LOCAL_EVALUATION_INCONCLUSIVE
-      elsif flag.nil?
-        errors << FeatureFlagError::FLAG_MISSING
+      if _unreadable?(flag)
+        # Reports what a failed request reports: an unknown error and no request details.
+        errors = [FeatureFlagError::UNKNOWN_ERROR]
+      else
+        properties['$feature_flag_request_id'] = @request_id if @request_id
+        properties['$feature_flag_evaluated_at'] = @evaluated_at if @evaluated_at && !(flag && flag.locally_evaluated)
+        errors = _read_errors(key, flag, failed)
       end
       properties['$feature_flag_error'] = errors.join(',') unless errors.empty?
 
@@ -238,6 +255,20 @@ module PostHog
         disable_geoip: @disable_geoip,
         minimal: minimal
       )
+    end
+
+    def _read_errors(key, flag, failed)
+      errors = []
+      errors << 'errors_while_computing_flags' if @errors_while_computing
+      errors << 'quota_limited' if @quota_limited
+      if failed
+        errors << FeatureFlagError::EVALUATION_FAILED
+      elsif flag.nil? && @unresolved_flags.key?(key)
+        errors << FeatureFlagError::LOCAL_EVALUATION_INCONCLUSIVE
+      elsif flag.nil?
+        errors << FeatureFlagError::FLAG_MISSING
+      end
+      errors
     end
 
     def _clone_with(flags)

@@ -2,7 +2,7 @@
 
 require 'spec_helper'
 
-FLAGS_ENDPOINT = 'https://us.i.posthog.com/flags/?v=2'
+FLAGS_ENDPOINT = 'https://us.i.posthog.com/flags/?v=4'
 LOCAL_EVAL_ENDPOINT = 'https://app.posthog.com/flags/definitions?token=testsecret&send_cohorts=true'
 
 module PostHog

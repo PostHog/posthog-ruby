@@ -4,7 +4,7 @@ require 'spec_helper'
 
 RSpec.describe 'Feature flag evaluation inputs' do
   let(:definitions_endpoint) { 'https://us.i.posthog.com/flags/definitions?token=testsecret&send_cohorts=true' }
-  let(:flags_endpoint) { 'https://us.i.posthog.com/flags/?v=2' }
+  let(:flags_endpoint) { 'https://us.i.posthog.com/flags/?v=4' }
   let(:groups) { { 'company' => 'acme' }.freeze }
   let(:person_properties) { { 'plan' => 'pro', 'distinct_id' => 'explicit-user' }.freeze }
   let(:group_properties) { { 'company' => { 'region' => 'US' }.freeze }.freeze }
