@@ -1,0 +1,16 @@
+[
+  {
+    "name": "posthog-ruby",
+    "versionFile": "posthog-ruby/package.json",
+    "versionPattern": "\"version\": \"([^\"]+)\"",
+    "tagPrefix": "posthog-ruby-v",
+    "changelog": "posthog-ruby/CHANGELOG.md"
+  },
+  {
+    "name": "posthog-rails",
+    "versionFile": "posthog-rails/package.json",
+    "versionPattern": "\"version\": \"([^\"]+)\"",
+    "tagPrefix": "posthog-rails-v",
+    "changelog": "posthog-rails/CHANGELOG.md"
+  }
+]

@@ -36,15 +36,19 @@ Create a PR with your code changes and the changeset file.
 No release label is required. When the PR is merged to `main`, the release workflow will automatically:
 
 1. Check for pending changesets
-2. Notify the Client Libraries team in Slack for approval
-3. Wait for approval via the GitHub `Release` environment
-4. Once approved:
-   - Apply changesets and bump the changed package `package.json` files
-   - Update the changed package changelog (`posthog-ruby/CHANGELOG.md` or `posthog-rails/CHANGELOG.md`)
-   - Sync package versions to the Ruby version files
-   - Commit the version bump to `main`
+2. Without any release credentials, apply changesets, update the changed package changelogs (`posthog-ruby/CHANGELOG.md` or `posthog-rails/CHANGELOG.md`), sync package versions to the Ruby version files and update the lockfiles. The result is uploaded as a `release-patch-<attempt>` artifact, and the `Prepare release` job summary shows the version and changelog changes
+3. Notify the Client Libraries team in Slack for approval
+4. Wait for approval of the `Release and publish` job via the GitHub `Release` environment
+5. Once approved, in that one job:
+   - Apply the approved patch and commit the version bump to `main`
    - Publish only the packages whose versions changed
    - Create package-specific git tags and GitHub releases, for example `posthog-ruby-v3.13.1` or `posthog-rails-v3.14.0`
+
+Review the `Prepare release` job summary before approving. Each release needs one approval.
+
+If the release fails after approval, re-run the failed jobs. If `main` already contains the version bump, the rerun skips the commit and publishes only the gems that are not on RubyGems yet, from that commit. If the patch no longer applies to `main`, the rerun fails; use the latest release run for `main` instead.
+
+RubyGems trusted publishing for both gems should require the `Release` environment, so only the approved job can publish.
 
 When both packages are released, the workflow publishes `posthog-ruby` first, then `posthog-rails`, since `posthog-rails` depends on `posthog-ruby`. The Rails gemspec pins its `posthog-ruby` dependency to the exact core SDK version present in the release commit. The automatically included Rails release updates that pin in the published Rails gem; a Rails-only release uses the core SDK version already recorded on `main`.
 
@@ -54,11 +58,22 @@ You can also manually trigger the release workflow from the Actions tab, as long
 
 ## Troubleshooting
 
+### Unfinished releases
+
+The version bump is committed to `main` before the packages are published. If a later step fails, `main` holds a version that never fully shipped. Until every package version on `main` has a tag, every new `Release` run fails at `Check for an unfinished release`, even with no pending changesets, so the next release can't bump past it.
+
+1. Open the `Release` run that failed and use **Re-run failed jobs**, not **Re-run all jobs**. After approval, it publishes from the version bump commit that is already on `main`, and skips whatever is already done.
+2. Re-run the blocked `Release` run, if there is one.
+
+If the run can't be re-run, for example because it is more than 30 days old, check RubyGems. If the version is there, create the missing tag, for example `posthog-ruby-vX.Y.Z`, on the version bump commit by hand, then its GitHub Release. `node scripts/release-state.cjs notes --package <name> --version <version>` prints the notes.
+
+As a last resort, abandon a version that was never published. Merge a changeset for each package named in the error, then run `Release` from the Actions tab with `allow_untagged` selected. The run fails before approval if an abandoned version would stay on `main`. The next GitHub Release includes the abandoned version's changelog entry.
+
 ### Failed or cancelled release
 
-The independent [release failure notification workflow](.github/workflows/release-failure-notification.yml) checks every completed `main` release attempt and alerts if a job failed, timed out, or was cancelled. This includes runner startup failures and cancellations with job records. It also alerts when the run did not succeed, no job failed, and the `Release and publish` job was never created, for example when GitHub Actions stops a run before the publish job starts. Once every `Release and publish` job has published its gem or skipped it for lack of a version bump, alerts describe follow-up problems rather than claiming the release failed, and the workflow alerts if the released Slack notification was skipped. It only acts on runs that a push or a manual dispatch started in this repository.
+The independent [release failure notification workflow](.github/workflows/release-failure-notification.yml) checks every completed `main` release attempt and alerts if a job failed, timed out, or was cancelled. This includes runner startup failures and cancellations with job records. It also alerts when the run did not succeed, no job failed, and the `Release and publish` job was never created, for example when GitHub Actions stops a run before that job starts. Once the `Release and publish` job has published each gem or skipped it for lack of a version bump, alerts describe follow-up problems rather than claiming the release failed, and the workflow alerts if the released Slack notification was skipped. It only acts on runs that a push or a manual dispatch started in this repository.
 
-Cancelled runs with no jobs are ignored, including superseded queued runs and manual cancellations before any job is created. A version-bump failure before any steps ran is also ignored when the rejection-reply step confirms an explicit rejection in the same attempt and no other job failed.
+Cancelled runs with no jobs are ignored, including superseded queued runs and manual cancellations before any job is created. A `Release and publish` failure before any steps ran is also ignored when the rejection-reply step confirms an explicit rejection in the same attempt and no other job failed.
 
 Job inspection retries transient GitHub API failures up to three times. If inspection still fails, it logs the HTTP status or error type and message, then posts a fallback alert with the overall run status and logs link so the release can be checked manually. Error diagnostics stay in the run log, not in the Slack message.
 
