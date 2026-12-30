@@ -57,13 +57,11 @@ module PostHog
         properties = fields[:properties] || {}
         check_is_hash!(properties, 'properties')
 
-        isoify_dates! properties
-
         common.merge(
           {
             type: 'identify',
             event: '$identify',
-            '$set': properties,
+            '$set': isoify_dates(properties),
             # Person properties belong in "$set" only. The event's own properties carry the SDK metadata
             # from the common fields, like the "$groupidentify" event keeps group traits inside "$group_set".
             properties: common[:properties] || {}
@@ -85,15 +83,13 @@ module PostHog
         fields[:distinct_id] ||= "$#{group_type}_#{group_key}"
         common = parse_common_fields(fields)
 
-        isoify_dates! properties
-
         common.merge(
           {
             event: '$groupidentify',
             properties: (common[:properties] || {}).merge(
               '$group_type': group_type,
               '$group_key': group_key,
-              '$group_set': properties
+              '$group_set': isoify_dates(properties)
             )
           }
         )
