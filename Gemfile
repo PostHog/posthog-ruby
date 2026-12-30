@@ -11,7 +11,7 @@ gemspec
 gem 'concurrent-ruby', require: 'concurrent'
 gem 'irb'
 # ActiveSupport 7.2.3 passes quirks_mode to JSON.generate, which json 3 removed
-gem 'json', '< 3' unless ENV.key?('RAILS_VERSION')
+gem 'json', '< 4' unless ENV.key?('RAILS_VERSION')
 
 rails_version = ENV.fetch('RAILS_VERSION', '~> 7.1')
 
