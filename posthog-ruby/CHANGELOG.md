@@ -1,5 +1,11 @@
 # posthog-ruby
 
+## 3.51.7
+
+### Patch Changes
+
+- 6758db4: Prevent stale connection identities from leaking into MCP custom events after an account switch under a conversation handle, while preserving identified single-client captures.
+
 ## 3.51.6
 
 ### Patch Changes
