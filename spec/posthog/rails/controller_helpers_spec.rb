@@ -172,7 +172,8 @@ RSpec.describe 'controller exception reporting' do
       expect(event[:distinct_id]).to eq('explicit-user')
       expect(resolved_user).to be(false)
       expect(event[:properties]).to include(properties)
-      expect(event[:properties]).to include('$feature/checkout' => true, '$active_feature_flags' => ['checkout'])
+      expect(event[:properties]).to include('$feature/checkout' => true)
+      expect(event[:properties]).not_to have_key('$active_feature_flags')
       expect(event[:properties]['$exception_list'].first['mechanism']).to include('type' => 'custom',
                                                                                   'handled' => false)
       expect(PostHog).to have_received(:capture_exception).with(error, 'explicit-user', hash_including(properties),

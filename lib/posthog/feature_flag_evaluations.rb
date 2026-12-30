@@ -7,8 +7,7 @@ module PostHog
   # PostHog::Client#evaluate_flags. Calls to {#enabled?} / {#get_flag} fire the
   # `$feature_flag_called` event (deduped through the existing per-distinct_id
   # cache); {#get_flag_payload} does not. Pass the snapshot to `capture(flags:)`
-  # to attach `$feature/<key>` and `$active_feature_flags` without a second
-  # /flags request.
+  # to attach `$feature/<key>` without a second /flags request.
   class FeatureFlagEvaluations
     EVALUATED_LOCALLY_REASON = 'Evaluated locally'
 
@@ -154,19 +153,16 @@ module PostHog
       _clone_with(filtered)
     end
 
-    # Builds the `$feature/<key>` and `$active_feature_flags` properties for a
-    # captured event. Called from PostHog::Client#capture when `flags:` is set.
+    # Builds the `$feature/<key>` properties for a captured event. Called from
+    # PostHog::Client#capture when `flags:` is set.
     #
     # @api private
     # @return [Hash]
     def _get_event_properties
       properties = {}
-      active = []
       @flags.each do |key, flag|
         properties["$feature/#{key}"] = flag.enabled ? (flag.variant || true) : false
-        active << key if flag.enabled
       end
-      properties['$active_feature_flags'] = active.sort unless active.empty?
       properties
     end
 
@@ -200,7 +196,6 @@ module PostHog
 
       if flag
         properties['$feature_flag_has_experiment'] = flag.has_experiment unless flag.has_experiment.nil?
-        properties['$feature_flag_payload'] = flag.payload unless flag.payload.nil?
         properties['$feature_flag_id'] = flag.id if flag.id
         properties['$feature_flag_version'] = flag.version if flag.version
         properties['$feature_flag_reason'] = flag.reason if flag.reason

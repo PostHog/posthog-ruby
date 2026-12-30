@@ -160,13 +160,9 @@ module PostHog
         parsed['uuid'] = normalized_uuid(fields)
 
         if send_feature_flags && fields[:feature_variants]
-          feature_variants = fields[:feature_variants]
-          active_feature_variants = {}
-          feature_variants.each do |key, value|
+          fields[:feature_variants].each do |key, value|
             parsed[:properties]["$feature/#{key}"] = value
-            active_feature_variants[key] = value if value != false
           end
-          parsed[:properties]['$active_feature_flags'] = active_feature_variants.keys
         end
         parsed
       end

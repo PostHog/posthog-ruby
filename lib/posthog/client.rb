@@ -361,7 +361,7 @@ module PostHog
     #   Deprecated. Whether to send feature flags with this event, or configuration for feature flag evaluation
     #   (optional)
     # @option attrs [PostHog::FeatureFlagEvaluations] :flags A snapshot returned by
-    #   {#evaluate_flags}. When present, `$feature/<key>` and `$active_feature_flags` are
+    #   {#evaluate_flags}. When present, `$feature/<key>` properties are
     #   attached from the snapshot without making an additional /flags request, and this
     #   takes precedence over `:send_feature_flags`.
     # @option attrs [String] :uuid ID that uniquely identifies an event;
@@ -447,7 +447,7 @@ module PostHog
     # @param [Hash] additional_properties Additional properties to include with the exception event (optional)
     # @param flags [PostHog::FeatureFlagEvaluations, nil] A snapshot returned by {#evaluate_flags}.
     #   Forwarded to the inner {#capture} call so the captured `$exception` event carries the
-    #   same `$feature/<key>` and `$active_feature_flags` properties as the snapshot.
+    #   same `$feature/<key>` properties as the snapshot.
     # @param mechanism [Hash, nil] How the exception was captured, e.g.
     #   `{ 'type' => 'rails', 'handled' => false }` for automatic integrations.
     #   Defaults to `{ 'type' => 'generic', 'handled' => true }` for manual captures.
@@ -709,8 +709,7 @@ module PostHog
     # The returned {PostHog::FeatureFlagEvaluations} can be queried with
     # `is_enabled` / `get_flag` / `get_flag_payload`, narrowed with
     # `only_accessed` / `only`, and passed to {#capture} via the `flags:` option
-    # to attach `$feature/<key>` and `$active_feature_flags` without an extra
-    # /flags request.
+    # to attach `$feature/<key>` without an extra /flags request.
     #
     # @param [String] distinct_id The distinct id of the user
     # @param [Hash] groups
