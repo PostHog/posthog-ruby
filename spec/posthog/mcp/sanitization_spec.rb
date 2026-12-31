@@ -382,6 +382,54 @@ RSpec.describe PostHog::MCP::Sanitization do
           .to eq(arguments)
       end
 
+      it 'redacts them in the keys of a parameter or a response, and keeps the values' do
+        links = { url => 'logo', 'Get_Organization_Memberships' => { url => 1 }, "xoxb-#{'1' * 10}" => 1, 'a://u:p@h' => 2 }
+        expected = { masked => 'logo', 'Get_Organization_Memberships' => { masked => 1 }, '[redacted]' => 1, 'a://[redacted]@h' => 2 }
+        event = { 'parameters' => { 'links' => links }, 'response' => { 'structuredContent' => links } }
+        sanitized = described_class.sanitize_event(event)
+        expect(sanitized['parameters']).to eq('links' => expected)
+        expect(sanitized['response']).to eq('structuredContent' => expected)
+      end
+
+      it 'keeps the entry whose key as received sorts first when two keys become equal' do
+        links = { 'https://b:c@a.test' => 'second', 'https://a:c@a.test' => 'first' }
+        expect(described_class.sanitize_captured_value(links)).to eq('https://[redacted]@a.test' => 'first')
+      end
+
+      it 'compares keys in different encodings by their text' do
+        links = { 'https://b:c@a.test'.encode(Encoding::UTF_16LE) => 'second', 'https://a:c@a.test' => 'first' }
+        expect(described_class.sanitize_captured_value(links)).to eq('https://[redacted]@a.test' => 'first')
+      end
+
+      it 'keeps the entry whose key sorts first when two long keys become equal after the cut' do
+        keys = %w[b a].map { |last| "#{'k' * 300}#{last}" }
+        expect(described_class.sanitize_captured_value(keys.to_h { |key| [key, key[-1]] })).to eq("#{'k' * 253}..." => 'a')
+      end
+
+      it 'keeps the order of the entries when no key changes' do
+        expect(described_class.sanitize_captured_value('z' => 1, 'a' => 2).keys).to eq(%w[z a])
+      end
+
+      it 'redacts them in an object that is sent as text' do
+        value = { 'uri' => URI(url), 'list' => [URI(url)], 'symbol' => url.to_sym, 'iso' => Struct.new(:iso8601).new(url) }
+        event = { 'parameters' => value, 'response' => { 'structuredContent' => value } }
+        sanitized = described_class.sanitize_event(event)
+        expected = { 'uri' => masked, 'list' => [masked], 'symbol' => masked, 'iso' => masked }
+        expect(sanitized['parameters']).to eq(expected)
+        expect(sanitized['response']).to eq('structuredContent' => expected)
+      end
+
+      it 'leaves values that are not text for the truncation to convert' do
+        value = { 'time' => Time.utc(2026, 1, 2), 'float' => Float::NAN, 'proc' => proc {} }
+        expect(described_class.sanitize_captured_value(value)).to eq(value)
+      end
+
+      it 'keeps the text of a date' do
+        dates = { 'date' => Date.new(2026, 12, 28), 'at' => DateTime.new(2026, 12, 28, 13, 47, 59, '+05:30') }
+        expect(described_class.sanitize_captured_value(dates))
+          .to eq('date' => '2026-12-28', 'at' => '2026-12-28T13:47:59+05:30')
+      end
+
       it 'redacts them in an error message and in the source lines of its frames' do
         frame = { 'pre_context' => ["    a = '#{url}'"], 'context_line' => "\tget( '#{url}' )", 'post_context' => ["  #{url}"] }
         error = { '$exception_list' => [{ 'value' => "GET #{url} failed", 'stacktrace' => { 'frames' => [frame] } }] }
@@ -414,6 +462,121 @@ RSpec.describe PostHog::MCP::Sanitization do
             expect(described_class.sanitize_event(field => text)[field]).to eq(expected)
           end
         end
+      end
+
+      it 'drops long encoded text from an intent, an error message and a name' do
+        ["%7B%22password%22%3A%22hunter2%22%2C%22pad%22%3A%22#{'x' * 5_000}%22%7D", 'a%20b' * 1_000].each do |text|
+          error = { '$exception_list' => [{ 'value' => "open #{text}" }] }
+          event = { 'user_intent' => "open #{text}", 'error' => error, 'resource_name' => "open #{text}" }
+          dropped = "open #{text[/\A[^%]*/]}[redacted]..."
+          expect(described_class.sanitize_event(event))
+            .to eq('user_intent' => dropped, 'error' => { '$exception_list' => [{ 'value' => dropped }] }, 'resource_name' => dropped)
+        end
+      end
+
+      it 'drops long encoded keys and host properties that open the user info of a URL' do
+        password = 'hunter2-' * 5_000
+        ["https%3A%2F%2Fsvc%3A#{password}", "https:%2F%2Fsvc:#{password}", "https%25253A%25252F%25252Fsvc:#{password}",
+         "https%2525253A%2525252F%2525252Fsvc:#{password}"].each do |text|
+          dropped = "open #{text[/\A[^%]*/]}[redacted]..."
+          event = { 'parameters' => { "open #{text}" => 1 }, 'properties' => { 'a' => "open #{text}" } }
+          expect(described_class.sanitize_event(event))
+            .to eq('parameters' => { dropped => 1 }, 'properties' => { 'a' => dropped })
+        end
+      end
+
+      it 'keeps the start of long signed links with an encoded path as keys and host properties' do
+        links = %w[q3 q4].to_h { |name| ["https://a.test/My%20Docs/#{name}.pdf?token=#{name * 700}&X-Amz-Signature=abc", name] }
+        kept = %w[q3 q4].to_h { |name| ["https://a.test/My%20Docs/#{name}.pdf?token=[redacted]...", name] }
+        link = "https://a.test/My%20Docs/q3.pdf?token=hunter2&pad=#{'a' * 35_000}"
+        event = { 'parameters' => links, 'response' => { 'structuredContent' => links }, 'properties' => { 'link' => link } }
+        sanitized = described_class.sanitize_event(event)
+        expect(sanitized['parameters']).to eq(kept)
+        expect(sanitized['response']['structuredContent']).to eq(kept.transform_keys { |key| key.delete_suffix('...') })
+        expect(sanitized['properties']['link']).to start_with('https://a.test/My%20Docs/q3.pdf?token=[redacted]&pad=aaa')
+      end
+
+      it 'keeps long encoded keys and host properties that hold an id or a name' do
+        keys = %w[one two].map { |word| "label%20Get_Organization_Memberships%20#{word}%20#{'a%20b' * 400}" }
+        cut = keys.map { |key| "#{key[0, 253]}..." }
+        text = "Trace%20ord_V1StGXR8Z5jdHi6BmyT%20#{'a%20b' * 9_000}"
+        event = { 'parameters' => keys.to_h { |key| [key, 1] }, 'response' => keys.to_h { |key| [key, 1] },
+                  'properties' => { 'trace' => text } }
+        sanitized = described_class.sanitize_event(event)
+        expect(sanitized['parameters'].keys).to eq(cut)
+        expect(sanitized['response'].keys).to eq(cut)
+        expect(sanitized['properties']['trace']).to eq("#{text[0, 32_765]}...")
+      end
+
+      it 'redacts a known key anywhere in a word that is too long for the word check' do
+        jwt = "eyJ#{'a' * 100}.#{'b' * 100}.#{'c' * 40}"
+        ["https://a.test/cb?code=#{'x' * 200}&state=#{jwt}&page=2", "next%3D#{jwt}%20#{'p/' * 200}", "(\"#{jwt}\")",
+         "xoxb-#{'1' * 10}%20#{'a' * 5_000}"].each do |text|
+          error = { '$exception_list' => [{ 'value' => text }] }
+          event = { 'user_intent' => text, 'error' => error, 'parameters' => { 'a' => text },
+                    'response' => { 'structuredContent' => { 'a' => text }, 'content' => [{ 'type' => 'text', 'text' => text }] } }
+          sent = JSON.generate(described_class.sanitize_event(event))
+          expect(sent).not_to match(/eyJ|xoxb/)
+          expect(sent.scan('[redacted]').length).to be >= 5
+        end
+      end
+
+      it 'redacts a word that the URL pass makes short enough for the word check in a structured response' do
+        text = "https://app.test/xeyJ#{'a' * 20}.#{'b' * 20}.#{'c' * 20}?token=#{'x' * 250}"
+        [{ 'url' => text }, [text]].each do |structured|
+          sanitized = described_class.sanitize_event('response' => { 'structuredContent' => structured })
+          expect(JSON.generate(sanitized)).not_to include('eyJ')
+        end
+      end
+
+      it 'redacts a JWT after a hyphen or an underscore, and keeps the text around it' do
+        jwt = "eyJ#{'a' * 20}.#{'b' * 20}.#{'c' * 20}"
+        ['reset-', 'auth_', 'a-eyJ-', ''].each do |before|
+          ['', "?token=#{'x' * 250}"].each do |after|
+            text = "https://app.test/#{before}#{jwt}#{after}"
+            event = { 'parameters' => { text => 1 }, 'response' => { 'structuredContent' => { 'url' => text } }, 'properties' => { text => text } }
+            sent = described_class.sanitize_event(event)
+            expect(JSON.generate(sent)).not_to include('eyJ')
+            expect(sent['properties'].keys.first).to start_with('https://app.test/[redacted]')
+          end
+        end
+        expect(described_class.redact_known_credentials("a%3D#{jwt}%20b")).to eq('a%3D[redacted]%20b')
+      end
+
+      it 'looks for a JWT in time that follows the length of the text' do
+        texts = ["#{'-eyJ' * 8_000}.#{'a' * 5_000}", "#{'eyJ' * 10_000}.a", "#{'a' * 30_000}eyJ", "eyJ#{'a.' * 15_000}", '%3D' * 10_000]
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        texts.each { |text| described_class.redact_known_credentials("#{text}eyJ") }
+        expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 0.5
+      end
+
+      it 'replaces binary data in host properties' do
+        blobs = { 'blob' => 'QUJD' * 3_000, 'image' => "data:image/png;base64,#{'A' * 10_300}" }
+        expect(described_class.sanitize_event('properties' => blobs)['properties'].values)
+          .to all(eq(described_class::BINARY_REDACTED_VALUE))
+      end
+
+      it 'reads a symbol and an object in any encoding' do
+        text = 'café'.encode(Encoding::UTF_16LE)
+        value = { 'symbol' => text.to_sym, 'object' => Struct.new(:iso8601).new(text), 'text' => text }
+        read = value.transform_values { 'café' }
+        event = { 'parameters' => value, 'response' => value, 'properties' => value }
+        expect(described_class.sanitize_event(event)).to eq('parameters' => read, 'response' => read, 'properties' => read)
+      end
+
+      it 'masks a URL field whose name holds a known key' do
+        text = "https://a.test/?xoxb-#{'1' * 10}-token=hunter2&padding=#{'a' * 300}"
+        error = { '$exception_list' => [{ 'value' => text }] }
+        event = { 'user_intent' => text, 'error' => error, 'parameters' => { text => text }, 'response' => text,
+                  'properties' => { text => text } }
+        expect(JSON.generate(described_class.sanitize_event(event))).not_to match(/hunter2|xoxb/)
+      end
+
+      it 'reads a key in any encoding' do
+        key = 'café'.encode(Encoding::UTF_16LE)
+        properties = { key => 1, 'password'.encode(Encoding::UTF_16LE) => 'x', "caf\xE9" => 2 }
+        expect(described_class.sanitize_event('properties' => properties)['properties'])
+          .to eq('café' => 1, 'password' => '[redacted]', "caf\u{FFFD}" => 2)
       end
 
       it 'masks whole what a long word holds before an escape' do

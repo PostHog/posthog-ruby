@@ -513,6 +513,22 @@ RSpec.describe PostHog::MCP do
       expect(call[:properties]).not_to have_key('$process_person_profile')
     end
 
+    it 'redacts credentials in the host\'s own properties, and keeps their ids and personal data' do
+      url = 'https://svc:hunter2@internal.test/doc?token=abc&page=2'
+      masked = 'https://[redacted]@internal.test/doc?token=[redacted]&page=2'
+      kept = { 'order' => 'ord_V1StGXR8Z5jdHi6BmyT', 'email' => 'ada@example.com', 'text' => "a  b\n c", 'plan' => 1,
+               'at' => Time.utc(2026, 1, 2) }
+      properties = kept.merge('link' => url, 'links' => { url => [URI(url)] }, 'authorization' => 'Bearer x',
+                              'note' => 'key phc_AbCdEfGhIjKlMnOpQrStUvWx')
+      expected = kept.merge('at' => '2026-01-02T00:00:00.000Z', 'link' => masked, 'links' => { masked => [masked] },
+                            'authorization' => '[redacted]', 'note' => 'key [redacted]')
+      handle = described_class.instrument(server, client, event_properties: ->(_request, _extra) { properties })
+      server.handle(rpc(1, 'tools/call', { name: 'boom', arguments: {} }))
+      handle.capture('report_opened', properties)
+      sent = drain_events(client).to_h { |event| [event[:event], event[:properties]] }
+      %w[$mcp_tool_call $exception report_opened].each { |name| expect(sent.fetch(name)).to include(expected) }
+    end
+
     it 'runs before_send per payload, dropping and mutating' do
       before_send = lambda do |payload|
         next nil if payload['event'] == '$exception'
