@@ -507,6 +507,15 @@ RSpec.describe PostHog::MCP::Sanitization do
         end
       end
 
+      it 'redacts a JWT that the URL pass leaves in a structured response' do
+        jwt = "eyJ#{'a' * 20}.#{'b' * 20}.#{'c' * 20}"
+        text = "https://app.test/reset-#{jwt}?token=#{'x' * 250}"
+        [{ 'url' => text }, [text]].each do |structured|
+          sanitized = described_class.sanitize_event('response' => { 'structuredContent' => structured })
+          expect(JSON.generate(sanitized)).not_to include('eyJ')
+        end
+      end
+
       it 'masks a URL field whose name holds a known key' do
         text = "https://a.test/?xoxb-#{'1' * 10}-token=hunter2&padding=#{'a' * 300}"
         error = { '$exception_list' => [{ 'value' => text }] }

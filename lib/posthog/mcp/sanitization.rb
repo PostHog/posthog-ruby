@@ -532,6 +532,12 @@ module PostHog
         result['content'] = sanitize_content_blocks(result['content']) if result['content'].is_a?(Array)
         result['messages'] = sanitize_prompt_messages(result['messages']) if result['messages'].is_a?(Array)
         result['contents'] = sanitize_resource_contents(result['contents']) if result['contents'].is_a?(Array)
+        # A second read, as the content blocks get: the URL pass can shorten a word that
+        # was too long for the word check, and leave a token in it.
+        structured = result['structuredContent']
+        if structured.is_a?(Hash) || structured.is_a?(Array)
+          result['structuredContent'] = sanitize_captured_value(structured)
+        end
         result
       end
 
