@@ -433,7 +433,7 @@ module PostHogMcpClientSessionVectors
       it 'sends custom events past the held byte budget at once' do
         instrument
         PostHogMcpSearchDocsTool.before_capture = lambda do
-          300.times { PostHogMcpSearchDocsTool.analytics.capture('bulky', { blob: 'x' * 65_536 }) }
+          300.times { PostHogMcpSearchDocsTool.analytics.capture('bulky', { blob: 'x ' * 32_768 }) }
         end
         call_search
 

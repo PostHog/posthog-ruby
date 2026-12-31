@@ -32,7 +32,6 @@ module PostHog
       # Source lines an in-app stack frame carries around the raise.
       SOURCE_CONTEXT_FIELDS = %w[pre_context context_line post_context].freeze
       POSTHOG_TOKEN_PATTERN = /\bph[a-z]_[A-Za-z0-9_-]{20,}\b/
-      CREDENTIAL_START = %r{://|eyJ}
       SENSITIVE_KEY_PATTERN = /\A(authorization|cookie|set-cookie|x-api-key|api[-_]?key|api[-_]?token|
         access[-_]?token|refresh[-_]?token|token|password|secret|client[-_]?secret|private[-_]?key)\z/ix
 
@@ -206,14 +205,19 @@ module PostHog
       def sanitize_leaf(value)
         case value
         when nil, true, false, Numeric, Time, Proc, Method then value
-        else yield((value.respond_to?(:iso8601) ? value.iso8601 : value).to_s)
+        else yield(readable((value.respond_to?(:iso8601) ? value.iso8601 : value).to_s))
         end
       end
 
       # {sanitize_keys}, but entries whose keys hold no credential keep their order.
       def sanitize_captured_keys(entries, &sanitize)
         sanitize ||= ->(key) { sanitize_name(key, keep_encoded: true) }
-        entries.each_key.all? { |key| sanitize.call(key) == key } ? entries : sanitize_keys(entries, &sanitize)
+        names = entries.to_h { |key, _| [key, sanitize.call(key)] }
+        return entries if names.all? { |key, name| key == name }
+
+        entries.sort_by { |key, _| readable(key) }.each_with_object({}) do |(key, entry), kept|
+          kept[names[key]] = entry unless kept.key?(names[key])
+        end
       end
 
       # {sanitize_captured_value} within truncation's depth and breadth limits,
@@ -246,9 +250,7 @@ module PostHog
       # `ord_V1StGXR8Z5jdHi6BmyT` as a credential.
       def sanitize_properties(properties)
         sanitize_limited_value(properties) do |text|
-          sanitize_head(readable(text), Truncation::MAX_STRING_LENGTH, keep_encoded: true) do |head|
-            redact_known_credentials(head)
-          end
+          sanitize_bounded(text, Truncation::MAX_STRING_LENGTH, keep_encoded: true) { |head| redact_known_credentials(head) }
         end
       end
 
@@ -362,10 +364,9 @@ module PostHog
       end
 
       # Of keys that become equal, the one that sorts first as received is kept.
-      def sanitize_keys(entries, &sanitize)
-        sanitize ||= method(:sanitize_name)
+      def sanitize_keys(entries)
         entries.sort_by(&:first).each_with_object({}) do |(key, entry), kept|
-          name = sanitize.call(key)
+          name = sanitize_name(key)
           kept[name] = entry unless kept.key?(name)
         end
       end
@@ -397,8 +398,8 @@ module PostHog
         Truncation.truncate_text(sanitize_head(text, limit, keep_encoded: keep_encoded, &), limit)
       end
 
-      # `keep_encoded` is for keys and host properties: two long keys must not become
-      # equal, so encoded text goes only when it hides a credential.
+      # `keep_encoded` is for the keys and host properties: two long links with a `%20`
+      # must not become equal, so encoded text goes only when it opens a URL's user info.
       def sanitize_head(text, limit, keep_encoded: false)
         return yield(text) if text.length <= limit + SCAN_MARGIN
 
@@ -420,15 +421,16 @@ module PostHog
         authority = text.rindex('://')
         authority = nil if authority && (authority < word || text.match?(%r{[/?#]}, authority + 3))
         encoded = text.index('%', word)
-        encoded = nil if encoded && keep_encoded && !hides_credential?(text[word..])
+        encoded = nil if encoded && keep_encoded && !opens_authority?(UrlCredentials.decode(text[word..]))
         [authority && (authority + 3), encoded, text.index('eyJ', word)].compact.min
       end
 
-      # Whether {redact_known_credentials} would mask anything in the decoded text.
-      def hides_credential?(word)
-        decoded = UrlCredentials.decode(word)
-        decoded.nil? || decoded.scan(CREDENTIAL_START).length > word.scan(CREDENTIAL_START).length ||
-          UrlCredentials.names_a_credential?(decoded) || redact_known_credentials(decoded) != decoded
+      # Whether the last URL in a decoded text can still turn out to hold user info.
+      def opens_authority?(decoded)
+        return true if decoded.nil?
+
+        start = decoded.rindex('//')
+        !start.nil? && !decoded.match?(%r{[/?#]}, start + 2)
       end
 
       # A client can send bytes that are not text, and no pass can read those.
@@ -678,11 +680,14 @@ module PostHog
         # `sk-` starts a key at the start of a word, or after an escape (`%3Dsk-`,
         # `\\nsk-`). In `task-confirm-delete-production` it starts nothing.
         AFTER_ESCAPE = /(?<=%\h\h)|(?<=\\[a-z])/
-        SK_START = /(?:(?<![A-Za-z0-9])|#{AFTER_ESCAPE})/
-        # A JWT starts a word too. Read from inside one, `eyJeyJeyJ...` makes the pattern
-        # rescan the rest of the name from every `eyJ`.
-        KNOWN_SECRETS_IN_TEXT = [/#{SK_START}(?:#{Regexp.union(SK_KEYS)})/, *(OTHER_KEYS - [JWT]),
-                                 /(?:(?<![A-Za-z0-9_-])|#{AFTER_ESCAPE})#{JWT}/].freeze
+        KEY_START = /(?:(?<![A-Za-z0-9])|#{AFTER_ESCAPE})/
+        KNOWN_SECRETS_IN_TEXT = [/#{KEY_START}(?:#{Regexp.union(SK_KEYS)})/, *(OTHER_KEYS - [JWT])].freeze
+        # A JWT with the rest of the run it is in, as in `reset-eyJ...`. An escape before it
+        # stays. Each run is read once from its start and never again, so that
+        # `-eyJ-eyJ-eyJ...` costs no more than its length.
+        JWT_RUN = /(?<![A-Za-z0-9_-])((?:(?<=%)\h\h|(?<=\\)[a-z])?)
+          (?>(?:(?!#{KEY_START}eyJ)[A-Za-z0-9_-])*)
+          eyJ(?>[A-Za-z0-9_-]{10,})\.(?>[A-Za-z0-9_-]{10,})\.(?>[A-Za-z0-9_-]{6,})/x
 
         module_function
 
@@ -714,6 +719,7 @@ module PostHog
         # times as fast to look for as all together, and most texts hold none.
         def redact_known(value)
           value = redact_private_key_blocks(value)
+          value = value.gsub(JWT_RUN, "\\1#{REDACTED_VALUE}") if value.include?('eyJ')
           held = KNOWN_SECRETS_IN_TEXT.select { |format| format.match?(value) } # rubocop:disable Style/SelectByRegexp
           held.empty? ? value : value.gsub(Regexp.union(held), REDACTED_VALUE)
         end
