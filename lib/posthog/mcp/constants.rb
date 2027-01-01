@@ -71,6 +71,7 @@ module PostHog
       PARAMETERS = '$mcp_parameters'
       RESOURCE_NAME = '$mcp_resource_name'
       RESPONSE = '$mcp_response'
+      RESPONSE_BYTES = '$mcp_response_bytes'
       SERVER_NAME = '$mcp_server_name'
       SERVER_VERSION = '$mcp_server_version'
       SESSION_ID = '$session_id'

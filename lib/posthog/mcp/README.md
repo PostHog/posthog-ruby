@@ -71,7 +71,7 @@ PostHog::MCP.instrument(
 | Option | When `false` |
 |--------|--------------|
 | `capture_parameters` | No event carries `$mcp_parameters`, so argument names go too. Intent, model and conversation id are still captured. |
-| `capture_responses` | No event carries `$mcp_response`, including the content of an `isError` result, except `$mcp_tools_list`, which keeps its result envelope (`nextCursor`, `ttlMs`, `cacheScope`) and never the tools. Each request in `$mcp_input_requests` keeps only its `method` and, for an elicitation, its `mode`. |
+| `capture_responses` | No event carries `$mcp_response`, including the content of an `isError` result, except `$mcp_tools_list`, which keeps its result envelope (`nextCursor`, `ttlMs`, `cacheScope`) and never the tools. Each request in `$mcp_input_requests` keeps only its `method` and, for an elicitation, its `mode`. The size of a tool's result is still sent as `$mcp_response_bytes`, rounded up. |
 | `capture_error_messages` | `$mcp_error_message` and the `$exception` value are `Tool <name> returned an error`, or `tools/list returned an error` and the like for a failed listing or resource read. The failure, `$mcp_error_type` and each stack frame's location are still captured, but not its source lines. |
 
 An option that is off skips the work, not only the property: the SDK does not
@@ -79,6 +79,13 @@ copy, sanitize or truncate that payload, so a large result adds nothing to the
 call. `before_send` runs after that work, so use it to edit a payload you still
 want and these options to leave one out. When a raised error is captured, the
 exception object is still read for its type and stack, but its message is not sent.
+
+The size of a tool's result is the exception. `$mcp_tool_call` carries it as
+`$mcp_response_bytes`: the UTF-8 bytes of the result's `content` and
+`structuredContent` as JSON, before redaction and truncation. With
+`capture_responses: false` the SDK still measures and sends it, rounded up to the
+next multiple of 1,024 bytes. Delete the property in `before_send` to leave it
+out. That removes the number, not the work of measuring it.
 
 A tool error often repeats its arguments, and an `isError` result's content is
 part of `$mcp_response`. To keep argument values out of failures, turn all three
@@ -98,6 +105,7 @@ A value other than `true`, `false` or `nil` raises `ArgumentError`, so a setting
 | `client.rb` | `PostHog::MCP::Client` for custom dispatchers |
 | `rack_middleware.rb` | `Mcp-Session-Id` tokens for a custom Rack stack |
 | `input_required.rb` | Reads what a round asks and what the user chose |
+| `response_size.rb` | Measures a tool's result for `$mcp_response_bytes` |
 | `client_capabilities.rb` | The `$mcp_client_capabilities` tokens a request's `_meta` declares |
 | `sanitization.rb`, `url_credentials.rb`, `truncation.rb` | Redaction and payload budgets |
 

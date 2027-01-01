@@ -56,6 +56,9 @@ module PostHog
       # @param response [Object, nil] the tool's result. A round is not a tool call,
       #   so use {#capture_input_required} for it. Passed here, it logs one warning
       #   and sends nothing, or the failed call without it when `is_error` is set.
+      #   The size of its `content` and `structuredContent` is sent as
+      #   `$mcp_response_bytes`, so pass the tool's own result, without anything
+      #   added for delivery, such as a conversation handle.
       # @return [void]
       def capture_tool_call(tool_name, intent: nil, intent_source: nil, parameters: nil, response: nil,
                             duration_ms: nil, is_error: false, error: nil, error_type: nil, category: nil,
@@ -83,6 +86,7 @@ module PostHog
         event['protocol_version'] = protocol_version
         event['parameters'] = parameters
         event['response'] = response
+        event['response_bytes'] = ResponseSize.measure(response)
         event['duration'] = duration_ms
         event['is_error'] = is_error == true
         event['error_type'] = error_type

@@ -96,18 +96,21 @@ RSpec.describe 'MCP payload capture options' do
     capture_parameters: '$mcp_parameters',
     capture_responses: '$mcp_response'
   }.each do |option, property|
+    # Measuring the result for `$mcp_response_bytes` can take one walk.
+    measuring = option == :capture_responses ? 1 : 0
+
     describe option.to_s do
       it "sends #{property} by default and walks the payload to build it" do
         events = instrument && call_tool
         expect(events.last[:properties]).to have_key(property)
-        expect(walks(option)).to be > gem_walks.fetch(option)
+        expect(walks(option)).to be > gem_walks.fetch(option) + measuring
       end
 
-      it "sends no #{property} on any event and never walks the payload" do
+      it "sends no #{property} on any event and never builds the payload" do
         events = instrument(option => false) && call_tool
         expect(events.map { |e| e[:event] }).to eq(%w[$mcp_initialize $mcp_tools_list $mcp_tool_call])
         expect(events.flat_map { |e| e[:properties].keys }).not_to include(property)
-        expect(walks(option)).to eq(gem_walks.fetch(option))
+        expect(walks(option)).to be_between(gem_walks.fetch(option), gem_walks.fetch(option) + measuring)
         expect(events.last[:properties]['$mcp_tool_name']).to eq('Get_Organization_Memberships')
       end
     end
@@ -133,13 +136,13 @@ RSpec.describe 'MCP payload capture options' do
         expect(error_content.walks).to be_positive
       end
 
-      it 'sends a placeholder, keeps type and the failure, and never reads the content' do
+      it 'sends a placeholder, keeps type and the failure, and never builds a payload from the content' do
         events = instrument(capture_error_messages: false, capture_responses: false) && call_tool
         properties = events.find { |e| e[:event] == '$mcp_tool_call' }[:properties]
         expect(properties).to include('$mcp_is_error' => true, '$mcp_error_type' => 'Error',
                                       '$mcp_error_message' => placeholder)
         expect(exception_values(events)).to eq([placeholder])
-        expect(error_content.walks).to eq(0)
+        expect(error_content.walks).to be <= 1 # measuring it for `$mcp_response_bytes`
         expect(JSON.generate(events.map { |e| e[:properties] })).not_to include('jane')
       end
     end
