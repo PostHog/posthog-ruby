@@ -334,6 +334,7 @@ constant PostHog::MCP::Property::PARAMETERS: String
 constant PostHog::MCP::Property::PROTOCOL_VERSION: String
 constant PostHog::MCP::Property::RESOURCE_NAME: String
 constant PostHog::MCP::Property::RESPONSE: String
+constant PostHog::MCP::Property::RESPONSE_BYTES: String
 constant PostHog::MCP::Property::SERVER_NAME: String
 constant PostHog::MCP::Property::SERVER_VERSION: String
 constant PostHog::MCP::Property::SESSION_ID: String

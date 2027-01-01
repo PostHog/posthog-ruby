@@ -379,6 +379,7 @@ module PostHog
           event['error_type'] = error_type
         elsif !result.nil? && !no_response?(result)
           event['response'] = captured_response(result)
+          event['response_bytes'] = ResponseSize.measure(result, exact: @options.capture_responses)
           if tool_result_error?(result)
             event['is_error'] = true
             event['error'] = captured_error(result)

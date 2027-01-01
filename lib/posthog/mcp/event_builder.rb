@@ -122,6 +122,9 @@ module PostHog
         if present(event['tool_category']) && tool_call?(event)
           properties[Property::TOOL_CATEGORY] = event['tool_category']
         end
+        if !event['response_bytes'].nil? && tool_call?(event)
+          properties[Property::RESPONSE_BYTES] = event['response_bytes']
+        end
         listed = event['listed_tool_names']
         if listed.is_a?(Array) && !listed.empty? && event['event_type'] == EventType::MCP_TOOLS_LIST
           properties[Property::LISTED_TOOL_NAMES] = listed

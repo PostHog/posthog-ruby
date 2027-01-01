@@ -68,7 +68,8 @@ module PostHog
       attr_reader :event_properties
       # @return [Boolean] Send `$mcp_parameters`. Default true.
       attr_reader :capture_parameters
-      # @return [Boolean] Send `$mcp_response`. Default true.
+      # @return [Boolean] Send `$mcp_response`. Default true. When false, `$mcp_response_bytes` is still
+      #   sent, rounded up to the next multiple of 1,024 bytes.
       attr_reader :capture_responses
       # @return [Boolean] Send the failure's text. When false, `$mcp_error_message` and the `$exception`
       #   value say only which tool failed; the type is kept. Default true.
