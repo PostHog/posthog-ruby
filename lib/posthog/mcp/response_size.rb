@@ -30,8 +30,9 @@ module PostHog
         measured = measured.as_json if measured.respond_to?(:as_json)
         size = JSON.generate(measured).bytesize
         exact ? size : size.ceildiv(ROUNDED_BYTES) * ROUNDED_BYTES
-      rescue StandardError
-        # A size is never worth losing the event over.
+      rescue StandardError, SystemStackError
+        # A size is never worth losing the event over. `as_json` overflows the
+        # stack on a result that contains itself, which is no `StandardError`.
         nil
       end
 

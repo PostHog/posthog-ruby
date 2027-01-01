@@ -46,6 +46,7 @@ RSpec.describe PostHog::MCP::ResponseSize do
     'a string' => 'plain text',
     'a list' => [1, 2],
     'content that is not a list' => { content: 'text' },
+    'content that contains itself' => { content: [].tap { |rows| rows << rows } },
     'two null members' => { content: nil, structuredContent: nil },
     'invalid UTF-8' => { content: [{ type: 'text', text: "\xFF" }] }
   }.each do |name, result|
@@ -63,7 +64,7 @@ RSpec.describe PostHog::MCP::ResponseSize do
   end
 
   # In its own process, because ActiveSupport changes JSON for every other spec.
-  it 'counts what the mcp gem sends with ActiveSupport loaded' do
+  it 'counts what the mcp gem sends with ActiveSupport loaded, and survives a result that contains itself' do
     script = <<~RUBY
       require 'active_support'
       require 'active_support/json'
@@ -71,11 +72,15 @@ RSpec.describe PostHog::MCP::ResponseSize do
       require 'posthog/mcp'
       Product = Struct.new(:name)
       result = { content: [], structuredContent: { products: [Product.new('a' * 2000)], at: Time.at(0).utc } }
+      itself = []
+      itself << itself
+      p PostHog::MCP::ResponseSize.measure({ content: itself })
       puts PostHog::MCP::ResponseSize.measure(result), result.to_json.bytesize
     RUBY
     output, status = Open3.capture2e(RbConfig.ruby, '-Ilib', '-e', script)
 
     expect(status).to be_success, output
+    expect(output.lines[-3]).to eq("nil\n")
     measured, sent = output.lines.last(2).map(&:to_i)
     expect(measured).to eq(sent)
     expect(measured).to be > 2000
