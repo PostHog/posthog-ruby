@@ -25,6 +25,9 @@ module PostHog
         measured = measured_members(result)
         return nil if measured.empty?
 
+        # With ActiveSupport loaded the `mcp` gem sends a record as its attributes,
+        # which `JSON.generate` alone would count as `#<Product:0x...>`.
+        measured = measured.as_json if measured.respond_to?(:as_json)
         size = JSON.generate(measured).bytesize
         exact ? size : size.ceildiv(ROUNDED_BYTES) * ROUNDED_BYTES
       rescue StandardError

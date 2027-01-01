@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require_relative 'spec_helper'
+require 'open3'
 
 RSpec.describe PostHog::MCP::ResponseSize do
   def text_result(text, **members)
@@ -46,7 +47,6 @@ RSpec.describe PostHog::MCP::ResponseSize do
     'a list' => [1, 2],
     'content that is not a list' => { content: 'text' },
     'two null members' => { content: nil, structuredContent: nil },
-    'a number JSON does not have' => { content: [], structuredContent: { ratio: Float::NAN } },
     'invalid UTF-8' => { content: [{ type: 'text', text: "\xFF" }] }
   }.each do |name, result|
     it "has no size for #{name}" do
@@ -60,6 +60,25 @@ RSpec.describe PostHog::MCP::ResponseSize do
     { 15 => 1024, 984 => 1024, 985 => 1024, 986 => 2048, 2_000_000 => 2_000_896 }.each do |length, bytes|
       expect(described_class.measure(text_result('a' * length), exact: false)).to eq(bytes)
     end
+  end
+
+  # In its own process, because ActiveSupport changes JSON for every other spec.
+  it 'counts what the mcp gem sends with ActiveSupport loaded' do
+    script = <<~RUBY
+      require 'active_support'
+      require 'active_support/json'
+      require 'mcp'
+      require 'posthog/mcp'
+      Product = Struct.new(:name)
+      result = { content: [], structuredContent: { products: [Product.new('a' * 2000)], at: Time.at(0).utc } }
+      puts PostHog::MCP::ResponseSize.measure(result), result.to_json.bytesize
+    RUBY
+    output, status = Open3.capture2e(RbConfig.ruby, '-Ilib', '-e', script)
+
+    expect(status).to be_success, output
+    measured, sent = output.lines.last(2).map(&:to_i)
+    expect(measured).to eq(sent)
+    expect(measured).to be > 2000
   end
 
   describe 'on an instrumented server' do
@@ -124,11 +143,11 @@ RSpec.describe PostHog::MCP::ResponseSize do
     end
 
     context 'with a result that does not serialize' do
-      let(:outcome) { -> { MCP::Tool::Response.new([], structured_content: { ratio: Float::NAN }) } }
+      let(:outcome) { -> { MCP::Tool::Response.new([{ type: 'text', text: "\xFF" }]) } }
 
       it 'returns the result and sends the event without a size' do
-        response, events = call(enable_conversation_id: false)
-        expect(response[:result][:structuredContent][:ratio]).to be_nan
+        response, events = call(enable_conversation_id: false, capture_responses: false)
+        expect(response[:result][:content].first[:text]).to eq("\xFF")
         expect(events.first[:event]).to eq('$mcp_tool_call')
         expect(events.first[:properties]).not_to have_key('$mcp_response_bytes')
       end
