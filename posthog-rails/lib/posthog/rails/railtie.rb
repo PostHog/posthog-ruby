@@ -443,8 +443,8 @@ module PostHog
         @base_options[:feature_flag_request_timeout_seconds] = value
       end
 
-      # @param value [Proc]
-      # @return [Proc]
+      # @param value [Proc, Array<Proc>]
+      # @return [Proc, Array<Proc>]
       def before_send=(value)
         @base_options[:before_send] = value
       end

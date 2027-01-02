@@ -127,8 +127,11 @@ module PostHog
     #   treats definitions as absent (check {#feature_flags_loaded?}), so evaluations return nil with
     #   +only_evaluate_locally: true+, or fall back to the remote flags endpoint (which still runs on the
     #   calling thread) without it. Defaults to +false+.
-    # @option opts [Proc] :before_send A callback that receives the event hash and should return either a modified
-    #   hash to be sent to PostHog or nil to prevent the event from being sent. e.g. `before_send: ->(event) { event }`.
+    # @option opts [Proc, Array<Proc>] :before_send A callback that receives the event hash and should return
+    #   either a modified hash to be sent to PostHog or nil to prevent the event from being sent.
+    #   e.g. `before_send: ->(event) { event }`. Pass an array to run several callbacks in order, each one
+    #   receiving the previous one's result. The chain stops and the event is dropped as soon as a callback
+    #   returns nil or raises.
     # @option opts [Boolean] :disable_singleton_warning +true+ to suppress the warning when multiple clients share
     #   the same API key. Use only when you intentionally need multiple clients. Defaults to +false+.
     # @option opts [Boolean] :skip_ssl_verification +true+ to disable SSL certificate verification for requests.
@@ -1368,14 +1371,23 @@ module PostHog
     end
 
     # before_send should run immediately before the event is sent to the queue.
+    # A chain runs in configuration order, each hook receiving the previous hook's
+    # output, and stops as soon as one drops the event or raises.
     # @param [Object] action The event to be sent to PostHog
     # @return [null, Object, nil] The processed event or nil if the event should not be sent
     def process_before_send(action)
       return action if action.nil? || action.empty?
       return action unless @before_send
 
+      hooks = @before_send.is_a?(Array) ? @before_send : [@before_send]
+      return action if hooks.empty?
+
       begin
-        processed_action = @before_send.call(action)
+        processed_action = action
+        hooks.each do |hook|
+          processed_action = hook.call(processed_action)
+          break if processed_action.nil?
+        end
 
         if processed_action.nil?
           logger.warn("Event #{action[:event]} was rejected in beforeSend function")

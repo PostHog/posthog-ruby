@@ -1444,6 +1444,101 @@ module PostHog
         expect(client.queued_messages).to eq(0)
         expect(logger).to have_received(:error).with('Error in beforeSend function - dropping event: e by gum')
       end
+
+      it 'runs an array of before_send hooks in order, each receiving the previous result' do
+        first = lambda { |message|
+          message[:order] = 'first'
+          message
+        }
+        second = lambda { |message|
+          message[:order] += '-second'
+          message[:event] = 'edited_event'
+          message
+        }
+        client = Client.new(api_key: API_KEY, test_mode: true, before_send: [first, second])
+
+        client.capture(
+          {
+            distinct_id: 'distinct_id',
+            event: 'test_event'
+          }
+        )
+
+        last_message = client.dequeue_last_message
+        expect(last_message[:event]).to eq('edited_event')
+        expect(last_message[:order]).to eq('first-second')
+      end
+
+      it 'stops the chain and drops the event when a hook rejects it' do
+        later_hook_called = false
+        dropping = ->(_message) {}
+        later = lambda { |message|
+          later_hook_called = true
+          message
+        }
+        client = Client.new(api_key: API_KEY, test_mode: true, before_send: [dropping, later])
+
+        allow(logger).to receive(:warn)
+        queue = client.instance_variable_get(:@queue)
+        allow(queue).to receive(:<<)
+
+        client.capture(
+          {
+            distinct_id: 'distinct_id',
+            event: 'test_event'
+          }
+        )
+
+        expect(later_hook_called).to be(false)
+        expect(queue).not_to have_received(:<<)
+        expect(logger).to have_received(:warn).with('Event test_event was rejected in beforeSend function')
+      end
+
+      it 'stops the chain and drops the event when a hook raises' do
+        later_hook_called = false
+        transforming = lambda { |message|
+          message[:event] = 'mutated_event'
+          message
+        }
+        throwing = ->(_message) { raise 'e by gum' }
+        later = lambda { |message|
+          later_hook_called = true
+          message
+        }
+        client = Client.new(api_key: API_KEY, test_mode: true, before_send: [transforming, throwing, later])
+
+        queue = client.instance_variable_get(:@queue)
+        allow(queue).to receive(:<<)
+
+        result = nil
+        expect do
+          result = client.capture(
+            {
+              distinct_id: 'distinct_id',
+              event: 'test_event'
+            }
+          )
+        end.not_to raise_error
+
+        expect(result).to be(false)
+        expect(later_hook_called).to be(false)
+        expect(queue).not_to have_received(:<<)
+        expect(client.queued_messages).to eq(0)
+        expect(logger).to have_received(:error).with('Error in beforeSend function - dropping event: e by gum')
+      end
+
+      it 'sends the event unchanged when before_send is an empty array' do
+        client = Client.new(api_key: API_KEY, test_mode: true, before_send: [])
+
+        client.capture(
+          {
+            distinct_id: 'distinct_id',
+            event: 'test_event'
+          }
+        )
+
+        expect(client.dequeue_last_message[:event]).to eq('test_event')
+      end
     end
 
     describe 'request context' do
